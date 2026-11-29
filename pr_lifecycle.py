@@ -8,8 +8,8 @@ action the current head needs:
     review  open, non-draft PR whose current head has no review verdict
     task    the latest verdict on the head is REQUEST CHANGES, or the head's
             required checks are red (fix and push to the PR branch)
-    merge   required checks green AND an APPROVE on the current head, with no
-            later REQUEST CHANGES
+    auto-merge  review gate satisfied (including review_mode=none); st enables
+                GitHub auto-merge at that head while required checks may run
 
 Each record carries the fixed event-contract line as `action`; an emitter
 with `sink: {jsonl: {path: ..., project: action}}` writes exactly that line:
@@ -34,7 +34,7 @@ other than the PR author on the head commit, or a crew verdict comment from a
 configured `verdict_logins` login whose first line is
 `APPROVE at head <40-hex>` or `REQUEST CHANGES at head <40-hex>`. Crew share
 one operator login, so the comment form is how crew reviews are recorded;
-the merge job re-verifies independence and the head before merging.
+the st auto-merge consumer re-verifies independence and the current head.
 
 Main moving does not re-arm review (Stiwi 2026-11-28, "Stop re reviewing
 things, even when main change[s]"): a verdict on an earlier PR commit still
@@ -49,9 +49,9 @@ real commit after the verdict or an unprovable merge needs a fresh review.
 
 Review policy comes from Quipu (Stiwi 2026-11-28): the stored query
 `repo_review_mode`, the same one st's merge gate reads, is asked once per run
-per repo. A repo whose mode is "none" never gets a review: a green non-draft
-head merges (reason `green-and-approved`, the approval being waived by
-policy, which st's merge gate re-applies) and a red head or a standing
+per repo. A repo whose mode is "none" never gets a review: a ready non-draft
+head emits `auto-merge` with reason `review-satisfied`; GitHub waits for CI.
+The st consumer re-applies the policy. A red head or a standing
 REQUEST CHANGES gets a fix task. Any other answer, or an unreadable one, keeps
 the review-required behaviour.
 """
@@ -81,7 +81,7 @@ PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 # CANCELLED and STALE are neither: a superseded or abandoned run never recruits
 # a fix job and never counts as green.
 FAIL = {"FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
-JOBS = ("review", "task", "merge")
+JOBS = ("review", "task", "auto-merge")
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR",
                 "FIRST_TIMER", "MANNEQUIN", "NONE"}
@@ -315,14 +315,14 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
     elif checks == "red":
         out.append(("task", "ci-red"))
     elif pr.get("review_mode") == "none":
-        # Quipu says this repo needs no review: never recruit one. Green merges;
-        # unknown verdicts (a standing REQUEST CHANGES may be hidden) wait.
-        if verdicts is not None and checks == "green":
-            out.append(("merge", "green-and-approved"))
+        # No review needed: hand pending CI to GitHub without recruiting an agent.
+        # Unknown verdicts may hide a veto and still wait.
+        if verdicts is not None:
+            out.append(("auto-merge", "review-satisfied"))
     elif verdicts is not None and not verdicts:
         out.append(("review", "new-head-unreviewed"))
-    elif verdicts and verdicts[-1] == "approve" and checks == "green":
-        out.append(("merge", "green-and-approved"))
+    elif verdicts and verdicts[-1] == "approve":
+        out.append(("auto-merge", "review-satisfied"))
     return out
 
 

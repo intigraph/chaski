@@ -59,13 +59,13 @@ def test_red_required_check_needs_a_fix_task_not_a_review():
 
 def test_green_and_approved_on_the_head_needs_merge():
     p = pr(comments=[verdict("APPROVE", H1)])  # Lint is pending but not required
-    assert jobs(p) == [("merge", "green-and-approved")]
+    assert jobs(p) == [("auto-merge", "review-satisfied")]
 
 
 def test_approved_but_pending_or_stale_approval_waits():
     pending = pr(checks=[{"name": "Build", "state": "PENDING", "required": True}],
                  comments=[verdict("APPROVE", H1)])
-    assert jobs(pending) == []
+    assert jobs(pending) == [("auto-merge", "review-satisfied")]
     stale = pr(comments=[verdict("APPROVE", H2)])  # approval for another head
     assert jobs(stale) == [("review", "new-head-unreviewed")]
 
@@ -76,7 +76,7 @@ def test_latest_verdict_on_the_head_decides():
     assert jobs(pr(comments=later_changes)) == [("task", "changes-requested")]
     later_approve = list(reversed([dict(c, at=t) for c, t in
                                    zip(later_changes, ["2026-11-27T07:30:00Z", "2026-11-27T07:00:00Z"])]))
-    assert jobs(pr(comments=later_approve)) == [("merge", "green-and-approved")]
+    assert jobs(pr(comments=later_approve)) == [("auto-merge", "review-satisfied")]
 
 
 def test_github_reviews_count_only_from_non_authors_on_the_head():
@@ -84,7 +84,7 @@ def test_github_reviews_count_only_from_non_authors_on_the_head():
     assert jobs(pr(**{k: own[k] for k in ("reviews",)}, comments=[])) == [("review", "new-head-unreviewed")]
     other = pr(reviews=[{"author": "reviewer", "association": "MEMBER", "state": "APPROVED",
                          "commit": H1, "at": "t"}])
-    assert jobs(other) == [("merge", "green-and-approved")]
+    assert jobs(other) == [("auto-merge", "review-satisfied")]
 
 
 def test_drive_by_reviews_recruit_nothing():
@@ -127,9 +127,9 @@ def test_unknown_never_emits():
     assert jobs(pr(head=H2)) == []  # head moved between the two reads
     assert jobs(pr(reviews_complete=False)) == []  # truncated reviews: cannot say unreviewed
     no_checks = pr(checks=None, comments=[verdict("APPROVE", H1)])
-    assert jobs(no_checks) == []
+    assert jobs(no_checks) == [("auto-merge", "review-satisfied")]
     truncated = pr(checks_complete=False, comments=[verdict("APPROVE", H1)])
-    assert jobs(truncated) == []
+    assert jobs(truncated) == [("auto-merge", "review-satisfied")]
 
 
 def test_cancelled_superseded_runs_do_not_turn_a_green_head_red():
@@ -239,7 +239,7 @@ def test_cli_runs_offline_against_a_fixture(tmp_path, capsys):
     f.write_text(json.dumps([pr(comments=[verdict("APPROVE", H1)]), pr(number=7, draft=True)]))
     assert pl.main(["--config", str(c), "--fixture", str(f)]) == 0
     [r] = json.loads(capsys.readouterr().out)
-    assert r["action"]["job"] == "merge"
+    assert r["action"]["job"] == "auto-merge"
 
 
 def test_cli_failure_is_nonzero_so_the_run_is_unknown(tmp_path):
@@ -302,7 +302,7 @@ def test_update_branch_merge_keeps_the_approval_and_merges():
     commits = [{"oid": C1, "parents": [MAIN1]}, {"oid": M1, "parents": [C1, MAIN2]}]
     p = synced(M1, commits, comments=[verdict("APPROVE", C1)], clean_merges={M1: True})
     assert pl.verdict_commits(CFG, p) == {M1, C1}
-    assert jobs(p) == [("merge", "green-and-approved")]
+    assert jobs(p) == [("auto-merge", "review-satisfied")]
 
 
 def test_an_approval_does_not_carry_across_an_unproved_or_evil_merge():
@@ -357,7 +357,7 @@ def test_github_review_on_the_pre_merge_commit_carries():
     commits = [{"oid": C1, "parents": [MAIN1]}, {"oid": M1, "parents": [C1, MAIN2]}]
     review = {"state": "APPROVED", "at": "t", "author": "alice", "association": "MEMBER", "commit": C1}
     assert jobs(synced(M1, commits, reviews=[review], clean_merges={M1: True})) == [
-        ("merge", "green-and-approved")]
+        ("auto-merge", "review-satisfied")]
 
 
 def test_add_details_reads_the_commit_chain(monkeypatch):
@@ -490,10 +490,10 @@ def test_merge_is_clean_refuses_wrong_parents_and_unknown_commits(repo):
 # --- review policy from Quipu (Stiwi 2026-11-28, sattler part 1) -------------
 
 def test_none_mode_never_reviews_and_merges_green():
-    assert jobs(pr(review_mode="none")) == [("merge", "green-and-approved")]
+    assert jobs(pr(review_mode="none")) == [("auto-merge", "review-satisfied")]
     # A new head after a verdict on the old one: still no review.
     assert jobs(pr(head=H2, head_ref_oid=H2, comments=[verdict("APPROVE", H1)],
-                   review_mode="none")) == [("merge", "green-and-approved")]
+                   review_mode="none")) == [("auto-merge", "review-satisfied")]
 
 
 def test_none_mode_red_or_changes_requested_needs_a_fix_and_pending_waits():
@@ -502,7 +502,7 @@ def test_none_mode_red_or_changes_requested_needs_a_fix_and_pending_waits():
     assert jobs(pr(review_mode="none", comments=[verdict("REQUEST CHANGES", H1)])) == [
         ("task", "changes-requested")]
     pending = [{"name": "Build", "state": "PENDING", "required": True}]
-    assert jobs(pr(review_mode="none", checks=pending)) == []
+    assert jobs(pr(review_mode="none", checks=pending)) == [("auto-merge", "review-satisfied")]
     # Unknown verdicts may hide a standing REQUEST CHANGES: no merge.
     assert jobs(pr(review_mode="none", comments_complete=False)) == []
     assert jobs(pr(review_mode="none", draft=True)) == []
@@ -539,7 +539,7 @@ def test_review_modes_read_once_per_repo_and_unreadable_is_none(capsys):
     assert sorted(asked) == [("repo_review_mode", "intigraph/chaski"), ("repo_review_mode", "intigraph/quipu")]
     assert [p.get("review_mode") for p in out] == ["none", "none", None, None]
     assert "review mode unreadable" in capsys.readouterr().err
-    assert [pl.judge(cfg, p) for p in out] == [[("merge", "green-and-approved")]] * 2 + [
+    assert [pl.judge(cfg, p) for p in out] == [[("auto-merge", "review-satisfied")]] * 2 + [
         [("review", "new-head-unreviewed")], []]
     # No quipu_url configured: no read, review required.
     assert pl.review_modes(CFG, ["intigraph/quipu"], ask=ask) == {"intigraph/quipu": None}
@@ -586,3 +586,13 @@ def _write(tmp_path, text):
     f = tmp_path / "x.yaml"
     f.write_text(text)
     return f
+
+
+def test_approved_pending_ci_emits_controller_action_not_merge_agent():
+    pending = pr(checks=[{"name": "Build", "state": "PENDING", "required": True}],
+                 comments=[verdict("APPROVE", H1)])
+    [record] = pl.records(CFG, [pending], NOW)
+    assert record["action"]["job"] == "auto-merge"
+    assert record["action"]["reason"] == "review-satisfied"
+    assert record["action"]["head"] == H1
+    assert "merge" not in pl.JOBS
