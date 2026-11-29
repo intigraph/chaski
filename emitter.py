@@ -49,7 +49,6 @@ import logging
 import math
 import re
 import sqlite3
-import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -57,6 +56,7 @@ from pathlib import Path
 from typing import Protocol
 
 from adapter_stderr import adapter_failure
+from adapter_process import run as run_process
 
 LOG = logging.getLogger("chaski.emitter")
 
@@ -275,8 +275,7 @@ def decode_adapter_output(raw: str) -> list[dict]:
 
 def run_adapter(emitter: Emitter) -> list[dict]:
     """The adapter's records. Raises on ANY failure: the caller treats it as UNKNOWN."""
-    proc = subprocess.run(emitter.command, capture_output=True, text=True,
-                          timeout=emitter.timeout_s, check=False)
+    proc = run_process(emitter.command, timeout=emitter.timeout_s)
     if proc.returncode != 0:
         raise adapter_failure(proc.returncode, proc.stderr)
     return decode_adapter_output(proc.stdout)
