@@ -89,8 +89,11 @@ def test_timeout_covers_blocked_stdin_and_descendant_held_pipes():
 
 def test_long_plain_words_do_not_trigger_quadratic_secret_key_scan():
     # A generous deadline is a hang guard, not a noisy microbenchmark assertion.
+    inputs = [f"('x'*{n})" for n in [1024, 2048, 4096, 65536]]
+    # Invalid or empty values must not enter the greedy credential-key branch.
+    inputs += [f"('token'*10000+{suffix!r})" for suffix in ["=", "=   ", "=;", "=&", "=,"]]
     script = "import adapter_stderr as a; " + "; ".join(
-        f"assert a.stderr_diagnostic('x'*{n})" for n in [1024, 2048, 4096, 65536])
+        f"assert a.stderr_diagnostic({value})" for value in inputs)
     proc = subprocess.run([sys.executable, "-c", script], timeout=3, capture_output=True)
     assert proc.returncode == 0
 

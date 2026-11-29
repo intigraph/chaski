@@ -37,7 +37,7 @@ _PATTERNS = [
     # key=value / key: value for secret-looking keys (JSON quoting allowed).
     # Whitespace/punctuation inside quotes belongs to the credential too.
     # An unclosed quoted value is omitted through EOF rather than leaking a suffix.
-    (re.compile(r"(?i)(?<![\w.-])(?=[\"']?[\w.-]+[\"']?\s*[:=]\s*)([\"']?[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|bearer)"
+    (re.compile(r"(?i)(?<![\w.-])(?=[\"']?[\w.-]+[\"']?\s*[:=]\s*[^\s,;&])([\"']?[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|bearer)"
                 r"[\w.-]*[\"']?\s*[:=]\s*)"
                 r"(\"(?:\\[\s\S]|[^\"\\])*(?:\"|\\?\Z)|"
                 r"'(?:\\[\s\S]|[^'\\])*(?:'|\\?\Z)|[^\s\"',;&]+)"),
