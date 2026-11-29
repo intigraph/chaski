@@ -596,3 +596,15 @@ def test_approved_pending_ci_emits_controller_action_not_merge_agent():
     assert record["action"]["reason"] == "review-satisfied"
     assert record["action"]["head"] == H1
     assert "merge" not in pl.JOBS
+
+
+def test_none_mode_draft_to_ready_at_same_head_emits_first_action():
+    # Scheduled polling has no head-seen cache: a draft emits no event ID to dedupe.
+    draft = pr(draft=True, review_mode="none")
+    assert pl.records(CFG, [draft], NOW) == []
+    ready = {**draft, "draft": False}
+    events = pl.records(CFG, [ready], NOW + dt.timedelta(minutes=1))
+    assert len(events) == 1
+    assert events[0]["action"]["job"] == "auto-merge"
+    assert events[0]["action"]["head"] == draft["head"]
+    assert events[0]["event_id"] == pl.event_id(ready["repo"], ready["number"], ready["head"], "auto-merge")
