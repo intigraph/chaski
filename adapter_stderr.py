@@ -66,5 +66,27 @@ def stderr_diagnostic(stderr: str | bytes | None, tail: int | None = None,
     return f"{start}...[{elided} bytes elided]...{end}"
 
 
+class RequestCapRefused(RuntimeError):
+    """A known Camayoc cap refused its next request before sending it.
+
+    required is a lower bound, never a measured successful item cost.
+    """
+
+    def __init__(self, message, cap, required):
+        super().__init__(message)
+        self.cap, self.required = cap, required
+
+
 def adapter_failure(returncode: int, stderr: str | bytes | None) -> RuntimeError:
-    return RuntimeError(f"adapter exited {returncode}: {stderr_diagnostic(stderr)}")
+    message = f"adapter exited {returncode}: {stderr_diagnostic(stderr)}"
+    raw = stderr.decode("utf-8", errors="replace") if isinstance(stderr, bytes) else (stderr or "")
+    # Match the producer's complete diagnostic, not arbitrary 'cap' words in a
+    # traceback or a transient error. Never put unredacted stderr in the exception.
+    match = re.fullmatch(
+        r"camayoc adapter: request budget exhausted: /query: request ([0-9]{1,9}) "
+        r"refused, cap is ([0-9]{1,9})", raw.strip())
+    if returncode == 3 and match:
+        required, cap = map(int, match.groups())
+        if cap >= 1 and required == cap + 1:
+            return RequestCapRefused(message, cap, required)
+    return RuntimeError(message)
