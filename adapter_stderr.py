@@ -5,8 +5,9 @@ head of a failing adapter's stderr hides the cause. The diagnostic keeps a short
 head (which usually names the program) and a bounded tail, with an explicit
 marker for the bytes elided between them. Credentials are redacted from the
 whole text before it is cut, so a secret straddling a cut cannot leak a
-fragment. The result goes into the exception message and the log only, never
-into a metric label.
+fragment. Quoted values are removed in full, including escaped quotes; an
+unterminated quoted credential is omitted through EOF. The result goes into
+the exception message and the log only, never into a metric label.
 """
 from __future__ import annotations
 
@@ -19,13 +20,26 @@ MAX_TAIL_BYTES = 65536
 TAIL_ENV = "CHASKI_ADAPTER_STDERR_TAIL_BYTES"
 
 _REDACTED = "[REDACTED]"
+
+
+def _redact_assignment(match):
+    value = match[2]
+    quote = value[0] if value[0] in ("\"", "'") else ""
+    return match[1] + quote + _REDACTED + quote
+
+
 _PATTERNS = [
     # Authorization headers and bearer/basic credentials.
     (re.compile(r"(?i)\b(authorization\s*[:=]\s*)(\S+(?:\s+\S+)?)"), r"\1" + _REDACTED),
     (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 " + _REDACTED),
     # key=value / key: value for secret-looking keys (JSON quoting allowed).
+    # Whitespace/punctuation inside quotes belongs to the credential too.
+    # An unclosed quoted value is omitted through EOF rather than leaking a suffix.
     (re.compile(r"(?i)([\"']?[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|bearer)"
-                r"[\w.-]*[\"']?\s*[:=]\s*)([\"']?)[^\s\"',;&]+"), r"\1\2" + _REDACTED),
+                r"[\w.-]*[\"']?\s*[:=]\s*)"
+                r"(\"(?:\\[\s\S]|[^\"\\])*(?:\"|\\?\Z)|"
+                r"'(?:\\[\s\S]|[^'\\])*(?:'|\\?\Z)|[^\s\"',;&]+)"),
+     _redact_assignment),
     # Credentials embedded in URLs: scheme://user:pass@host
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1" + _REDACTED + "@"),
     # Well-known token shapes.
