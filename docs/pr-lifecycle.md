@@ -1,5 +1,19 @@
 # PR lifecycle: chaski recruits review, fix and merge jobs
 
+Current handoff (`aegis-cx2`): review satisfaction emits
+`job: auto-merge`, `reason: review-satisfied`, even while required CI runs.
+This is a controller action, not an agent job. Shantytown rechecks the exact
+head and approval policy, then enables `gh pr merge --auto --match-head-commit`.
+GitHub waits on checks and uses its merge queue where configured. Mode-none
+repositories emit this action for ready heads without a review. Red checks
+and change requests still recruit fix tasks. Unknown verdicts still wait.
+Install the Shantytown consumer first; it accepts old merge events without
+spawning agents, so the producer can be upgraded afterward.
+
+The historical merge-event descriptions below are superseded by this handoff;
+no separate merge job is emitted.
+
+
 **Status: source (aegis-za4f.21, half A).** Nothing runs until the emitter
 below is added to a deployed rules file. Half B, the consumer that turns each
 line into `st agent spawn --ephemeral`, lives in shantytown
