@@ -15,6 +15,7 @@ import incremental
 EXCEPTION = "ValueError: directive_edges: the real cause is here"
 SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 BEARER = "Bearer " + "s3cr3tT0kenValue.abcdef0123456789"
+QUOTED_LINE = 'password="SYNTHETIC_PREFIX words SYNTHETIC_SUFFIX"\n'
 
 FAILING = (
     "import sys\n"
@@ -22,6 +23,7 @@ FAILING = (
     "sys.stderr.write(('  File \"adapter.py\", line 1, in noise\\n') * 300)\n"  # ~11 KiB
     f"sys.stderr.write('Authorization: {BEARER}\\n')\n"
     f"sys.stderr.write('token={SECRET}\\n')\n"
+    f"sys.stderr.write({QUOTED_LINE!r})\n"
     f"raise ValueError('directive_edges: the real cause is here')\n"
 )
 
@@ -44,6 +46,7 @@ def assert_diagnostic(message):
     assert message.startswith("adapter exited 1: Traceback")  # the head is kept too
     assert SECRET not in message and "s3cr3tT0kenValue" not in message
     assert "[REDACTED]" in message
+    assert "SYNTHETIC_PREFIX" not in message and "SYNTHETIC_SUFFIX" not in message
     detail = message.split(": ", 1)[1]
     assert len(detail.encode()) <= ae.HEAD_BYTES + ae.DEFAULT_TAIL_BYTES + 64
 
@@ -127,3 +130,44 @@ def test_secret_shapes_are_redacted(raw):
 def test_utf8_boundary_does_not_raise():
     out = ae.stderr_diagnostic("é" * 5000, tail=101, head=11)
     assert "bytes elided" in out
+
+
+@pytest.mark.parametrize("key", ["password", "db_passwd", "api_key", "client_secret"])
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_quoted_credentials_are_removed_in_full(key, quote):
+    # Synthetic words exercise whitespace and punctuation, not real credentials.
+    secret = "SYNTHETIC_PREFIX words,with;&punctuation SYNTHETIC_SUFFIX"
+    raw = f"{key}={quote}{secret}{quote}\nValueError: final cause"
+    out = ae.stderr_diagnostic(raw)
+    assert "SYNTHETIC_PREFIX" not in out and "SYNTHETIC_SUFFIX" not in out
+    assert "words,with" not in out
+    assert out.endswith("ValueError: final cause")
+    assert "[REDACTED]" in out
+
+
+@pytest.mark.parametrize("secret", [
+    r'SYNTHETIC_PREFIX escaped\"quote SYNTHETIC_SUFFIX',
+    r'SYNTHETIC_PREFIX escaped\\slash SYNTHETIC_SUFFIX',
+    "SYNTHETIC_PREFIX\nmultiline SYNTHETIC_SUFFIX",
+])
+def test_json_quoted_credentials_handle_escapes_and_newlines(secret):
+    out = ae.redact('"password": "' + secret + '"\nfinal cause')
+    assert "SYNTHETIC_PREFIX" not in out and "SYNTHETIC_SUFFIX" not in out
+    assert out.endswith("final cause")
+
+
+@pytest.mark.parametrize("ending", ["", "\\", "\\\n"])
+def test_unterminated_quoted_credential_omits_the_remaining_value(ending):
+    out = ae.redact('password="SYNTHETIC_PREFIX trailing SYNTHETIC_SUFFIX' + ending)
+    assert "SYNTHETIC_PREFIX" not in out and "SYNTHETIC_SUFFIX" not in out
+
+
+def test_noncredential_quoted_assignment_is_unchanged():
+    raw = 'message="ordinary diagnostic text"\nValueError: final cause'
+    assert ae.redact(raw) == raw
+
+
+def test_single_quoted_credential_with_escaped_quote_is_fully_removed():
+    out = ae.redact("password='SYNTHETIC_PREFIX escaped\\'quote SYNTHETIC_SUFFIX'\nfinal cause")
+    assert "SYNTHETIC_PREFIX" not in out and "SYNTHETIC_SUFFIX" not in out
+    assert out.endswith("final cause")

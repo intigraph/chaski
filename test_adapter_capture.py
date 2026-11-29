@@ -37,9 +37,9 @@ def test_benign_quoted_text_is_not_a_credential():
 
 def test_redaction_work_is_capped_before_regex(monkeypatch):
     class NoRegex:
-        def finditer(self, text):
+        def sub(self, replacement, text):
             pytest.fail("oversize input reached key regex")
-    monkeypatch.setattr(ae, "_KEY", NoRegex())
+    monkeypatch.setattr(ae, "_PATTERNS", [(NoRegex(), "")])
     assert ae.stderr_diagnostic("x" * (ae.MAX_STDERR_BYTES + 1)) == ae.SUPPRESSED
     assert ae.redact("x" * (ae.MAX_STDERR_BYTES + 1)) == ae.SUPPRESSED
 
