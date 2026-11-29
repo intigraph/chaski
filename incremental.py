@@ -15,7 +15,7 @@ import subprocess
 import time
 import urllib.parse
 
-from adapter_stderr import adapter_failure
+from adapter_stderr import RequestCapRefused, adapter_failure
 from change_stream import StagedRecords
 from emitter import DELIVER_PER_TICK, ProtocolError, Runner, deliver_pending, observe, queue_recoveries
 
@@ -39,6 +39,11 @@ CREATE TABLE IF NOT EXISTS adapter_reconcile (
 CREATE TABLE IF NOT EXISTS adapter_subscription (
  emitter TEXT PRIMARY KEY, digest TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS adapter_deadlines_due ON adapter_deadlines(emitter,due);
+CREATE TABLE IF NOT EXISTS adapter_call_cost (
+ emitter TEXT NOT NULL, kind TEXT NOT NULL,
+ minimum INTEGER NOT NULL CHECK(minimum > 0),
+ measured INTEGER CHECK(measured IS NULL OR measured > 0),
+ PRIMARY KEY(emitter,kind));
 """
 
 
@@ -179,8 +184,8 @@ class ChangeRunner(Runner):
         self.batch = BATCH
         self.cost_per_item = None
         self._kind_cost = {}      # call kind -> EWMA of the settled request cost
-        # aegis-exe6.2: call kind -> measured cost of a ONE-item call. No call of
-        # that kind reserves less, whatever the cap (else it fails and retries forever).
+        # Per-kind one-item floor, restored from emitter.db below. A successful
+        # measurement and a refusal's lower bound remain distinct.
         self._min_cost = {}
         # Only a one-item SUCCESS measures; a failure infers "at least" (see _call).
         self._measured_cost = {}
@@ -191,6 +196,15 @@ class ChangeRunner(Runner):
         self._waiting_since = None
         self._started_at = time.time()
         conn.executescript(SCHEMA)
+        for kind, minimum, measured in conn.execute(
+                "SELECT kind,minimum,measured FROM adapter_call_cost WHERE emitter=?",
+                (emitter.label,)):
+            if (kind not in ("evaluate", "route") or type(minimum) is not int or minimum < 1
+                    or (measured is not None and (type(measured) is not int or measured < 1))):
+                raise ProtocolError("invalid persisted adapter call cost")
+            self._min_cost[kind] = minimum
+            if measured is not None:
+                self._measured_cost[kind] = measured
         prepare_inbox_projection(conn)
         self.subscription = call(emitter)
         self.attributes = strings(self.subscription.get("attributes"))
@@ -304,11 +318,20 @@ class ChangeRunner(Runner):
             return reserve
         return max(reserve, min(c, self.request_budget.burst))
 
+    def _persist_min_cost(self, kind):
+        # The same emitter.db as the request bucket; commit before another call
+        # can use this floor. No token credit or deadline acknowledgement here.
+        self.conn.execute(
+            "INSERT INTO adapter_call_cost VALUES (?,?,?,?) ON CONFLICT(emitter,kind) "
+            "DO UPDATE SET minimum=excluded.minimum, measured=excluded.measured",
+            (self.emitter.label, kind, self._min_cost[kind], self._measured_cost.get(kind)))
+
     def _learn_min_cost(self, kind, cost):
         """A one-item success MEASURED the cost of one item of this kind."""
         prev = self._measured_cost.get(kind)
         self._min_cost = {**self._min_cost, kind: cost}
         self._measured_cost = {**self._measured_cost, kind: cost}
+        self._persist_min_cost(kind)
         if cost > self.call_requests and prev != cost:
             LOG.error("incremental emitter %s CONFIGURATION ERROR: one %s item costs %d requests (measured),"
                       " more than call_requests=%d; it is reserved at %d, above the configured cap."
@@ -326,6 +349,7 @@ class ChangeRunner(Runner):
         if floor <= self._min_cost.get(kind, 0):
             return
         self._min_cost = {**self._min_cost, kind: floor}
+        self._persist_min_cost(kind)
         LOG.warning("incremental emitter %s: a one-item %s call failed under a cap of %d;"
                     " the next one reserves at least %d%s", self.emitter.label, kind, reserve, floor,
                     " (the whole burst: if it still fails, one item needs more than the burst)"
@@ -341,7 +365,10 @@ class ChangeRunner(Runner):
         reserve = self._reservation(kind, units, now)
         starved = self._starved(now)
         c = self._min_cost.get(kind)
-        reason = rb.reserve(cls, reserve, now, starved=starved)
+        # A typed refusal can prove that one item exceeds the whole burst.
+        # Retain its work and report admission failure without spending again.
+        reason = ("cost_exceeds_cap" if c is not None and c > rb.burst else
+                  rb.reserve(cls, reserve, now, starved=starved))
         if reason == "tokens" and c is not None and c > self._cap(now):
             reason = "cost_exceeds_cap"   # waiting for tokens >= c, not calling and failing
         if reason is not None:
@@ -361,13 +388,21 @@ class ChangeRunner(Runner):
         # A failed call keeps its whole reservation: an error storm stays bounded.
         try:
             out = call(self.emitter, dict(request, budget={"max_requests": reserve}))
-        except Exception:
+        except Exception as error:
             rb.adapter_accounting_unknown()
             self._kind_cost.pop(kind, None)   # the next call of this kind reserves the full cap
             if units == 1:
-                # The only cost evidence a failure gives, and an ambiguous one; a later
-                # one-item success replaces it with the measured cost.
-                self._infer_min_cost(kind, reserve)
+                # A typed cap refusal gives a lower bound; other failures remain
+                # ambiguous. Only a successful call gives a measured cost.
+                if isinstance(error, RequestCapRefused) and error.cap == reserve:
+                    self._min_cost = {**self._min_cost, kind: max(
+                        self._min_cost.get(kind, 0), error.required)}
+                    self._persist_min_cost(kind)
+                    LOG.warning("incremental emitter %s: deterministic %s cap refusal; "
+                                "one item needs at least %d requests (burst %d)",
+                                self.emitter.label, kind, error.required, rb.burst)
+                else:
+                    self._infer_min_cost(kind, reserve)
             raise
         before = rb.violations.get(self.emitter.label, 0)
         self._last_cost = rb.settle(reserve, out.get("cost"), self.emitter.label)
@@ -564,7 +599,8 @@ class ChangeRunner(Runner):
                              self.request_budget.due(
                                  self._reservation(kind, self._limit(kind, self.batch, now), now), now,
                                  None if self._starved(now) else LIVE))
-            if self.suspended or self.paused:
+            if (self.suspended or self.paused
+                    or self._min_cost.get(kind, 0) > self.request_budget.burst):
                 source_due = max(source_due, now + 60)
         else:
             source_due = max(source_due, self.retry_at, self.last_drain + self.emitter.drain_interval_s,
