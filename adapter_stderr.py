@@ -17,6 +17,8 @@ import re
 HEAD_BYTES = 256
 DEFAULT_TAIL_BYTES = 4096
 MAX_TAIL_BYTES = 65536
+MAX_STDERR_BYTES = 128 * 1024
+SUPPRESSED = "[stderr exceeds capture limit; diagnostic suppressed]"
 TAIL_ENV = "CHASKI_ADAPTER_STDERR_TAIL_BYTES"
 
 _REDACTED = "[REDACTED]"
@@ -35,7 +37,7 @@ _PATTERNS = [
     # key=value / key: value for secret-looking keys (JSON quoting allowed).
     # Whitespace/punctuation inside quotes belongs to the credential too.
     # An unclosed quoted value is omitted through EOF rather than leaking a suffix.
-    (re.compile(r"(?i)([\"']?[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|bearer)"
+    (re.compile(r"(?i)(?<![\w.-])(?=[\"']?[\w.-]+[\"']?\s*[:=]\s*[^\s,;&])([\"']?[\w.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|credential|bearer)"
                 r"[\w.-]*[\"']?\s*[:=]\s*)"
                 r"(\"(?:\\[\s\S]|[^\"\\])*(?:\"|\\?\Z)|"
                 r"'(?:\\[\s\S]|[^'\\])*(?:'|\\?\Z)|[^\s\"',;&]+)"),
@@ -50,6 +52,10 @@ _PATTERNS = [
 
 
 def redact(text: str) -> str:
+    # Reject a whole oversize field before any secret-pattern work. A clipped
+    # field could retain the suffix of a credential whose key was discarded.
+    if len(text) > MAX_STDERR_BYTES or len(text.encode("utf-8")) > MAX_STDERR_BYTES:
+        return SUPPRESSED
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return text
@@ -68,10 +74,15 @@ def tail_bytes() -> int:
 def stderr_diagnostic(stderr: str | bytes | None, tail: int | None = None,
                       head: int = HEAD_BYTES) -> str:
     """Redacted head + bounded tail of `stderr`, marking any elided middle."""
+    if stderr is not None and len(stderr) > MAX_STDERR_BYTES:
+        return SUPPRESSED
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", errors="replace")
-    data = redact((stderr or "").strip()).encode("utf-8")
-    tail = tail_bytes() if tail is None else max(0, tail)
+    stderr = stderr or ""
+    if len(stderr.encode("utf-8")) > MAX_STDERR_BYTES:
+        return SUPPRESSED
+    data = redact(stderr.strip()).encode("utf-8")
+    tail = tail_bytes() if tail is None else max(0, min(tail, MAX_TAIL_BYTES))
     if len(data) <= head + tail:
         return data.decode("utf-8", errors="replace")
     elided = len(data) - head - tail

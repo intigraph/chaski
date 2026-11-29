@@ -11,11 +11,11 @@ import hashlib
 import json
 import logging
 import math
-import subprocess
 import time
 import urllib.parse
 
 from adapter_stderr import RequestCapRefused, adapter_failure
+from adapter_process import run as run_process
 from change_stream import StagedRecords
 from emitter import DELIVER_PER_TICK, ProtocolError, Runner, deliver_pending, observe, queue_recoveries
 
@@ -105,8 +105,8 @@ def prepare_inbox_projection(conn):
 
 def call(emitter, request=None):
     flag = "--describe" if request is None else "--changes"
-    proc = subprocess.run([*emitter.command, flag], input=json.dumps(request) if request is not None else None,
-                          capture_output=True, text=True, timeout=emitter.timeout_s, check=False)
+    proc = run_process([*emitter.command, flag], input=json.dumps(request) if request is not None else None,
+                       timeout=emitter.timeout_s)
     if proc.returncode:
         raise adapter_failure(proc.returncode, proc.stderr)
     out = json.loads(proc.stdout)
