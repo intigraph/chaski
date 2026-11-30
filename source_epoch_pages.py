@@ -71,6 +71,12 @@ def _canonical(value):
 
 def _schema(conn):
     rows, size = [], 0
+    virtual = set()
+    for index, table in enumerate(conn.execute('PRAGMA table_list')):
+        if index >= 4098:
+            raise ValueError('schema exceeds page-proof budget')
+        if table[2] == 'virtual':
+            virtual.add(table[1])
     for row in conn.execute('SELECT rowid,type,name,tbl_name,rootpage,sql '
                             'FROM sqlite_schema ORDER BY rowid LIMIT 4097'):
         rows.append(row)
@@ -78,8 +84,13 @@ def _schema(conn):
         if len(rows) > 4096 or size > MAX_SCHEMA_BYTES:
             raise ValueError('schema exceeds page-proof budget')
         sql = row[5] or ''
-        if re.match(r'\s*CREATE\s+VIRTUAL\s+TABLE\b', sql, re.I):
-            module = re.search(r'\bUSING\s+([A-Za-z][A-Za-z0-9_]*)', sql, re.I)
+        if row[2] in virtual:
+            # Match the complete declaration prefix, including a quoted table
+            # name. A USING phrase inside a name/comment is not a module token.
+            identifier = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\])'
+            module = re.match(r'\s*CREATE\s+VIRTUAL\s+TABLE\s+'
+                              r'(?:IF\s+NOT\s+EXISTS\s+)?' + identifier
+                              + r'\s+USING\s+([A-Za-z][A-Za-z0-9_]*)\s*(?:\(|$)', sql, re.I)
             if not module or module[1].lower() not in ('fts3', 'fts4', 'fts5', 'fts5vocab',
                                                       'rtree', 'rtree_i32'):
                 raise ValueError('external or unknown virtual-table storage')
