@@ -20,10 +20,11 @@ import stat
 
 from consumer_lease import ConsumerLease
 from chaski_version import add_version_argument
-from source_epoch_proof import (MAX_BYTES, MAX_ROWS, canonical, identity_hash, logical_state,
+from source_epoch_pages import PROOF_SCHEMA, validate_history
+from source_epoch_proof import (MAX_BYTES, MAX_ROWS, MAX_FILE_BYTES, canonical, identity_hash, logical_state,
                                 protected_snapshot, prove_initial_adoption)
 
-SCHEMA = 'chaski-initial-adoption-migration/v1'
+SCHEMA = 'chaski-initial-adoption-migration/v2'
 RECEIPTS = 'source_epoch_migration'
 MAX_PLAN_BYTES = 65536
 RECEIPT_SCHEMA = '''CREATE TABLE source_epoch_migration(
@@ -57,7 +58,7 @@ def validate_plan(plan):
         raise ValueError('invalid reviewed origin placement')
     evidence = plan['proof']
     if (set(evidence) != {'schema', 'before', 'after', 'cut', 'history'}
-            or evidence['schema'] != 'chaski-initial-adoption-proof/v1'):
+            or evidence['schema'] != PROOF_SCHEMA):
         raise ValueError('invalid source evidence')
     for side in ('before', 'after'):
         identity = evidence[side]
@@ -67,7 +68,8 @@ def validate_plan(plan):
     if (evidence['before']['store_id'] != evidence['after']['store_id']
             or evidence['before']['log_epoch'] == evidence['after']['log_epoch']):
         raise ValueError('not a fresh same-store adoption')
-    for digest in (evidence['history'], plan['consumer'], plan['retained']):
+    validate_history(evidence['history'], MAX_FILE_BYTES)
+    for digest in (plan['consumer'], plan['retained']):
         if (not isinstance(digest, dict) or set(digest) != {'sha256', 'rows', 'bytes'}
                 or not isinstance(digest['sha256'], str)
                 or not re.fullmatch('[a-f0-9]{64}', digest['sha256'])

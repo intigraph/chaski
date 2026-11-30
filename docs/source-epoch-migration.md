@@ -4,7 +4,7 @@ Normal binding cannot replace an existing source. A running consumer still
 refuses a changed store or epoch, retains its cursor and stops admitting work.
 `chaski-source-epoch-migrate` is a separate, explicit local maintenance operation
 for one narrow case: initial ownership adoption changed the source epoch while
-every other logical database row and schema object stayed identical.
+every application page and its position stayed byte-identical.
 
 This is for the workload inbox, not a replica follower. It does not authorize a
 different history, a restored source, a move between stores or a second ownership
@@ -36,13 +36,26 @@ opens a network connection, calls a sink, starts a consumer or releases a hold.
    exact native ready marker for the successor. The transaction cut, all other
    table contents and every other schema object must match. It includes nonce
    and writer-grant storage; these are not ignored as incidental metadata.
-   Logical rows, including observable rowids, are hashed with their SQLite types
-   and deterministic ordering. Use rowid-preserving SQLite backups rather than
-   a vacuum/compaction that can renumber implicit rowids. The evidence budget is
-   4096 schema objects, 128 million rows, 128 GiB of encoded values, 128 MiB per
-   encoded row, 64 GiB per backup and 30 minutes per digest. Exceeding a bound
-   refuses proof. The plan also pins the consumer's placement/inode, exact
-   cursor and complete logical state, including pending and completed effects.
+   Source evidence uses the v2 bounded page contract: every application page,
+   including indexes, nonce/grant storage and built-in FTS/RTree shadow tables,
+   must match byte-for-byte at the same position. Schema root pages and rowids
+   remain fixed. The verifier validates allocated-page coverage and the bounded
+   metadata/freelist transition; only schema, epoch and ownership metadata may
+   change. This avoids serializing every logical source row.
+
+   Use rowid-preserving SQLite backups. Finalize private WAL-profile exports
+   with SQLite checkpoint and journal_mode=DELETE, close them and verify no
+   companion journals remain. Never normalize a live source inside the verifier.
+   Auto-vacuum, compaction and unknown virtual-table storage refuse. Budgets are
+   64 GiB per backup, 4096 schema objects / 16 MiB schema, 65536 metadata pages
+   and 65536 free pages per image, and 30 minutes per source comparison.
+   Exceeding a bound refuses proof. Regenerate unapplied v1 plans; v2 never
+   interprets a logical row count as a page count.
+
+   The plan also pins the consumer's placement/inode, exact cursor and complete
+   logical state, including pending and completed effects. Consumer custody
+   retains typed logical hashing with bounds of 128 million rows, 128 GiB of
+   encoded values, 128 MiB per encoded row and 30 minutes per digest.
 4. Review the plan and its printed SHA256. Apply it with the consumer still held:
 
    ```text
