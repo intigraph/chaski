@@ -1,4 +1,5 @@
 """Exercise the real offline CLI, custody lease and atomic retained-state guard."""
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -212,3 +213,129 @@ def test_help_and_version_do_not_need_databases():
                                 capture_output=True, text=True, timeout=4)
         assert result.returncode == 0, result.stderr
         assert expected in result.stdout
+
+
+def staged_result(consumer, snapshots, tmp_path):
+    original, _ = consumer
+    staged = tmp_path / 'staged-result.db'
+    a = sqlite3.connect(original)
+    b = sqlite3.connect(staged)
+    try:
+        a.backup(b)
+    finally:
+        a.close()
+        b.close()
+    staged.chmod(0o600)
+    info = original.stat()
+    plan = migration.prepare(staged, *snapshots, expected_cursor=10, operation='staged-adoption',
+                             origin={'db': str(original), 'inode': [info.st_dev, info.st_ino]})
+    migration.apply(staged, tmp_path / 'stage-cursor.json', plan, *snapshots,
+                    expected_sha256=identity_hash(plan))
+    return staged, plan, hashlib.sha256(staged.read_bytes()).hexdigest()
+
+
+def promote(consumer, staged, plan, digest):
+    return migration.promote(*consumer, staged, plan, expected_sha256=identity_hash(plan),
+                             expected_staged_sha256=digest)
+
+
+def test_staging_handoff_keeps_original_inode_cursor_and_effects(consumer, snapshots, tmp_path):
+    db, state = consumer
+    info = db.stat()
+    baseline, legacy = retained(db), state.read_bytes()
+    staged, plan, digest = staged_result(consumer, snapshots, tmp_path)
+    with sqlite3.connect(db) as conn:
+        assert require_stream_source(conn, OLD)
+    result = promote(consumer, staged, plan, digest)
+    assert result['status'] == 'MIGRATED'
+    assert (db.stat().st_dev, db.stat().st_ino) == (info.st_dev, info.st_ino)
+    assert retained(db) == baseline and state.read_bytes() == legacy
+    with sqlite3.connect(db) as conn:
+        assert require_stream_source(conn, NEW)
+        # Normal new-epoch progress must never be reset by a repeated handoff.
+        conn.execute('UPDATE change_cursor SET tx=11')
+        conn.execute("INSERT INTO retained_outbox VALUES('later','keep this too')")
+    before = dump(db)
+    assert promote(consumer, staged, plan, digest)['status'] == 'ALREADY_APPLIED'
+    assert dump(db) == before
+
+
+@pytest.mark.parametrize('fault', ['hash', 'staged-work', 'staged-receipt', 'origin-work',
+                                  'origin-inode', 'active-origin'])
+def test_unproved_staging_handoff_cannot_touch_original(consumer, snapshots, tmp_path, fault):
+    db, state = consumer
+    staged, plan, digest = staged_result(consumer, snapshots, tmp_path)
+    if fault == 'hash':
+        digest = '0' * 64
+    elif fault in ('staged-work', 'staged-receipt'):
+        with sqlite3.connect(staged) as conn:
+            if fault == 'staged-work':
+                conn.execute("UPDATE retained_outbox SET payload='altered after staging'")
+            else:
+                conn.execute("UPDATE source_epoch_migration SET proof_sha256='forged'")
+        # Even an honestly rehashed artifact cannot discard the plan's custody.
+        digest = hashlib.sha256(staged.read_bytes()).hexdigest()
+    elif fault == 'origin-work':
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO retained_outbox VALUES('late-work','never overwrite')")
+    elif fault == 'origin-inode':
+        replacement = db.with_name('replacement.db')
+        replacement.write_bytes(db.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(db)
+    before = dump(db)
+    if fault == 'active-origin':
+        with ConsumerLease(state, db):
+            with pytest.raises(ConsumerLeaseError):
+                promote(consumer, staged, plan, digest)
+    else:
+        with pytest.raises(ValueError):
+            promote(consumer, staged, plan, digest)
+    assert dump(db) == before
+
+
+def test_incomplete_staging_cannot_authorize_promotion(consumer, snapshots, tmp_path):
+    plan = plan_for(consumer, snapshots)
+    staged = tmp_path / 'unfinished.db'
+    staged.write_bytes(consumer[0].read_bytes())
+    staged.chmod(0o600)
+    before = dump(consumer[0])
+    with pytest.raises(ValueError, match='not complete'):
+        promote(consumer, staged, plan, hashlib.sha256(staged.read_bytes()).hexdigest())
+    assert dump(consumer[0]) == before
+
+
+def test_real_promote_cli_does_not_need_large_source_images(consumer, snapshots, tmp_path):
+    staged, plan, digest = staged_result(consumer, snapshots, tmp_path)
+    path = tmp_path / 'reviewed.json'
+    path.write_bytes(canonical(plan))
+    path.chmod(0o600)
+    # Keep the actual verified staging artifact, but remove both disposable
+    # source fixtures. The origin phase must not read or guess source images.
+    for image in snapshots:
+        image.unlink()
+    result = subprocess.run([sys.executable, str(ROOT / 'source_epoch_migration.py'), 'promote',
+                             '--db', str(consumer[0]), '--state', str(consumer[1]),
+                             '--plan', str(path), '--expected-plan-sha256', identity_hash(plan),
+                             '--staged', str(staged), '--expected-staged-sha256', digest],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['status'] == 'MIGRATED'
+
+
+@pytest.mark.parametrize('action,extra', [
+    ('plan', ['--state', 'unused-cursor']),
+    ('plan', ['--origin-db', '/observed/inbox']),
+    ('apply', ['--origin-db', '/observed/inbox', '--origin-inode', '1:2']),
+    ('apply', ['--staged', 'unexpected-result']),
+    ('promote', ['--before', 'unexpected-source-image']),
+])
+def test_cli_refuses_mixed_phase_intent(consumer, snapshots, tmp_path, action, extra):
+    before = dump(consumer[0])
+    args = [sys.executable, str(ROOT / 'source_epoch_migration.py'), action,
+            '--db', str(consumer[0]), '--plan', str(tmp_path / 'absent-plan')]
+    if action != 'promote':
+        args += ['--before', str(snapshots[0]), '--after', str(snapshots[1])]
+    result = subprocess.run(args + extra, capture_output=True, text=True, timeout=4)
+    assert result.returncode == 2 and 'error:' in result.stderr
+    assert dump(consumer[0]) == before

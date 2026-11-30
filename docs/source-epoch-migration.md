@@ -72,6 +72,56 @@ transactions read from the unchanged cursor under the successor identity. A
 divergent pre/post-adoption cut, a changed prior transaction or an unproved
 placement never qualifies for this operation.
 
+## Staging where the source backups are stored
+
+Large source images need not be copied to a workload host. An admitted operator
+can use a private, rowid-preserving backup of the stopped consumer at the source
+verification location. Record the original canonical inbox path and its actual
+device/inode before transferring that backup. Add both observed placement fields
+when preparing the staging plan:
+
+```text
+chaski-source-epoch-migrate plan --db STAGING_INBOX --before SOURCE_BEFORE \
+  --after SOURCE_AFTER --plan NEW_PLAN --expected-cursor EXISTING_CURSOR \
+  --operation UNIQUE_OPERATION --origin-db ORIGINAL_CANONICAL_PATH \
+  --origin-inode ORIGINAL_DEVICE:ORIGINAL_INODE
+```
+
+Apply that plan to `STAGING_INBOX` with the full source backups and a private
+staging cursor path. Never start a consumer against the copy. Export a standalone
+SQLite backup of the completed staging result and record its raw SHA256 after
+closing the staging writer. Retain the successful source-verification result and
+the printed `plan_sha256`, which hashes canonical plan content rather than its
+on-disk whitespace. Deliver the plan and completed result through the existing
+authenticated, managed transfer path, owned privately by the original consumer's
+service account. Take the expected hashes from that completed source operation;
+calculating a hash of an arbitrary incoming file does not establish its authority.
+
+With the original consumer still stopped and its operational hold preserved:
+
+```text
+chaski-source-epoch-migrate promote --db ORIGINAL_CANONICAL_PATH \
+  --state NORMAL_CURSOR_PATH --plan PLAN --expected-plan-sha256 REVIEWED_PLAN_HASH \
+  --staged COMPLETED_RESULT --expected-staged-sha256 OBSERVED_RESULT_HASH
+```
+
+Promotion verifies the private artifact's bytes, exact completed receipt, binding,
+cursor and all retained custody. It then takes the original consumer's normal
+leases and write transaction, requires the original path/inode and complete
+preimage to match the plan, and performs the same binding/receipt update. It
+never replaces the inbox file or imports arbitrary staged tables. The original
+cursor, queued work, delivery history and inode stay in place. A changed original
+population, changed result, incomplete receipt or mismatched origin refuses before
+any original write. An exact repeat cannot rewind later consumer progress.
+
+This phase does not independently read the source images. Its trust boundary is
+the explicitly admitted source-verification operation and its authenticated
+artifact delivery, with both digests pinned by the operator. Neither a SHA256,
+a JSON claim nor file ownership alone authenticates a producer or proves the
+current serving source. Default direct `apply` still re-verifies both source
+images locally. The normal source preflight and deployment admission remain
+required before resuming any original consumer.
+
 ## Failure and rollback boundaries
 
 Before commit, leave the held consumer and all retained custody untouched and
