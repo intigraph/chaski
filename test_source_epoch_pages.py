@@ -107,3 +107,29 @@ def test_old_or_ambiguous_history_contract_refuses():
                    {'sha256': 'a' * 64, 'pages': True, 'bytes': 512, 'page_size': 512}):
         with pytest.raises(ValueError):
             pages.validate_history(digest, proof.MAX_FILE_BYTES)
+
+
+@pytest.mark.parametrize('sql', [
+    'CREATE /*comment*/ VIRTUAL TABLE sample USING unknown()',
+    'CREATE VIRTUAL TABLE "USING fts5" USING unknown()',
+    'CREATE VIRTUAL TABLE sample USING unknown()',
+])
+def test_virtual_module_tokens_cannot_hide_in_names_or_comments(sql):
+    class Connection:
+        def execute(self, query):
+            if query == 'PRAGMA table_list':
+                return [('main', 'sample', 'virtual', 1, 0, 0)]
+            return [(1, 'table', 'sample', 'sample', 0, sql)]
+    with pytest.raises(ValueError, match='virtual-table'):
+        pages._schema(Connection())
+
+
+@pytest.mark.parametrize('name', ['sample', '"USING unknown"', '`USING unknown`', '[USING unknown]'])
+def test_builtin_virtual_module_after_quoted_identifier_is_supported(name):
+    class Connection:
+        def execute(self, query):
+            if query == 'PRAGMA table_list':
+                return [('main', 'sample', 'virtual', 1, 0, 0)]
+            return [(1, 'table', 'sample', 'sample', 0,
+                     'CREATE VIRTUAL TABLE ' + name + ' USING fts5(body)')]
+    assert len(pages._schema(Connection())) == 1
