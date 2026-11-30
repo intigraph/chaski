@@ -70,7 +70,8 @@ def main():
         if not record.hash or record.hash.mode != "sha256" or record.hash.value != digest:
             raise RuntimeError(f"{name} differs from the wheel RECORD")
     for name, identity in [("chaski", "a post-commit and time-driven reactor"),
-                           ("chaski-event", "existing outbox"), ("chaski-once", "--metrics")]:
+                           ("chaski-event", "existing outbox"), ("chaski-once", "--metrics"),
+                           ("chaski-source-epoch-migrate", "--expected-plan-sha256")]:
         program = shutil.which(name)
         if not program or not Path(program).is_relative_to(prefix):
             raise RuntimeError(f"{name} is not the installed console script")
@@ -105,7 +106,7 @@ def main():
         if (report["focus"] != marker or report["transitions"] != 2
                 or any(report[key] is not True for key in ("fired", "unknown_preserved", "resolved"))):
             raise RuntimeError("installed canary round trip failed")
-    print(f"{version}: {len(modules)} installed modules; 3 console identities; "
+    print(f"{version}: {len(modules)} installed modules; 4 console identities; "
           "canary fired, UNKNOWN preserved, resolved")
 
 
