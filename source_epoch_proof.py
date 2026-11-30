@@ -1,7 +1,7 @@
 """Offline evidence for an initial, same-history native ownership adoption.
 
 This is not a replica bootstrap or a general source replacement. Both protected
-SQLite backups must contain exactly the same logical history and state. Only
+SQLite backups must retain byte-identical application pages and positions. Only
 the first native ownership marker and the explicitly adopted epoch may differ.
 No connection opened here can write a database or contact a service.
 """
@@ -17,6 +17,8 @@ import re
 import sqlite3
 import stat
 import time
+
+from source_epoch_pages import PROOF_SCHEMA, unchanged_page_history
 
 MAX_ROWS = 128_000_000
 MAX_BYTES = 128 * 1024**3
@@ -176,13 +178,12 @@ def prove_initial_adoption(before, after):
         new_cut = new.execute('SELECT COALESCE(MAX(id),0) FROM transactions').fetchone()[0]
         if type(old_cut) is not int or old_cut < 0 or old_cut != new_cut:
             raise ValueError('source transaction cut changed')
-        prior = logical_state(old, exclude=('log_epoch', 'ownership_enforcement'))
-        following = logical_state(new, exclude=('log_epoch', 'ownership_enforcement'))
-        if prior != following:
-            raise ValueError('source state or history changed')
+        prior = unchanged_page_history(old, new, before, after,
+                                       max_file_bytes=MAX_FILE_BYTES,
+                                       max_seconds=MAX_SECONDS)
         # Excluded epoch schema still has to be identical; only its values differ.
         query = "SELECT type,name,sql FROM sqlite_schema WHERE tbl_name='log_epoch' ORDER BY type,name"
         if old.execute(query).fetchall() != new.execute(query).fetchall():
             raise ValueError('epoch schema changed')
-        return {'schema': 'chaski-initial-adoption-proof/v1', 'before': previous,
+        return {'schema': PROOF_SCHEMA, 'before': previous,
                 'after': successor, 'cut': old_cut, 'history': prior}

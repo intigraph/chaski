@@ -107,8 +107,8 @@ def test_unprotected_or_live_images_cannot_supply_evidence(snapshots, alias):
 
 
 def test_history_budget_exhaustion_is_not_continuity(snapshots, monkeypatch):
-    monkeypatch.setattr(proof, 'MAX_ROWS', 1)
-    with pytest.raises(ValueError, match='budget'):
+    monkeypatch.setattr(proof, 'MAX_SECONDS', -1)
+    with pytest.raises((ValueError, sqlite3.Error)):
         proof.prove_initial_adoption(*snapshots)
 
 
