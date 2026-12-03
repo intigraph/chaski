@@ -1,0 +1,11 @@
+groups:
+  - name: chaski-admission
+    rules:
+      - alert: ChaskiEmitterStranded
+        expr: chaski_emitter_stranded == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Emitter {{ $labels.emitter }} cannot fit one item in the request burst'
+          description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'

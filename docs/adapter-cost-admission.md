@@ -28,3 +28,26 @@ rate bound. Wakeups remain bounded while the kind cannot fit.
 The schema addition is additive. A rollback to an older runner ignores the cost
 table; retain the database and all deadlines, inbox, outbox and bucket state.
 Source approval does not authorize deployment or releasing an operator hold.
+
+A floor above the **whole burst** sets `chaski_emitter_stranded{emitter}=1`,
+including after restart. Ordinary token waits, attainable-cap waits, and untyped
+failures do not set it. Stranded emitters count as suspended for reconcile
+completion, retain every deadline, and receive no successful catalogue stamp.
+The sample Prometheus rule in `monitoring/chaski-alerts.yml` alerts after five
+minutes. Load it through the deployment's normal Prometheus rule configuration.
+
+Catalogue completion is per emitter: when its priority-2 deadlines reach zero,
+its `adapter_reconcile.last_success` is stamped once. Its next scheduled pass
+can discover and drain even while another emitter's initial pass is still
+DRAINING. Daily pages share the existing request bucket at reconcile priority;
+they never purge the inbox or move the change cursor. A persisted per-emitter
+`reconcile_cycle` stores discovery cursor and phase, including across restart.
+Discovery attempts rotate so an unavailable daily adapter cannot block a peer.
+The initial catch-up cursor jump still requires discovery by every emitter.
+
+Upgrades resume an existing DRAINING run and stamp already-drained emitters on
+the next scheduler tick. Rollback ignores the additive cycle table; retain the
+whole database. The live acceptance check belongs after installation: verify a
+fresh catalogue stamp for each drained emitter within its next interval, confirm
+slow-emitter drain throughput, and verify the stranded alert is loaded and quiet
+for healthy emitters. Source tests alone do not establish that live outcome.
