@@ -608,3 +608,151 @@ def test_none_mode_draft_to_ready_at_same_head_emits_first_action():
     assert events[0]["action"]["job"] == "auto-merge"
     assert events[0]["action"]["head"] == draft["head"]
     assert events[0]["event_id"] == pl.event_id(ready["repo"], ready["number"], ready["head"], "auto-merge")
+
+
+# Forgejo REST fixtures use the fields documented by modules/structs/pull_review.go.
+FJ = pl.Config(repos=("owner/infra", "owner/config"), forge="forgejo",
+               forgejo_url="https://forge.example", trusted_logins=frozenset({"author", "reviewer"}),
+               verdict_logins=frozenset({"crew"}))
+
+
+def forgejo_api(*, reviews=(), comments=(), statuses=(), final=None, author="author", draft=False):
+    import copy
+    calls = []
+    detail = {"number": 7, "state": "open", "merged": False, "draft": draft,
+              "head": {"sha": H1, "ref": "feature"}, "title": "feature", "body": "",
+              "user": {"login": author}}
+    seen = {}
+
+    def get(cfg, path):
+        calls.append(path)
+        if "page=" in path:
+            base, query = path.split("?", 1)
+            if "page=1" not in query:
+                return []
+            if base.endswith("/pulls"):
+                return [copy.deepcopy(detail)]
+            if base.endswith("/reviews"):
+                return list(reviews)
+            if base.endswith("/comments"):
+                return list(comments)
+            if "/statuses/" in base:
+                return list(statuses)
+        seen[path] = seen.get(path, 0) + 1
+        return copy.deepcopy(final if final is not None and seen[path] > 1 else detail)
+    return get, calls, detail
+
+
+def fj_jobs(**kw):
+    get, _, _ = forgejo_api(**kw)
+    return [pl.judge(FJ, p) for p in pl.forgejo_prs(FJ, get)]
+
+
+def test_forgejo_reads_both_repos_and_emits_same_contract_with_forge():
+    get, calls, _ = forgejo_api()
+    prs = pl.forgejo_prs(FJ, get)
+    assert [p["repo"] for p in prs] == list(FJ.repos)
+    events = pl.records(FJ, prs, NOW)
+    assert len(events) == 2
+    a = events[0]["action"]
+    assert a == {"event_id": pl.event_id("forgejo:owner/infra", 7, H1, "review"),
+                 "forge": "forgejo", "repo": "owner/infra", "pr": 7, "head": H1,
+                 "job": "review", "item": None, "reason": "new-head-unreviewed",
+                 "observed_at": "2026-11-27T08:00:00Z"}
+    assert events[0]["item"].startswith("forgejo:owner/infra#7@")
+    assert a["event_id"] != pl.event_id("owner/infra", 7, H1, "review")
+    assert any("page=2" in path for path in calls)
+
+
+@pytest.mark.parametrize("state,expected", [("APPROVED", "auto-merge"), ("REQUEST_CHANGES", "task")])
+def test_forgejo_native_head_reviews(state, expected):
+    review = {"user": {"login": "reviewer"}, "state": state, "commit_id": H1,
+              "submitted_at": "2026-12-01T00:00:00Z", "dismissed": False}
+    assert all(j[0][0] == expected for j in fj_jobs(reviews=[review]))
+    for altered in ({"commit_id": H2}, {"user": {"login": "outsider"}},
+                    {"user": {"login": "author"}}, {"dismissed": True}):
+        assert all(j == [("review", "new-head-unreviewed")]
+                   for j in fj_jobs(reviews=[{**review, **altered}]))
+
+
+def test_forgejo_comments_red_checks_and_reruns():
+    comment = {"user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
+               "created_at": "2026-12-01T00:00:00Z"}
+    assert all(j == [("task", "changes-requested")] for j in fj_jobs(comments=[comment]))
+    red = {"id": 1, "context": "ci", "status": "failure"}
+    assert all(j == [("task", "ci-red")] for j in fj_jobs(statuses=[red]))
+    green = {**red, "id": 2, "status": "success"}
+    assert all(j == [("review", "new-head-unreviewed")] for j in fj_jobs(statuses=[green, red]))
+
+
+def test_forgejo_skips_untrusted_draft_closed_and_moved_heads():
+    assert fj_jobs(author="outsider") == []
+    assert fj_jobs(draft=True) == []
+    _, _, detail = forgejo_api()
+    for change in ({"head": {"sha": H2}}, {"state": "closed"}, {"merged": True}, {"draft": True}):
+        assert fj_jobs(final={**detail, **change}) == []
+
+
+def test_forgejo_pagination_and_failed_details_never_emit():
+    def paged(cfg, path):
+        return [{"id": 1}] if "page=1" in path else []
+    assert pl._forgejo_pages(FJ, "a", paged) == [{"id": 1}]
+    with pytest.raises(RuntimeError, match="pagination bound"):
+        pl._forgejo_pages(FJ, "a", lambda cfg, path: [{"id": 1}])
+    with pytest.raises(ValueError):
+        pl._forgejo_pages(FJ, "a", lambda cfg, path: {"message": "forbidden"})
+    get, _, _ = forgejo_api()
+
+    def failed(cfg, path):
+        if "/reviews" in path:
+            raise RuntimeError("unreadable")
+        return get(cfg, path)
+    with pytest.raises(RuntimeError, match="unreadable"):
+        pl.forgejo_prs(FJ, failed)
+
+
+def test_forgejo_configuration(tmp_path):
+    text = "repos: [owner/infra]\nforge: forgejo\nforgejo_url: https://forge.example\n"
+    cfg = pl.load_config(_write(tmp_path, text))
+    assert cfg.forge == "forgejo" and cfg.forgejo_token_env == "FORGEJO_TOKEN"
+    for bad in ("https://user:secret@forge.example", "file:///tmp/x", "https://forge.example/a",
+                "https://forge.example?token=secret", ""):
+        with pytest.raises(pl.ConfigError):
+            pl.load_config(_write(tmp_path, text.replace("https://forge.example", bad)))
+    with pytest.raises(pl.ConfigError):
+        pl.load_config(_write(tmp_path, "repos: [owner/infra]\nforge: typo\n"))
+
+
+def test_forgejo_http_auth_and_redirect_refusal(monkeypatch):
+    import io
+    captured = []
+
+    class Opener:
+        def open(self, req, timeout):
+            captured.append(req)
+            return io.BytesIO(b'[]')
+    monkeypatch.setenv("FORGEJO_TOKEN", "test-secret")
+    monkeypatch.setattr(pl.urllib.request, "build_opener", lambda handler: Opener())
+    assert pl._forgejo_get(FJ, "repos/owner/infra/pulls") == []
+    assert captured[0].get_header("Authorization") == "token test-secret"
+    assert captured[0].get_method() == "GET"
+    with pytest.raises(RuntimeError, match="redirect refused"):
+        pl._NoRedirect().redirect_request(None, None, 302, "", {}, "https://elsewhere.example")
+
+
+def test_forgejo_cli_selects_reader_and_failure_prints_no_records(tmp_path, monkeypatch, capsys):
+    config = _write(tmp_path, "repos: [owner/infra]\nforge: forgejo\n"
+                    "forgejo_url: https://forge.example\ntrusted_logins: [author]\n")
+    get, _, _ = forgejo_api()
+    reader = pl.forgejo_prs
+    monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: reader(cfg, get))
+    assert pl.main(["--config", str(config)]) == 0
+    [record] = json.loads(capsys.readouterr().out)
+    assert record["action"]["forge"] == "forgejo"
+
+    def failed(cfg):
+        raise RuntimeError("incomplete read")
+    monkeypatch.setattr(pl, "forgejo_prs", failed)
+    assert pl.main(["--config", str(config)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and "incomplete read" in captured.err

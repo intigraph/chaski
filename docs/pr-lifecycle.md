@@ -190,3 +190,49 @@ later ones fetch only missing commits.
 
 `chaski-pr-lifecycle --config C --fixture prs.json` runs offline against a
 JSON list of normalized PRs (see `test_pr_lifecycle.py`).
+
+## Forgejo source
+
+Run a separate adapter/emitter with `forge: forgejo` and `forgejo_url` set to
+its HTTP(S) origin, for example `https://forge.example`. `repos` remains a list
+of `owner/name` strings, so the same source can monitor multiple repositories.
+GitHub remains the default. Example Forgejo adapter configuration:
+
+```yaml
+forge: forgejo
+forgejo_url: https://forge.example
+forgejo_token_env: FORGEJO_TOKEN
+repos: [owner/infra, owner/config]
+trusted_logins: [operator, reviewer]
+verdict_logins: [operator]
+max_prs_per_repo: 30
+timeout_s: 60
+```
+
+Supply the read token through the named environment variable, never YAML or
+command arguments. The token needs repository/issue read access for private
+PRs and comments. Redirects are refused. Forgejo supplies no GitHub author
+association: only explicit `trusted_logins` and `verdict_logins` recruit work.
+Review policy still comes from `quipu_url`; an absent or unreadable policy
+keeps review required.
+
+The source reads open pulls, native reviews, issue comments and head commit
+statuses through `/api/v1`. Native `REQUEST_CHANGES` maps to the shared
+change-request verdict; dismissed reviews do not count. The newest status ID
+for each context wins. All reported contexts are considered, since this
+source does not read branch-protection requiredness. Approvals are tied to
+the exact head; GitHub's base-merge carry proof is not used for Forgejo.
+
+Lists use bounded pagination (50 requested rows per page, at most 11 pages,
+including an empty terminal page). Reaching that bound or failing a detail
+read exits nonzero with no events. At most `max_prs_per_repo` open PRs per
+repository are judged; larger lists produce a truncation diagnostic. A final
+PR read rejects closed, merged, changed-head or changed-draft PRs.
+
+Forgejo actions use the same fields and job/reason values as the current
+handoff above, plus `"forge": "forgejo"`. Their event IDs hash
+`forgejo:repo|pr|head|job`, and emitter item keys start with `forgejo:` to avoid
+colliding with GitHub. GitHub IDs and records are unchanged. Configure a
+separate JSONL sink and a consumer that recognizes the Forgejo discriminator
+before enabling this emitter; source publication does not install that
+consumer or deploy the configuration.
