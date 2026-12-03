@@ -1,0 +1,23 @@
+rule_files:
+  - chaski-alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'chaski_emitter_stranded{emitter="healthy"}'
+        values: '0x10'
+      - series: 'chaski_emitter_stranded{emitter="stuck"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ChaskiEmitterStranded
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ChaskiEmitterStranded
+        exp_alerts:
+          - exp_labels:
+              emitter: stuck
+              severity: warning
+            exp_annotations:
+              summary: 'Emitter stuck cannot fit one item in the request burst'
+              description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'

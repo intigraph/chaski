@@ -408,7 +408,9 @@ def test_a_drain_longer_than_a_day_does_not_retrigger(tmp_path, monkeypatch):
     assert recon.state == "stream"
     assert set(conn.execute("SELECT emitter,last_success FROM adapter_reconcile")) == {("a", done), ("b", done)}
     assert not recon.should_enter(done + 1)                  # no immediate re-entry
-    assert recon.should_enter(done + 86400)                  # next daily pass, after the cooldown
+    assert not recon.should_enter(done + 86400)              # daily passes no longer jump the cursor
+    recon.step(done + 86400)
+    assert conn.execute("SELECT COUNT(*) FROM reconcile_cycle WHERE phase != 'complete'").fetchone()[0] == 2
 
 
 def test_emitter_set_change_aborts_a_persisted_run(tmp_path, monkeypatch):
@@ -711,3 +713,117 @@ def test_reconcile_work_runs_within_a_bounded_number_of_live_batches(tmp_path, m
     # Each reconcile batch carries only reconcile items, charged to the reconcile class.
     sent = [c[1]["items"] for c in adapters.calls if "items" in c[1]]
     assert all(all(i.startswith("rec") for i in s) or all(i.startswith("live") for i in s) for s in sent)
+
+
+@pytest.mark.parametrize("stranded", [False, True])
+def test_slow_or_stranded_emitter_never_withholds_another_daily_pass(tmp_path, monkeypatch, stranded):
+    conn, budget, runners, recon, adapters, feed = build(tmp_path, monkeypatch)
+    run_until(recon, 0.0, "draining")
+    # Upgrade an already DRAINING database; one emitter cannot drain.
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='reconcile_cycle'").fetchone():
+        conn.execute("DELETE FROM reconcile_cycle")
+    if stranded:
+        runners[1]._min_cost = {"evaluate": 41}
+        runners[1]._persist_min_cost("evaluate")
+    conn.execute("DELETE FROM adapter_deadlines WHERE emitter='a' AND priority=2")
+    conn.commit()
+    recon.step(1000)
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='a'").fetchone() == (1000,)
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='b'").fetchone() is None
+    assert conn.execute("SELECT COUNT(*) FROM adapter_deadlines WHERE emitter='b'").fetchone()[0] == 7
+    assert recon.state == ("stream" if stranded else "draining")
+    # Restart does not re-stamp A or lose B's retained work / learned floor.
+    runners = [inc.ChangeRunner(r.emitter, conn, Sink(), request_budget=budget, call_requests=10)
+               for r in runners]
+    recon = rc.Reconciler(conn, feed, runners, budget, page_requests=10, head=lambda: 10_000)
+    recon.step(1001)
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='a'").fetchone() == (1000,)
+    assert runners[1].stranded == stranded
+    cursor = conn.execute("SELECT tx FROM change_cursor").fetchone()
+    calls = len(adapters.calls)
+    for now in range(87400, 87500):
+        recon.step(now)
+        runners[0].tick(now)
+    recon.step(87501)
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='a'").fetchone()[0] > 87400
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='b'").fetchone() is None
+    assert conn.execute("SELECT tx FROM change_cursor").fetchone() == cursor
+    assert any(label == "a" and req.get("discover") for label, req in adapters.calls[calls:])
+    assert runners[0].runs["ok"] > 0  # a real evaluation, not merely a new completion stamp
+    assert conn.execute("SELECT COUNT(*) FROM adapter_deadlines WHERE emitter='b'").fetchone()[0] == 7
+    runners[1]._publish()
+    assert f'chaski_emitter_stranded{{emitter="b"}} {int(stranded)}' in runners[1].metrics(lambda x: x)
+
+
+def test_daily_discovery_restart_keeps_page_cursor_and_failure_does_not_block_peer(tmp_path, monkeypatch):
+    conn, budget, runners, recon, adapters, feed = build(tmp_path, monkeypatch)
+    run_until(recon, 0.0, "draining")
+    conn.execute("DELETE FROM adapter_deadlines")
+    conn.commit()
+    recon.step(1000)
+    original = inc.call
+
+    def failing(emitter, request=None):
+        if request and request.get("discover") and emitter.label == "a":
+            raise RuntimeError("offline")
+        return original(emitter, request)
+
+    monkeypatch.setattr(inc, "call", failing)
+    for now in range(87400, 87404):
+        recon.step(now)
+    cursor = conn.execute("SELECT cursor FROM reconcile_cycle WHERE emitter='b'").fetchone()[0]
+    assert cursor is not None
+    recon = rc.Reconciler(conn, feed, runners, budget, page_requests=10, head=lambda: 10_000)
+    for now in range(87500, 87510):
+        recon.step(now)
+        runners[1].tick(now)
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='b'").fetchone()[0] > 87400
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='a'").fetchone() == (1000,)
+
+
+def test_daily_pages_fit_attainable_tokens_under_live_pressure(tmp_path, monkeypatch):
+    conn, budget, runners, recon, adapters, feed = build(tmp_path, monkeypatch)
+    run_until(recon, 0.0, "draining")
+    conn.execute("DELETE FROM adapter_deadlines WHERE emitter='a'")
+    conn.commit()
+    recon.step(1000)
+    recon.page_requests = 40
+    calls = len(adapters.calls)
+    for now in range(87400, 96000, 60):
+        # Ongoing feed/live traffic leaves at most ten tokens. The nominal
+        # burst-sized discovery reservation could never run in this workload.
+        budget.tokens, budget.updated = 10.0, float(now)
+        budget._peak_cur = budget._peak_prev = 10.0
+        budget._peak_start = float(now)
+        budget.demand[rc.LIVE] = float(now)
+        recon.step(float(now))
+        runners[0].tick(float(now))
+    pages = [req for label, req in adapters.calls[calls:] if label == 'a' and req.get('discover')]
+    assert len(pages) == 3
+    assert all(req['budget']['max_requests'] == 10 for req in pages)
+    assert conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter='a'").fetchone()[0] > 87400
+    assert conn.execute("SELECT COUNT(*) FROM adapter_deadlines WHERE emitter='b'").fetchone()[0] == 7
+
+
+def test_daily_page_wakes_a_runner_parked_until_tomorrow(tmp_path, monkeypatch):
+    from chaski import Reactor
+    conn, budget, runners, recon, adapters, feed = build(tmp_path, monkeypatch)
+    run_until(recon, 0.0, "draining")
+    conn.execute("DELETE FROM adapter_deadlines")
+    conn.commit()
+    recon.step(1000)
+    reactor = Reactor(None, [], tmp_path / 'cursor', 60)
+    reactor.runners = runners
+    reactor.reconciler = recon
+    # A ready stream with no dirty keys: only daily discovery can wake A.
+    feed.ready = True
+    feed.poll = lambda now: None
+    feed.take_dirty = lambda: set()
+    reactor.change_feed = feed
+    reactor._initialize_timers(87400)
+    for r in runners:
+        reactor.deadlines.set(('runner', r.emitter.label), 200000)
+    reactor.tick(87400)
+    assert runners[0].runs['ok'] == 1
+    assert any(label == 'a' and 'items' in req for label, req in adapters.calls)
+    assert recon.take_dirty() == set()

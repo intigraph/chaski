@@ -18,6 +18,8 @@ drove quipu to 5.7 req/s. Instead:
   them (and every tracked item) as priority-2 deadlines, then in ONE
   transaction purges the superseded inbox, recomputes its projections and jumps
   the cursor to W. DRAINING evaluates those deadlines below live work.
+  Each emitter completes and renews its catalogue independently; a slow or
+  stranded peer cannot hold back its daily pass.
 
 Reconcile mode is all-or-nothing: if any change emitter lacks the reconcile or
 budget-cap contract the cursor never jumps (it would skip changes that emitter
@@ -59,6 +61,10 @@ CREATE TABLE IF NOT EXISTS reconcile_run (
 CREATE TABLE IF NOT EXISTS reconcile_emitter (
  run_id INTEGER NOT NULL, emitter TEXT NOT NULL, cursor TEXT, complete INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(run_id, emitter));
+CREATE TABLE IF NOT EXISTS reconcile_cycle (
+ emitter TEXT PRIMARY KEY, cursor TEXT,
+ phase TEXT NOT NULL CHECK(phase IN ('discovering','draining','complete')),
+ last_attempt REAL NOT NULL DEFAULT 0);
 """
 
 
@@ -315,6 +321,7 @@ class Reconciler:
         self.unknown = 0
         self.purge_seconds = None
         self.retry_at = 0.0
+        self.dirty = set()  # daily pages must wake runners parked until tomorrow
         # Discovery progress (aegis-p1u4): the change cursor is static while a run
         # discovers, so without these "slow" and "stuck" look identical from outside.
         self.discover_pages = {}         # emitter -> successful pages since start
@@ -353,7 +360,8 @@ class Reconciler:
     def remaining(self) -> int:
         # A suspended emitter (broken cost contract) keeps its deadlines for after a
         # restart but must not wedge DRAINING for the healthy ones.
-        labels = [r.emitter.label for r in self.runners if not getattr(r, "suspended", False)]
+        labels = [r.emitter.label for r in self.runners if not getattr(r, "suspended", False)
+                  and not getattr(r, "stranded", False)]
         if not labels:
             return 0
         marks = ",".join("?" * len(labels))
@@ -384,9 +392,11 @@ class Reconciler:
 
     def reconcile_due(self, now: float) -> str | None:
         """'new' for a changed subscription (no stored pass), 'daily' when the
-        catalogue pass is due. The pass is stamped when a run COMPLETES."""
+        catalogue pass is due. Each emitter is stamped after its own drain."""
         due = None
         for runner in self.runners:
+            if getattr(runner, "suspended", False) or getattr(runner, "stranded", False):
+                continue
             row = self.conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter=?",
                                     (runner.emitter.label,)).fetchone()
             if row is None:
@@ -396,9 +406,9 @@ class Reconciler:
         return due
 
     def should_enter(self, now: float) -> bool:
-        """Only from STREAM. A changed subscription enters at once; the daily pass
-        and the lag/backlog triggers all respect the cooldown after a completed run,
-        so a drain longer than a day cannot re-trigger itself."""
+        """Only from STREAM. New subscriptions enter at once. Legacy daily entry
+        and lag/backlog catch-up respect the global cooldown; established daily
+        cycles advance separately without a shared cursor jump."""
         if not self.is_eligible or self.state != "stream":
             return False
         due = self.reconcile_due(now)
@@ -406,7 +416,8 @@ class Reconciler:
             return True
         lag = self.feed.lag
         backlog = self.backlog()
-        triggered = due == "daily" or (lag is not None and lag > self.max_lag_tx) or backlog > self.max_backlog
+        daily = due == "daily" and not self.conn.execute("SELECT 1 FROM reconcile_cycle LIMIT 1").fetchone()
+        triggered = daily or (lag is not None and lag > self.max_lag_tx) or backlog > self.max_backlog
         if not triggered:
             return False
         row = self.run()
@@ -466,23 +477,31 @@ class Reconciler:
             " priority=MIN(priority,excluded.priority)",
             [(label, item, self._now) for label, item in sorted(rows)])
 
-    def discover_step(self, now: float) -> bool:
+    def discover_step(self, now: float, daily=False) -> bool:
         """Run at most one discover page; True when every emitter is complete."""
         run_id, target = self.run()[:2]
         pending = self.conn.execute(
             "SELECT emitter,cursor FROM reconcile_emitter WHERE run_id=? AND complete=0 ORDER BY emitter",
             (run_id,)).fetchall()
+        if daily:
+            pending = self.conn.execute(
+                "SELECT emitter,cursor FROM reconcile_cycle WHERE phase='discovering'"
+                " ORDER BY last_attempt,emitter").fetchall()
         if not pending:
             return True
         label, cursor = pending[0]
         runner = next(r for r in self.runners if r.emitter.label == label)
-        if getattr(runner, "suspended", False):
+        if daily:
+            self.conn.execute("UPDATE reconcile_cycle SET last_attempt=? WHERE emitter=?", (now, label))
+            self.conn.commit()
+        if getattr(runner, "suspended", False) or (daily and getattr(runner, "stranded", False)):
             return False   # UNKNOWN until restart: the run cannot complete without it
-        if not self.budget.try_reserve(DISCOVER, self.page_requests, now):
+        reservation = min(self.page_requests, self.budget.attainable(now)) if daily else self.page_requests
+        if not self.budget.try_reserve(RECONCILE if daily else DISCOVER, reservation, now):
             return False
         request = {"discover": True, "now": now, "as_of_tx": target,
                    "cursor": None if cursor is None else json.loads(cursor),
-                   "budget": {"max_requests": self.page_requests}}
+                   "budget": {"max_requests": reservation}}
         from incremental import call, strings
         try:
             out = call(runner.emitter, request)
@@ -493,7 +512,7 @@ class Reconciler:
             LOG.warning("reconcile discover %s UNKNOWN (page retried later): %s", label, exc)
             return False
         before = self.budget.violations.get(label, 0)
-        self.budget.settle(self.page_requests, out.get("cost"), label)
+        self.budget.settle(reservation, out.get("cost"), label)
         if self.budget.violations.get(label, 0) > before:
             # Same contract as ChangeRunner._call: the page is discarded, the emitter suspended.
             runner.suspended = True
@@ -517,12 +536,19 @@ class Reconciler:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             self._queue(runner, items, include_tracked=cursor is None)
-            self.conn.execute("UPDATE reconcile_emitter SET cursor=?, complete=? WHERE run_id=? AND emitter=?",
-                              (None if complete else json.dumps(next_cursor), int(complete), run_id, label))
+            if daily:
+                self.conn.execute("UPDATE reconcile_cycle SET cursor=?,phase=? WHERE emitter=?",
+                                  (None if complete else json.dumps(next_cursor),
+                                   "draining" if complete else "discovering", label))
+            else:
+                self.conn.execute("UPDATE reconcile_emitter SET cursor=?, complete=? WHERE run_id=? AND emitter=?",
+                                  (None if complete else json.dumps(next_cursor), int(complete), run_id, label))
             self.conn.execute("COMMIT")
         except BaseException:
             self.conn.execute("ROLLBACK")
             raise
+        if daily:
+            self.dirty.add(label)
         pages = self.discover_pages[label] = self.discover_pages.get(label, 0) + 1
         self.discover_items[label] = self.discover_items.get(label, 0) + len(items)
         self.discover_last_success[label] = now
@@ -556,6 +582,9 @@ class Reconciler:
             self.conn.execute(trigger)
             assert_inbox_projection(self.conn)
             self.conn.execute("INSERT OR REPLACE INTO change_cursor VALUES (1,?)", (target,))
+            self.conn.execute("DELETE FROM reconcile_cycle")
+            self.conn.executemany("INSERT INTO reconcile_cycle (emitter,phase) VALUES (?,'draining')",
+                                  [(r.emitter.label,) for r in self.runners])
             self.conn.execute("UPDATE reconcile_run SET state='draining' WHERE id=1")
             self.conn.execute("COMMIT")
         except BaseException:
@@ -592,6 +621,7 @@ class Reconciler:
         """Advance the machine. Returns 'jumped' when the cursor moved to W."""
         state = self.state
         if state == "stream":
+            self.advance_cycles(now)
             if self.should_enter(now):
                 self.enter(now)
             return None
@@ -613,20 +643,61 @@ class Reconciler:
                     return None
                 return "jumped"
             return None
-        if state == "draining" and self.remaining() == 0:
-            # Stamp the catalogue pass at COMPLETION, so the next daily pass and
-            # the cooldown both count from the end of the drain.
-            self.conn.execute("BEGIN IMMEDIATE")
-            try:
-                self.conn.executemany("INSERT OR REPLACE INTO adapter_reconcile VALUES (?,?)",
-                                      [(r.emitter.label, now) for r in self.runners])
+        if state == "draining":
+            self.advance_cycles(now)
+            if self.remaining() == 0:
                 self.conn.execute("UPDATE reconcile_run SET state='stream', completed=? WHERE id=1", (now,))
-                self.conn.execute("COMMIT")
-            except BaseException:
-                self.conn.execute("ROLLBACK")
-                raise
-            LOG.warning("RECONCILE complete: back to stream mode, cooldown %ss", self.cooldown_s)
+                self.conn.commit()
+                LOG.warning("RECONCILE complete: back to stream mode, cooldown %ss", self.cooldown_s)
         return None
+
+    def advance_cycles(self, now: float) -> None:
+        """Finish and renew emitters independently, without moving the feed cursor.
+
+        Seed a legacy DRAINING run lazily. The completion and stamp commit
+        together so restart cannot stamp the same pass twice.
+        """
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            labels = {r.emitter.label for r in self.runners}
+            for (label,) in self.conn.execute("SELECT emitter FROM reconcile_cycle").fetchall():
+                if label not in labels:
+                    self.conn.execute("DELETE FROM reconcile_cycle WHERE emitter=?", (label,))
+            for runner in self.runners:
+                label = runner.emitter.label
+                if self.state == "draining":
+                    discovered = self.conn.execute(
+                        "SELECT 1 FROM reconcile_emitter WHERE run_id=? AND emitter=? AND complete=1",
+                        (self.run()[0], label)).fetchone()
+                    self.conn.execute("INSERT OR IGNORE INTO reconcile_cycle (emitter,phase) VALUES (?,?)",
+                                      (label, "draining" if discovered else "discovering"))
+                if getattr(runner, "suspended", False) or getattr(runner, "stranded", False):
+                    continue  # retained work is not a successful pass
+                row = self.conn.execute("SELECT phase FROM reconcile_cycle WHERE emitter=?", (label,)).fetchone()
+                if row is None:
+                    continue
+                if row[0] == "draining":
+                    pending = self.conn.execute("SELECT 1 FROM adapter_deadlines WHERE emitter=?"
+                                                " AND priority=2 LIMIT 1", (label,)).fetchone()
+                    if not pending:
+                        self.conn.execute("INSERT OR REPLACE INTO adapter_reconcile VALUES (?,?)", (label, now))
+                        self.conn.execute("UPDATE reconcile_cycle SET phase='complete' WHERE emitter=?", (label,))
+                elif row[0] == "complete":
+                    stamp = self.conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter=?",
+                                              (label,)).fetchone()
+                    if stamp is None or now - stamp[0] >= runner.emitter.interval_s:
+                        self.conn.execute("UPDATE reconcile_cycle SET phase='discovering',cursor=NULL,"
+                                          " last_attempt=0 WHERE emitter=?", (label,))
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        if self.conn.execute("SELECT 1 FROM reconcile_cycle WHERE phase='discovering' LIMIT 1").fetchone():
+            self.discover_step(now, daily=True)
+
+    def take_dirty(self):
+        dirty, self.dirty = self.dirty, set()
+        return dirty
 
     def next_wakeup(self, now: float) -> float:
         state = self.state

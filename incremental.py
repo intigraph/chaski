@@ -287,6 +287,12 @@ class ChangeRunner(Runner):
             return max(1, base * cap // self.call_requests)
         return base
 
+    @property
+    def stranded(self):
+        """A proven one-item floor cannot fit the burst; token waits do not count."""
+        return self.request_budget is not None and any(
+            floor > self.request_budget.burst for floor in self._min_cost.values())
+
     def _reservation(self, kind, items=None, now=None):
         """Requests to pre-reserve for one call of this kind (aegis-g68w.14).
 
@@ -620,7 +626,7 @@ class ChangeRunner(Runner):
                                       (self.emitter.label,)).fetchone()
         snap.update(change_pending=pending, deadlines=count, next_due=due or 0,
                     not_admitted=dict(self.not_admitted), started_at=self._started_at,
-                    min_call_cost=dict(self._measured_cost))
+                    min_call_cost=dict(self._measured_cost), stranded=self.stranded)
         return snap
 
     def metrics(self, esc):
@@ -632,6 +638,7 @@ class ChangeRunner(Runner):
             lines.append(f'chaski_emitter_{name}{{emitter="{esc(self.emitter.label)}"}} {value}')
         if self.request_budget is not None:
             label = esc(self.emitter.label)
+            lines.append(f'chaski_emitter_stranded{{emitter="{label}"}} {int(s.get("stranded", False))}')
             # aegis-exe6.1: refusals are not failures, but they are not health either.
             for reason in ("priority", "tokens", "cost_exceeds_cap"):
                 lines.append(f'chaski_emitter_not_admitted_total{{emitter="{label}",reason="{reason}"}} '

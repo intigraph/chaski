@@ -310,6 +310,7 @@ class Reactor:
                 if self.reconciler.step(now) == 'jumped':
                     self._resume_after_jump()
                     runners_due.update(self._runner_by_label)
+                runners_due.update(self.reconciler.take_dirty())
                 self.deadlines.set(('reconcile', ''), self.reconciler.next_wakeup(now))
             paused = self.reconciler.paused
             if paused:
