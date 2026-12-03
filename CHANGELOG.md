@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/intigraph/chaski/compare/v0.11.0...v0.12.0) (2026-12-03)
+
+
+### Features
+
+* **pr-lifecycle:** read Forgejo pull request lifecycle state ([#119](https://github.com/intigraph/chaski/issues/119)) ([757fd2d](https://github.com/intigraph/chaski/commit/757fd2dc076610400b7bf70c77bdb3d16dc209ec))
+
 ## [0.11.0](https://github.com/intigraph/chaski/compare/v0.10.0...v0.11.0) (2026-12-03)
 
 
