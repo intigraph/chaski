@@ -1,3 +1,5 @@
+# GitHub is the default source. For a separate Forgejo emitter, see the
+# Forgejo configuration and sink requirements in docs/pr-lifecycle.md.
 # chaski-pr-lifecycle adapter config (docs/pr-lifecycle.md, aegis-za4f.21).
 # The intigraph repos crew opens PRs in.
 repos:

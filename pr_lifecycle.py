@@ -1,8 +1,8 @@
 """PR lifecycle verdict adapter (aegis-za4f.21, docs/pr-lifecycle.md).
 
 Chaski recruits the next PR step from PR state, so no crew member has to
-notice it. Each run reads the open PRs of the configured repos from the GitHub
-GraphQL API (two bounded calls per batch) and prints one emitter record per
+notice it. Each run reads the open PRs of the configured repos from GitHub
+GraphQL (default) or Forgejo REST and prints one emitter record per
 action the current head needs:
 
     review  open, non-draft PR whose current head has no review verdict
@@ -67,6 +67,7 @@ import shlex
 import subprocess
 import sys
 import urllib.request
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -111,6 +112,9 @@ class Config:
     quipu_url: str | None = None
     git_cache: str | None = None
     git: tuple[str, ...] = ("git",)
+    forge: str = "github"
+    forgejo_url: str | None = None
+    forgejo_token_env: str = "FORGEJO_TOKEN"
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -159,6 +163,20 @@ def load_config(path: Path | str) -> Config:
     quipu = doc.get("quipu_url")
     if quipu is not None and not (isinstance(quipu, str) and URL_RE.fullmatch(quipu)):
         raise ConfigError("quipu_url must be an http(s) URL")
+    forge = doc.get("forge", "github")
+    if forge not in ("github", "forgejo"):
+        raise ConfigError("forge must be github or forgejo")
+    forgejo_url = doc.get("forgejo_url")
+    if forge == "forgejo":
+        if not isinstance(forgejo_url, str):
+            raise ConfigError("forgejo_url must be an http(s) origin without credentials")
+        parsed = urllib.parse.urlsplit(forgejo_url or "")
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/")):
+            raise ConfigError("forgejo_url must be an http(s) origin without credentials")
+    token_env = doc.get("forgejo_token_env", "FORGEJO_TOKEN")
+    if not isinstance(token_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
+        raise ConfigError("forgejo_token_env must be an environment variable name")
     cache = doc.get("git_cache")
     if cache is not None and not (isinstance(cache, str) and cache.startswith("/")):
         raise ConfigError("git_cache must be an absolute directory path")
@@ -167,7 +185,8 @@ def load_config(path: Path | str) -> Config:
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
-                  carry_verdicts_over_base_merges=carry, quipu_url=quipu, git_cache=cache, git=git)
+                  carry_verdicts_over_base_merges=carry, quipu_url=quipu, git_cache=cache, git=git,
+                  forge=forge, forgejo_url=forgejo_url, forgejo_token_env=token_env)
 
 
 # ---------------------------------------------------------------- judgement
@@ -331,10 +350,13 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
     out = []
     for pr in prs:
         for job, reason in judge(cfg, pr):
-            eid = event_id(pr["repo"], pr["number"], pr["head"], job)
+            identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
+            eid = event_id(identity, pr["number"], pr["head"], job)
             action = {"event_id": eid, "repo": pr["repo"], "pr": pr["number"], "head": pr["head"],
                       "job": job, "item": seed_item(cfg, pr), "reason": reason, "observed_at": observed}
-            out.append({"item": f"{pr['repo']}#{pr['number']}@{pr['head']}:{job}", "verdict": "READY",
+            if cfg.forge == "forgejo":
+                action["forge"] = "forgejo"
+            out.append({"item": f"{identity}#{pr['number']}@{pr['head']}:{job}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
     return out
 
@@ -632,6 +654,99 @@ def add_details(cfg: Config, prs: list[dict]) -> list[dict]:
     return out
 
 
+# ---------------------------------------------------------------- Forgejo read
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("Forgejo redirect refused")
+
+
+def _forgejo_get(cfg: Config, path: str):
+    """Read only the configured origin; never forward the token on redirects."""
+    headers = {"Accept": "application/json", "User-Agent": "chaski-pr-lifecycle/1"}
+    token = os.environ.get(cfg.forgejo_token_env)
+    if token:
+        headers["Authorization"] = f"token {token}"
+    req = urllib.request.Request(cfg.forgejo_url.rstrip("/") + "/api/v1/" + path, headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=cfg.timeout_s) as resp:
+            raw = resp.read(4_000_001)
+        if len(raw) > 4_000_000:
+            raise ValueError("response too large")
+        return json.loads(raw)
+    except Exception as exc:
+        # HTTP error bodies and URLs are not safe diagnostics for credentials.
+        raise RuntimeError(f"Forgejo read failed ({type(exc).__name__}); no events") from None
+
+
+def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
+    """Bounded pagination, including an empty terminal page. A cap is UNKNOWN."""
+    rows = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, 12):
+        batch = get(cfg, f"{path}{sep}limit=50&page={page}")
+        if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
+            raise ValueError("Forgejo list unreadable")
+        if not batch:
+            return rows
+        rows.extend(batch)
+    raise RuntimeError("Forgejo pagination bound reached; no events")
+
+
+def forgejo_prs(cfg: Config, get=_forgejo_get) -> list[dict]:
+    """Normalize Forgejo REST PRs to the shared judge's input contract.
+
+    Forgejo has no GitHub authorAssociation: only explicit trusted/verdict
+    logins count. No commit-chain proof is attempted, so approvals never carry
+    across a changed head. Any failed detail read aborts the run before output.
+    """
+    out = []
+    for repo in cfg.repos:
+        root = f"repos/{repo}"
+        pulls = _forgejo_pages(cfg, root + "/pulls?state=open&sort=recentupdate", get)
+        if len(pulls) > cfg.max_prs_per_repo:
+            print(f"pr-lifecycle: {repo}: open PR limit reached (truncated)", file=sys.stderr)
+        for listed in pulls[:cfg.max_prs_per_repo]:
+            number = listed["number"]
+            if type(number) is not int or number < 1:
+                raise ValueError("invalid Forgejo PR number")
+            path = f"{root}/pulls/{number}"
+            p = get(cfg, path)
+            head = p["head"]["sha"]
+            if not isinstance(head, str) or not SHA_RE.fullmatch(head):
+                raise ValueError("invalid Forgejo head")
+            if p.get("state") != "open" or p.get("merged") is not False:
+                continue
+            normalized = {"repo": repo, "number": number, "head": head,
+                          "head_ref_oid": head, "head_ref": p["head"]["ref"],
+                          "draft": p.get("draft", False), "title": p.get("title") or "",
+                          "body": p.get("body") or "", "author": p["user"]["login"],
+                          "author_is_bot": p["user"].get("type") == "bot"}
+            if skipped(cfg, normalized):
+                continue
+            reviews = _forgejo_pages(cfg, path + "/reviews", get)
+            comments = _forgejo_pages(cfg, f"{root}/issues/{number}/comments", get)
+            statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
+            # API status IDs are monotonic. Collapse reruns before judging.
+            statuses.sort(key=lambda c: c["id"])
+            normalized.update(
+                reviews=[{"state": {"REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(r["state"], r["state"]),
+                          "author": r["user"]["login"], "commit": r["commit_id"],
+                          "at": r["submitted_at"]} for r in reviews if not r.get("dismissed")],
+                comments=[{"author": c["user"]["login"], "body": c["body"],
+                           "at": c["created_at"]} for c in comments],
+                checks=list({c["context"]: {"name": c["context"], "state": c["status"].upper(),
+                                            "required": False} for c in statuses}.values()),
+                reviews_complete=True, comments_complete=True, checks_complete=True,
+                commits_complete=False)
+            final = get(cfg, path)
+            if (final["head"]["sha"] != head or final.get("state") != "open"
+                    or final.get("merged") is not False or final.get("draft", False) != normalized["draft"]):
+                continue
+            out.append(normalized)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="chaski-pr-lifecycle", description=__doc__.splitlines()[0])
     add_version_argument(ap, "chaski-pr-lifecycle")
@@ -643,8 +758,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
         else:
-            prs = add_details(cfg, list_open(cfg))
-        prs = add_merge_proofs(cfg, add_review_modes(cfg, prs))
+            prs = forgejo_prs(cfg) if cfg.forge == "forgejo" else add_details(cfg, list_open(cfg))
+        prs = add_review_modes(cfg, prs)
+        if cfg.forge == "github":
+            prs = add_merge_proofs(cfg, prs)
         out = records(cfg, prs, dt.datetime.now(dt.timezone.utc))
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
