@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/intigraph/chaski/compare/v0.13.0...v0.13.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **lifecycle:** recruit exact-head review for workflow changes ([#123](https://github.com/intigraph/chaski/issues/123)) ([0671f26](https://github.com/intigraph/chaski/commit/0671f262fee63f471c2a68824ee1f626fea19e9c))
+
 ## [0.13.0](https://github.com/intigraph/chaski/compare/v0.12.0...v0.13.0) (2026-12-05)
 
 
