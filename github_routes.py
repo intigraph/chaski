@@ -963,11 +963,14 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
                 per_name[k] = r
         red: dict[str, list[dict]] = {}
         for r in per_name.values():
-            if r["status"] == TERMINAL_RUN and (r["conclusion"] or "") in RED and r["sha"]:
+            if (r["etype"] == "GitHubWorkflowRun" and r["name"] in repo_cfg.required_checks
+                    and r["status"] == TERMINAL_RUN and r["conclusion"] in {"failure", "timed_out"}
+                    and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])):
                 red.setdefault(r["sha"], []).append(r)
         for sha, failed in red.items():
             put("triage", f"branch/{repo_cfg.default_branch}", sha, READY, None, {
                 "repo": repo, "branch": repo_cfg.default_branch, "head_sha": sha,
+                "required_checks": list(repo_cfg.required_checks),
                 "failed": [{"name": r["name"], "type": r["etype"], "conclusion": r["conclusion"], "at": r["at"],
                             "url": r["url"], "attempt": r["attempt"]}
                            for r in sorted(failed, key=lambda r: r["name"] or "")]})

@@ -382,3 +382,43 @@ def test_trigger_at_is_the_latest_event_fact_per_kind():
     assert gw.spawn_latency(triage, gr.epoch("2026-11-21T02:11:30Z")) == \
         "event_to_spawn_s=90 trigger=2026-11-21T02:10:00Z"
     assert gw.spawn_latency({"facts": {}}, 0) == "event_to_spawn_s=UNKNOWN"
+
+
+def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path):
+    from test_github_routes import MAIN_SHA, variant
+
+    doc = cfg_doc(tmp_path)
+    doc['repos'][REPO]['required_checks'] = ['ci', 'other']
+    cfg = gr.parse_config(doc)
+    ledger = gw.Ledger(cfg.ledger)
+    items, spawner = gw.make_ports(cfg)
+    red = variant('workflow_run.completed', 'red', {'githubConclusion': 'failure'})
+    second = variant('workflow_run.completed', 'second', {'githubConclusion': 'timed_out'},
+                     subject='github.WFR_second', subject_props={'githubName': 'other'})
+    now = ts(GREEN_AT) + 3600
+    try:
+        for episodes in ([red], [red, second], [red]):
+            event = events_for(cfg, episodes, now)['triage']
+            assert gw.deliver(event, cfg, ledger, items, spawner, now)[0] == 0
+        assert len(lines(tmp_path / 'items.jsonl')) == 1
+        calls = lines(tmp_path / 'spawns.jsonl')
+        assert len(calls) == 1
+        assert calls[0]['argv'][4:6] == ['--job', 'task']
+        assert calls[0]['argv'][-2:] == ['--head', MAIN_SHA]
+        req = lines(tmp_path / 'items.jsonl')[0]['request']
+        body = gw.item_body(req)
+        assert 'Never automatically revert a revert' in body
+        assert 'Re-run failed jobs exactly once' in body
+        assert 'green parent' in body
+        assert 'never poll' in body
+        assert req['facts']['failed'][0]['url']
+        bad = json.loads(event['evidence'])
+        bad['facts']['head_sha'] = 'f' * 40
+        with pytest.raises(gw.RequestError, match='exact default-branch sha'):
+            gw.parse_request({**event, 'evidence': json.dumps(bad)}, cfg)
+        bad = json.loads(event['evidence'])
+        bad['facts']['failed'][0]['name'] = 'optional'
+        with pytest.raises(gw.RequestError, match='required failed workflow'):
+            gw.parse_request({**event, 'evidence': json.dumps(bad)}, cfg)
+    finally:
+        ledger.close()

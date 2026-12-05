@@ -26,7 +26,7 @@ window_days: 30
 defaults:
   default_branch: main
   review_after_minutes: 15        # CI green and unreviewed this long -> review job
-  required_checks: []             # names that must report green (empty: whatever ran)
+  required_checks: []             # names that must report green; triage requires explicit workflow names
   approval_sources: [verdict]     # signed, trusted agent verdicts; github_review adds GitHub APPROVE reviews
   merge: {enabled: true, spacing_minutes: 10, lease_minutes: 75}
   triage: {enabled: true}
