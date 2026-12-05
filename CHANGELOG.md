@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/intigraph/chaski/compare/v0.12.0...v0.13.0) (2026-12-05)
+
+
+### Features
+
+* **routing:** recruit pinned tasks for required workflow failures ([#121](https://github.com/intigraph/chaski/issues/121)) ([e2d7a5e](https://github.com/intigraph/chaski/commit/e2d7a5ec76d2d046c200af518c487f9606d9eb41))
+
 ## [0.12.0](https://github.com/intigraph/chaski/compare/v0.11.0...v0.12.0) (2026-12-03)
 
 
