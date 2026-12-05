@@ -49,8 +49,13 @@ real commit after the verdict or an unprovable merge needs a fresh review.
 
 Review policy comes from Quipu (Stiwi 2026-11-28): the stored query
 `repo_review_mode`, the same one st's merge gate reads, is asked once per run
-per repo. A repo whose mode is "none" never gets a review: a ready non-draft
+per repo. For an ordinary PR whose repo mode is "none", a ready non-draft
 head emits `auto-merge` with reason `review-satisfied`; GitHub waits for CI.
+On GitHub this exemption requires a complete changed-file inventory proving
+that the head does not change .github/. Workflow changes need an exact-head
+review for the attended landing lane, regardless of the repo exemption.
+Unknown inventories and renames (whose old paths GraphQL omits) keep review
+required; this adapter only recruits, and the consumer still verifies admission.
 The st consumer re-applies the policy. A red head or a standing
 REQUEST CHANGES gets a fix task. Any other answer, or an unreadable one, keeps
 the review-required behaviour.
@@ -265,6 +270,8 @@ def verdict_commits(cfg: Config, pr: dict, *, proven: bool = True) -> frozenset[
     """
     proofs = pr.get("clean_merges") or {}
     out = {pr["head"]}
+    if proven and pr.get("workflow_change") is True:
+        return frozenset(out)  # attended workflow approval is bound to one head
     for merge, ps in base_merges(cfg, pr):
         if proven and proofs.get(merge) is not True:
             break
@@ -333,7 +340,8 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
         out.append(("task", "changes-requested"))
     elif checks == "red":
         out.append(("task", "ci-red"))
-    elif pr.get("review_mode") == "none":
+    elif (pr.get("review_mode") == "none"
+          and (cfg.forge != "github" or pr.get("workflow_change") is False)):
         # No review needed: hand pending CI to GitHub without recruiting an agent.
         # Unknown verdicts may hide a veto and still wait.
         if verdicts is not None:
@@ -560,6 +568,7 @@ def list_open(cfg: Config) -> list[dict]:
 
 
 _DETAIL = """
+ files(first: 100) { totalCount pageInfo { hasNextPage } nodes { path changeType } }
  commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) {
    pageInfo { hasNextPage }
    nodes { __typename
@@ -614,6 +623,37 @@ def _chain(chain: dict | None) -> dict:
     return {"commits": commits, "commits_complete": complete}
 
 
+def workflow_change(files: dict | None) -> bool | None:
+    """Whether the bounded inventory touches .github/; None cannot waive review.
+
+    GitHub omits a renamed file's previous path from GraphQL. Even a complete
+    list of current paths cannot disprove a workflow rename-out, so retain
+    review for renames. A positive path is useful even in a truncated list.
+    """
+    if not isinstance(files, dict) or not isinstance(files.get("nodes"), list):
+        return None
+    nodes = files["nodes"]
+    paths = []
+    for node in nodes:
+        path = node.get("path") if isinstance(node, dict) else None
+        if (not isinstance(path, str) or not path or path.startswith("/")
+                or any(part in {"", ".", ".."} for part in path.split("/"))):
+            return None
+        paths.append(path)
+    if any(path.startswith(".github/") for path in paths):
+        return True
+    count = files.get("totalCount")
+    page = files.get("pageInfo")
+    if (not isinstance(page, dict) or type(count) is not int or count <= 0 or count != len(nodes)
+            or page.get("hasNextPage") is not False
+            or len(set(paths)) != len(paths)
+            or any(node.get("changeType") not in {
+                "ADDED", "CHANGED", "COPIED", "DELETED", "MODIFIED", "UNCHANGED"
+            } for node in nodes)):
+        return None
+    return False
+
+
 def add_details(cfg: Config, prs: list[dict]) -> list[dict]:
     todo = [p for p in prs if not skipped(cfg, p)]
     out = []
@@ -641,6 +681,7 @@ def add_details(cfg: Config, prs: list[dict]) -> list[dict]:
                 print(f"pr-lifecycle: {p['repo']}#{p['number']}: more than 100 reviews or comments; "
                       "verdicts unknown, no event (stalled)", file=sys.stderr)
             out.append({**p, "head": commit.get("oid"), "checks": checks, "checks_complete": complete,
+                        "workflow_change": workflow_change(node.get("files")),
                         "reviews": [{"state": r["state"], "at": r.get("submittedAt"),
                                      "author": (r.get("author") or {}).get("login"),
                                      "association": r.get("authorAssociation"),

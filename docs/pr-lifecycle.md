@@ -114,22 +114,32 @@ approvals.
 **Review policy from Quipu.** Stiwi 2026-11-28 again: re-reviews waste tokens.
 Each run asks Quipu's stored query `repo_review_mode` (`POST
 <quipu_url>/ask`, the same query and the same fail-closed rule as st's merge
-gate) once per repo that has a PR to judge. A unanimous `none` means the
-repo needs no review:
+gate) once per repo that has a PR to judge. A unanimous `none` waives ordinary
+review. On GitHub the adapter also reads the changed-file inventory in the
+same detail query as the head. The waiver applies only when that complete
+inventory proves the PR does not touch `.github/`. Workflow changes recruit
+an exact-head review for the attended landing lane, even in an exempt repo.
+A new head needs its own workflow approval; earlier REQUEST CHANGES still
+carries across base-only merges as a veto.
 
-| state of the head (mode `none`) | job | reason |
+| state of an ordinary exempt head | job | reason |
 |---|---|---|
 | latest verdict REQUEST CHANGES (carried as above) | `task` | `changes-requested` |
 | required checks red | `task` | `ci-red` |
-| required checks green, verdicts readable | `merge` | `green-and-approved` |
-| pending, unknown checks or unreadable verdicts | none | |
+| verdicts readable, including while CI runs | `auto-merge` | `review-satisfied` |
+| unreadable verdicts | none | |
 
-No `review` is ever emitted for such a repo. The merge reason stays
-`green-and-approved` because the event contract and st's drain accept only
-that reason for `merge`; the approval is waived by policy, and st's merge
-gate waives it by reading the same query. Any other answer (`non-author`, no
-row, conflicting rows), an unreadable read (timeout, refusal, truncation) or
-no `quipu_url` keeps the review-required rules above.
+A missing, malformed or truncated file inventory keeps review required.
+GraphQL omits renamed files' old paths, so a rename also keeps review required
+unless a current path already proves a workflow change. This conservative
+classification recruits a reviewer; it does not grant workflow approval or
+arm a merge. The st consumer independently verifies the exact head and the
+attended approval. The merge-skip projection excludes merge jobs only and
+continues to pass review and task events.
+
+Any other policy answer (`non-author`, no row, conflicting rows), an unreadable
+policy read (timeout, refusal, truncation) or no `quipu_url` keeps review
+required. Forgejo's existing review policy behavior is unchanged.
 
 **Independence rests on the merge job.** Crew share one operator login, so
 the PR author and a `verdict_logins` reviewer are the same GitHub login. This
