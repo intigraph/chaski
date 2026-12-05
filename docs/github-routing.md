@@ -28,7 +28,7 @@ defaults, then per-repository overrides.
 | `review` | PR open, not draft, CI green on its head, and no non-author review of that head for `review_after_minutes` (timer starts at the later of CI green and the head's first sighting) | `st … --job review` |
 | `merge` | An approving verdict from an agent other than the PR's author agent, and CI green, both on the **same head**; the author is a declared member; the PR holds the head of its repo's merge lane | `st … --job merge` |
 | `outside-contribution` | Same condition, but the author is not in `members` | none: a seeds item assigned to the administrator |
-| `triage` | The latest run of a workflow or check on the default branch is red (a newer green run of the same workflow, or a passing re-run, supersedes it) | `st … --job triage` |
+| `triage` | The latest completed run of an explicitly required workflow on the default branch concludes `failure` or `timed_out` (a newer green run or passing re-run supersedes it) | `st … --job task --head <sha>` |
 | `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
 | `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 
@@ -402,3 +402,28 @@ fact per judgment, and the current verdict is the latest one, read at query
 time.
 
 Enabling it is a deployment step, kept separate from this source.
+
+### Default-branch failure tasks
+
+The graph change route recruits a task pinned to the failed commit. Configure
+`required_checks` with the required **workflow names** to enable this route;
+an empty list recruits no red-branch tasks. Only completed workflow failures
+and timeouts qualify. Optional workflows, individual check events, cancelled
+runs and nondefault branches do not recruit a task. The receiver validates the
+branch, exact SHA, required workflow and run URL before filing or spawning.
+
+The existing `(kind, repo, branch, sha)` request key and receiver ledger deduplicate
+multiple failures and replays at one SHA. The filed item carries failed run URLs
+and a bounded procedure: verify the merged PR and merge commit, reject automatic
+reverts of reverts, compare the same jobs on the parent, rerun once, then record
+FLAKE or open a revert PR for a proven REAL regression. Landing follows the normal
+repository lane and completion events; the task must never poll CI. Unknown
+merge identity or parent results block a revert.
+
+This is source support for the GitHub graph route. It does not install a rule,
+provide a Forgejo ingress mapper, implement a completion-event continuation in
+the job controller, or demonstrate a natural red run. The merge-commit and
+parent-result guards are instructions to the recruited task, not facts proven by
+the adapter. Keep operational acceptance open until the deployed event path and
+job ledger show one natural failure producing one verdict or landed revert.
+Do not retire existing operational duties based on source tests alone.

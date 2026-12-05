@@ -292,20 +292,20 @@ def test_merge_disabled_per_repo():
 
 def test_main_ci_red_requests_triage_and_a_later_green_supersedes_it():
     red = variant("workflow_run.completed", "red", {"githubConclusion": "failure"})
-    d = decide([red], ts("2026-10-27T19:10:00Z"))
+    d = decide([red], ts("2026-10-27T19:10:00Z"), required_checks=["ci"])
     item = gr.item_key("triage", REPO, "branch/main", MAIN_SHA)
     assert d[item].verdict == gr.READY
     assert d[item].facts["failed"][0]["name"] == "ci"
     assert decide([ep("workflow_run.completed")], ts("2026-10-27T19:10:00Z")) == {}
     fixed = variant("workflow_run.completed", "fixed", {"commitSha": "3" * 40, "occurredAt": "2026-10-27T19:20:00Z"},
                     subject="github.WFR_next", subject_props={"commitSha": "3" * 40})
-    assert not only(decide([red, fixed], ts("2026-10-27T19:30:00Z")), "triage")
+    assert not only(decide([red, fixed], ts("2026-10-27T19:30:00Z"), required_checks=["ci"]), "triage")
 
 
 def test_a_rerun_attempt_that_passes_clears_triage():
     red = variant("workflow_run.completed", "red", {"githubConclusion": "failure"})
     rerun = variant("workflow_run.completed", "rerun", {"githubRunAttempt": 2, "occurredAt": "2026-10-27T19:12:00Z"})
-    assert not only(decide([red, rerun], ts("2026-10-27T19:30:00Z")), "triage")
+    assert not only(decide([red, rerun], ts("2026-10-27T19:30:00Z"), required_checks=["ci"]), "triage")
 
 
 def test_pr_branch_runs_never_trigger_triage():
@@ -566,3 +566,18 @@ def test_quipu_unknown_curie_is_unknown_not_empty(field):
     raw[field] = "unknown:GitHubRelease"
     with pytest.raises(gr.FactsUnknown, match="unknown compact IRI prefix"):
         gr.normalize_row(raw)
+
+
+@pytest.mark.parametrize('conclusion', ['failure', 'timed_out'])
+def test_only_required_workflows_recruit_red_tasks(conclusion):
+    red = variant('workflow_run.completed', 'red', {'githubConclusion': conclusion})
+    now = ts('2026-10-27T19:10:00Z')
+    assert only(decide([red], now, required_checks=['ci']), 'triage')
+    assert not only(decide([red], now, required_checks=['other']), 'triage')
+    assert not only(decide([red], now), 'triage')
+
+
+@pytest.mark.parametrize('conclusion', ['success', 'cancelled', 'startup_failure', 'action_required'])
+def test_other_workflow_outcomes_do_not_recruit_red_tasks(conclusion):
+    run = variant('workflow_run.completed', conclusion, {'githubConclusion': conclusion})
+    assert not only(decide([run], ts(GREEN_AT) + 3600, required_checks=['ci']), 'triage')
