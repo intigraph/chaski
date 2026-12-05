@@ -26,7 +26,7 @@ def pr(**kw):
             "checks": [{"name": "Build", "state": "SUCCESS", "required": True},
                        {"name": "Lint", "state": "PENDING", "required": False}],
             "checks_complete": True, "reviews": [], "reviews_complete": True,
-            "comments": [], "comments_complete": True}
+            "comments": [], "comments_complete": True, "workflow_change": False}
     base.update(kw)
     return base
 
@@ -756,3 +756,83 @@ def test_forgejo_cli_selects_reader_and_failure_prints_no_records(tmp_path, monk
     assert pl.main(["--config", str(config)]) == 1
     captured = capsys.readouterr()
     assert captured.out == "" and "incomplete read" in captured.err
+
+
+# Workflow landing requires review even when the repository waives it.
+@pytest.mark.parametrize("workflow", [True, None])
+def test_workflow_or_unknown_inventory_recruits_review_in_exempt_repo(workflow):
+    p = pr(review_mode="none", workflow_change=workflow)
+    assert jobs(p) == [("review", "new-head-unreviewed")]
+    first = pl.records(CFG, [p], NOW)
+    assert first[0]["action"]["event_id"] == pl.event_id(p["repo"], p["number"], H1, "review")
+    assert pl.records(CFG, [p], NOW) == first  # tick deduplicates this head-bound ID
+    p.update(head=H2, head_ref_oid=H2)
+    assert pl.records(CFG, [p], NOW)[0]["event_id"] != first[0]["event_id"]
+    p["comments"] = [verdict("APPROVE", H2)]
+    assert jobs(p) == [("auto-merge", "review-satisfied")]
+
+
+def test_workflow_change_retains_veto_unknown_and_red_gates():
+    assert jobs(pr(review_mode="none", workflow_change=True, comments_complete=False)) == []
+    assert jobs(pr(review_mode="none", workflow_change=True,
+                   comments=[verdict("REQUEST CHANGES", H1)])) == [("task", "changes-requested")]
+    assert jobs(pr(review_mode="none", workflow_change=True,
+                   checks=[{"name": "Build", "state": "FAILURE", "required": True}])) == [("task", "ci-red")]
+
+
+def test_workflow_approval_does_not_carry_over_base_merges_but_veto_does():
+    commits = [{"oid": C1, "parents": [MAIN1]}, {"oid": M1, "parents": [C1, MAIN2]}]
+    p = synced(M1, commits, review_mode="none", workflow_change=True,
+               comments=[verdict("APPROVE", C1)], clean_merges={M1: True})
+    assert jobs(p) == [("review", "new-head-unreviewed")]
+    p["comments"] = [verdict("REQUEST CHANGES", C1)]
+    assert jobs(p) == [("task", "changes-requested")]
+
+
+def file_inventory(*nodes, complete=True, count=None):
+    return {"nodes": list(nodes), "totalCount": len(nodes) if count is None else count,
+            "pageInfo": {"hasNextPage": not complete}}
+
+
+@pytest.mark.parametrize("path,status,expected", [
+    (".github/workflows/ci.yml", "MODIFIED", True),
+    (".github/CODEOWNERS", "DELETED", True),
+    (".github/new.yml", "RENAMED", True),
+    ("docs/old-workflow.yml", "RENAMED", None),
+    ("docs/.github/example", "MODIFIED", False),
+    ("src/lib.rs", "MODIFIED", False),
+    ("../.github/ci.yml", "MODIFIED", None),
+    ("/src/lib.rs", "MODIFIED", None),
+    ("src/lib.rs", "BOGUS", None),
+])
+def test_workflow_inventory_classification(path, status, expected):
+    assert pl.workflow_change(file_inventory({"path": path, "changeType": status})) is expected
+
+
+@pytest.mark.parametrize("inventory", [None, {}, file_inventory(),
+    file_inventory({"path": "src/lib.rs", "changeType": "MODIFIED"}, complete=False),
+    file_inventory({"path": "src/lib.rs", "changeType": "MODIFIED"}, count=2),
+    file_inventory({"path": "src/lib.rs"}),
+    file_inventory({"path": "src/lib.rs", "changeType": "MODIFIED"}, count=True),
+])
+def test_incomplete_inventory_never_waives_workflow_review(inventory):
+    assert pl.workflow_change(inventory) is None
+
+
+def test_positive_workflow_path_survives_truncation():
+    assert pl.workflow_change(file_inventory(
+        {"path": ".github/workflows/ci.yml", "changeType": "MODIFIED"}, complete=False)) is True
+
+
+def test_github_details_override_stale_fixture_workflow_classification(monkeypatch):
+    node = {"commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": None}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+            "files": file_inventory({"path": ".github/workflows/ci.yml", "changeType": "MODIFIED"})}
+    def graphql(cfg, query):
+        assert "files(first: 100)" in query and "changeType" in query
+        return {"p0": {"pullRequest": node}}
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    [p] = pl.add_details(CFG, [pr(review_mode="none")])
+    assert p["workflow_change"] is True
+    assert jobs(p) == [("review", "new-head-unreviewed")]
