@@ -266,6 +266,66 @@ def test_list_open_reports_truncation(monkeypatch, capsys):
     assert "intigraph/quipu: more than 30 open PRs" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("mode,job,reason", [
+    ("non-author", "review", "new-head-unreviewed"),
+    ("none", "auto-merge", "review-satisfied"),
+    (None, "review", "new-head-unreviewed"),
+])
+def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tmp_path,
+                                                               mode, job, reason):
+    # Exercise discovery through the contract sink: an org alias must not
+    # hide a personal repo or lend it another repo's review exemption.
+    cfg = pl.Config(repos=("intigraph/quipu", "scbrown/pixelsrc"),
+                    quipu_url="https://graph.example", verdict_logins=frozenset({"scbrown"}))
+    calls = []
+
+    def graphql(c, query):
+        calls.append(query)
+        if "pullRequests(states: OPEN" in query:
+            assert 'r1: repository(owner: "scbrown", name: "pixelsrc")' in query
+            return {
+                "r0": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": []}},
+                "r1": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+                    "number": 127, "isDraft": False, "headRefOid": H1, "headRefName": "fix/transforms",
+                    "title": "fix(transforms): parse colors", "body": "", "authorAssociation": "OWNER",
+                    "author": {"login": "scbrown", "__typename": "User"}}]}},
+            }
+        assert 'p0: repository(owner: "scbrown", name: "pixelsrc")' in query
+        return {"p0": {"pullRequest": {
+            "files": {"totalCount": 1, "pageInfo": {"hasNextPage": False},
+                      "nodes": [{"path": "src/transforms.rs", "changeType": "MODIFIED"}]},
+            "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": {
+                "contexts": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+                    "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                    "conclusion": "SUCCESS", "startedAt": "2026-11-27T07:00:00Z",
+                    "isRequired": True}]}}}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+        }}}
+
+    asked = []
+
+    def ask(c, name, params):
+        asked.append((name, params))
+        if mode is None:
+            raise TimeoutError("policy unavailable")
+        return [{"mode": mode}]
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    prs = pl.add_review_modes(cfg, pl.add_details(cfg, pl.list_open(cfg)), ask=ask)
+    assert len(calls) == 2
+    assert asked == [("repo_review_mode", {"repo": "scbrown/pixelsrc"})]
+    assert pl.check_state(prs[0]) == "green"
+    [record] = pl.records(cfg, prs, NOW)
+    sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
+    sink.deliver(record)
+    action = json.loads(sink.path.read_text())
+    assert action == {"repo": "scbrown/pixelsrc", "pr": 127, "head": H1,
+                      "event_id": pl.event_id("scbrown/pixelsrc", 127, H1, job),
+                      "job": job, "reason": reason, "item": None,
+                      "observed_at": "2026-11-27T08:00:00Z"}
+
+
 def test_add_details_reads_review_association(monkeypatch):
     node = {"commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": None}}]},
             "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": [
