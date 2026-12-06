@@ -141,6 +141,15 @@ Any other policy answer (`non-author`, no row, conflicting rows), an unreadable
 policy read (timeout, refusal, truncation) or no `quipu_url` keeps review
 required. Forgejo's existing review policy behavior is unchanged.
 
+**Diagnosing a missing review.** Check the contract sink before treating a
+missing review job as a missing repository. A ready ordinary PR in a
+`review_mode: none` repository emits `auto-merge`, not `review`, including
+repositories under a personal owner alongside organization repositories.
+That event proves observation, not successful arming. Read the consumer's
+receipt separately: `allow_auto_merge` alone does not prove that required
+checks or a merge queue protect the branch. Preserve an admission refusal
+rather than changing review policy to work around it.
+
 **Independence rests on the merge job.** Crew share one operator login, so
 the PR author and a `verdict_logins` reviewer are the same GitHub login. This
 adapter cannot tell an author agent's own `APPROVE at head` comment from an
