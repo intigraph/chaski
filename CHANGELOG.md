@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.14.0](https://github.com/intigraph/chaski/compare/v0.13.1...v0.14.0) (2026-12-08)
+
+
+### Features
+
+* **reactions:** load digest-pinned Reactions from Quipu and recruit through Shuttle (default off) ([#126](https://github.com/intigraph/chaski/issues/126)) ([411ac27](https://github.com/intigraph/chaski/commit/411ac27f59f23f3093519161ba2736bc2cd11100))
+
 ## [0.13.1](https://github.com/intigraph/chaski/compare/v0.13.0...v0.13.1) (2026-12-05)
 
 
