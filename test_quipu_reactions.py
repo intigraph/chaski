@@ -11,7 +11,7 @@ PR = "https://example.test/pr/7"
 HEAD = "a" * 40
 WF_DIGEST = "b" * 64
 FIELDS = {"label": "review", "triggerKind": "event", "condition": "SELECT ?focus ?focusVersion WHERE {}",
-          "eventTypes": "github", "schedule": "", "owner": "sattler",
+          "eventTypes": "github", "schedule": "", "owner": "operator",
           "workflow": "st-ephemeral-review-v1", "workflowVersion": "2",
           "workflowDigest": WF_DIGEST, "job": "review"}
 
