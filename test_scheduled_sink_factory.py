@@ -221,6 +221,7 @@ def test_consumer_closes_every_sink_and_database_before_releasing_lease(tmp_path
             events.append("database")
 
     monkeypatch.setattr(chaski, "load_rules", lambda _: [])
+    (tmp_path / "rules.yml").write_text("rules: []\n")
     monkeypatch.setattr(
         chaski,
         "load_emitters",
@@ -316,6 +317,7 @@ def test_partial_startup_failure_closes_constructed_sinks_and_database(tmp_path,
         raise RuntimeError("synthetic adapter startup failure")
 
     monkeypatch.setattr(chaski, "load_rules", lambda _: [])
+    (tmp_path / "rules.yml").write_text("rules: []\n")
     monkeypatch.setattr(
         chaski,
         "load_emitters",
