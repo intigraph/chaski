@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/intigraph/chaski/compare/v0.15.0...v0.16.0) (2026-12-08)
+
+
+### Features
+
+* **schedule:** load Quipu-declared scheduled jobs in the run loop (default off) ([#130](https://github.com/intigraph/chaski/issues/130)) ([4a147a3](https://github.com/intigraph/chaski/commit/4a147a3fbce6f9c7bfd97c0a4458fd48b598554d))
+
 ## [0.15.0](https://github.com/intigraph/chaski/compare/v0.14.0...v0.15.0) (2026-12-08)
 
 
