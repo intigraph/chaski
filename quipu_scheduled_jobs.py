@@ -188,6 +188,20 @@ class Schedule:
             k += 1
         return self._slot(k).timestamp()
 
+    def next_after(self, now: float) -> float | None:
+        """The earliest due time strictly after now, or None for a lapsed one-shot."""
+        first = self.anchor.timestamp()
+        if now < first:
+            return first
+        if self.once:
+            return None
+        k = int((now - first) // self.period_s)
+        while k > 0 and self._slot(k).timestamp() > now:
+            k -= 1
+        while self._slot(k).timestamp() <= now:
+            k += 1
+        return self._slot(k).timestamp()
+
     def previous(self, due: float) -> float | None:
         if self.once:
             return None
@@ -568,6 +582,130 @@ def write_textfile(path: Path, text: str) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(text)
     os.replace(tmp, path)
+
+
+CONFIG_REQUIRED = ("graph", "host", "ns")
+CONFIG_KEYS = {"enabled", "graph", "host", "pins", "state", "ns", "token_file", "textfile",
+               "shuttle_argv", "shuttle_agent", "terms", "timeout_s", "shadow", "retry_s",
+               "outcome_poll_s"}
+DEFAULT_RETRY_S = 60
+DEFAULT_OUTCOME_POLL_S = 300
+SETTLED = {"started", "would-start", "stale"}
+
+
+def config_block(doc: dict) -> dict | None:
+    """The ``scheduled_jobs:`` block, or None when it is absent or not enabled.
+
+    Only an explicit ``enabled: true`` turns it on; absent, false or anything
+    else is off and chaski makes no scheduled-job reads at all.
+    """
+    block = (doc or {}).get("scheduled_jobs")
+    if block is None:
+        return None
+    if not isinstance(block, dict):
+        raise ValueError("scheduled_jobs must be a mapping")
+    unknown = sorted(set(block) - CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"scheduled_jobs: unknown key(s) {unknown}")
+    if block.get("enabled") is not True:
+        return None
+    missing = [k for k in CONFIG_REQUIRED if not block.get(k)]
+    if missing:
+        raise ValueError(f"scheduled_jobs: missing {missing}")
+    pins = block.get("pins") or {}
+    if not isinstance(pins, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and SHA256.fullmatch(v)
+            for k, v in pins.items()):
+        raise ValueError("scheduled_jobs: pins must map a job label to a SHA-256")
+    _iri(block["graph"])
+    for key in ("retry_s", "outcome_poll_s"):
+        if key in block and (type(block[key]) is not int or block[key] < MIN_PERIOD_S):
+            raise ValueError(f"scheduled_jobs: {key} must be an integer >= {MIN_PERIOD_S}")
+    return block
+
+
+class Runner:
+    """Drives the Pipeline from chaski's deadline heap; it owns no loop or timer.
+
+    ``step(now)`` returns the next time it needs to run (the earliest next due
+    time, a retry or an outcome check) or None when nothing is pending. The job
+    set is read at startup, at each due wakeup and after ``mark_changed`` (the
+    change stream saw a write in the job graph); between those it reads nothing.
+    A failed read keeps the previously loaded set and retries after ``retry_s``.
+    """
+
+    def __init__(self, conf: dict, query: Callable[[str], list[dict]],
+                 write: Callable[[str, str], None], ledger: SlotLedger,
+                 admit: Callable[[float], bool] = lambda now: True,
+                 run: Callable[..., subprocess.CompletedProcess] = subprocess.run):
+        self.conf, self.query, self.admit = conf, query, admit
+        self.graph, self.host = conf["graph"], conf["host"]
+        self.pins = dict(conf.get("pins") or {})
+        self.terms = dict(conf.get("terms") or {})
+        self.shadow_all = conf.get("shadow") is True
+        self.retry_s = int(conf.get("retry_s", DEFAULT_RETRY_S))
+        self.outcome_poll_s = int(conf.get("outcome_poll_s", DEFAULT_OUTCOME_POLL_S))
+        self.textfile = Path(conf["textfile"]) if conf.get("textfile") else None
+        self.ledger = ledger
+        self.pipeline = Pipeline(write, ledger, conf["ns"],
+                                 shuttle_argv=list(conf.get("shuttle_argv") or ["shuttle"]),
+                                 shuttle_agent=conf.get("shuttle_agent") or "chaski",
+                                 terms=self.terms, run=run)
+        self.jobs: list[QuipuScheduledJob] | None = None
+        self.stale = True
+        self.next_due: float | None = None
+        self.reads = self.unknown_reads = 0
+        self.last: list[dict] = []
+
+    def mark_changed(self) -> None:
+        self.stale = True
+
+    def _load(self, now: float) -> bool:
+        if not self.admit(now):
+            return False
+        self.reads += 1
+        try:
+            jobs = load_jobs(self.query, self.graph, self.pins, self.host, self.terms)
+        except Unknown as exc:
+            self.unknown_reads += 1
+            LOG.warning("scheduled jobs UNKNOWN (keeping %d loaded): %s",
+                        len(self.jobs or []), exc)
+            return False
+        if self.shadow_all:
+            jobs = [QuipuScheduledJob(j.iri, j.fields, j.digest, "shadow", j.reason, j.schedule,
+                                      j.grace_s, j.params) if j.mode == "active" else j
+                    for j in jobs]
+        for j in jobs:
+            if j.mode == "refused":
+                LOG.warning("scheduled job %s refused: %s", j.iri, j.reason)
+        self.jobs, self.stale = jobs, False
+        return True
+
+    def step(self, now: float) -> float | None:
+        due_wake = self.next_due is not None and now >= self.next_due
+        loaded = True
+        if self.stale or due_wake or self.jobs is None:
+            loaded = self._load(now)
+        jobs = self.jobs or []
+        fired = self.pipeline.tick(jobs, now)
+        results = [*fired, *self.pipeline.record_outcomes(now)]
+        for r in results:
+            LOG.info("scheduled job %s", json.dumps(r, sort_keys=True))
+        self.last = results
+        if self.textfile is not None:
+            try:
+                write_textfile(self.textfile, metrics_text(jobs, self.ledger))
+            except OSError as exc:
+                LOG.error("scheduled job textfile not written: %s", type(exc).__name__)
+        nexts = [j.schedule.next_after(now) for j in jobs
+                 if j.mode in ("active", "shadow") and j.schedule is not None]
+        self.next_due = min((n for n in nexts if n is not None), default=None)
+        wake = [self.next_due]
+        if not loaded or any(r["outcome"] not in SETTLED for r in fired):
+            wake.append(now + self.retry_s)
+        if self.ledger.awaiting_outcome():
+            wake.append(now + self.outcome_poll_s)
+        return min((w for w in wake if w is not None), default=None)
 
 
 def main(argv: list[str] | None = None) -> int:
