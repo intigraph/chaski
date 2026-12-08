@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/intigraph/chaski/compare/v0.14.0...v0.15.0) (2026-12-08)
+
+
+### Features
+
+* **scheduled:** declare a scheduled job as one Quipu node and fire it through Shuttle (default off) ([#128](https://github.com/intigraph/chaski/issues/128)) ([1c09973](https://github.com/intigraph/chaski/commit/1c09973bfc258c91fb963a857d9133a336700137))
+
 ## [0.14.0](https://github.com/intigraph/chaski/compare/v0.13.1...v0.14.0) (2026-12-08)
 
 
