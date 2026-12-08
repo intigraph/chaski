@@ -711,6 +711,14 @@ class ChangeFeed:
         self.poll_events_received = 0
         self.dirty = set()
         self.request_budget = None   # aegis-ssvr C1: each polled page costs one request
+        # Graphs whose committed writes wake a non-runner consumer (Quipu
+        # ScheduledJobs); seen only, never routed into the inbox.
+        self.watch_graphs = set()
+        self.watched = False
+
+    def take_watched(self):
+        watched, self.watched = self.watched, False
+        return watched
 
     def note_head(self, tx, at):
         """Record an observed watermark; never moves backwards."""
@@ -778,7 +786,7 @@ class ChangeFeed:
                                       or stream_id != cursor or stream_id <= since):
             raise ProtocolError("stream ID is not the durable transaction cursor")
         cursor = cursor if row and (records or stream_id is not None) else watermark
-        dirty = set()
+        dirty, watched = set(), []
         def deliveries():
             # SQLite consumes this generator inside ONE transaction. A bad late
             # record rolls back earlier inbox inserts as well as the cursor;
@@ -789,6 +797,8 @@ class ChangeFeed:
                         or not since < r["tx"] <= cursor
                         or r.get("op") not in {"assert", "retract", "tombstone"}):
                     raise ProtocolError("invalid change record")
+                if self.watch_graphs and r.get("graph") in self.watch_graphs:
+                    watched.append(True)
                 for runner in self.runners:
                     if runner.accepts(r):
                         dirty.add(runner.emitter.label)
@@ -810,6 +820,7 @@ class ChangeFeed:
         self.note_head(watermark, _time.time())
         self.ready = True
         self.dirty.update(dirty)
+        self.watched = self.watched or bool(watched)
         if row is None:
             self.dirty.update(r.emitter.label for r in self.runners)
         return row is not None and cursor > since and cursor < watermark

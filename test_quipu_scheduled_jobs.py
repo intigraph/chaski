@@ -286,6 +286,9 @@ def test_daily_wall_clock_holds_across_dst():
     assert datetime.fromtimestamp(due, timezone.utc).hour == 13  # 09:00 EDT
 
 
-def test_file_config_path_does_not_load_quipu_jobs():
+def test_file_config_path_loads_quipu_jobs_only_behind_the_config_block():
     src = Path(qs.__file__).with_name("chaski.py").read_text()
-    assert "quipu_scheduled_jobs" not in src
+    top = src.split("\nclass ", 1)[0]
+    assert "quipu_scheduled_jobs" not in top  # never imported at module load
+    assert qs.config_block({"rules": []}) is None
+    assert qs.config_block({"scheduled_jobs": {"enabled": False}}) is None

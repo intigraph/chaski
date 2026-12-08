@@ -2,8 +2,9 @@
 
 `quipu_scheduled_jobs.py` lets one typed Quipu node declare a scheduled job, with
 no per-job catalogue JSON, emitter entry or Shuttle config file. The file-config
-scheduled path is unchanged and remains the default; nothing in `chaski.py`
-loads this module.
+scheduled path is unchanged and remains the default. `chaski.py` loads this
+module only when its rules file carries an enabled `scheduled_jobs:` block
+(see [Turning it on in chaski](#turning-it-on-in-chaski)).
 
 ## Declaration
 
@@ -54,3 +55,48 @@ python quipu_scheduled_jobs.py --config scheduled-jobs.yaml [--dry-run]
 
 Config keys: `quipu`, `graph`, `host`, `pins`, `state`, `ns`, optional
 `token_file`, `textfile`, `shuttle_argv`, `terms`, `timeout_s`.
+
+## Turning it on in chaski
+
+Add one block to the file chaski already reads with `--rules`:
+
+```yaml
+scheduled_jobs:
+  enabled: true                 # only an explicit true turns it on
+  graph: urn:graph:scheduled-jobs
+  host: host-a                  # must equal each job's core:hostScope
+  ns: "urn:chaski:"             # IRI prefix for firing, stale and refusal facts
+  pins:
+    weekly-digest: <job_digest of the job's canonical fields>
+  shadow: true                  # optional: demote enabled jobs to would-start only
+  # optional: state (slot ledger, default scheduled-jobs.db beside --state),
+  # token_file, textfile, shuttle_argv, shuttle_agent, terms, timeout_s,
+  # retry_s (default 60), outcome_poll_s (default 300)
+```
+
+With the block absent, or with `enabled` anything but `true`, chaski does not
+import the module and makes no scheduled-job reads. An enabled block with a
+missing `graph`, `host` or `ns`, an unknown key, or a pin that is not a SHA-256
+is refused at start. Rules in the same file load exactly as before.
+
+When enabled, the runner rides chaski's existing deadline heap; there is no
+separate tick loop. It reads the job graph once at start, again at each due
+wakeup, and again when the committed change stream delivers a write in that
+graph, so a newly declared (and pinned) job is picked up without a restart. A
+chaski with no change-driven emitter has no change stream: edits then load at
+the next due wakeup or restart. Between those events it reads nothing. A failed
+read keeps the loaded set and retries after `retry_s`; while a fired run awaits
+its terminal state, `shuttle status` is asked every `outcome_poll_s`. Reads
+spend the process-wide request budget when one is configured. `--once` runs one
+scheduled pass after the rules. Metrics: `chaski_scheduled_jobs{mode}` and
+`chaski_scheduled_job_reads_total{result}`.
+
+The recommended first activation is `shadow: true`: each due slot writes one
+would-start `ScheduleFiring` and starts nothing.
+
+## Rollback
+
+Remove the `scheduled_jobs:` block (or set `enabled: false`) and restart chaski.
+No Quipu facts or slot-ledger rows need deleting; a later re-enable resumes from
+the same ledger, so no (job, due) fires twice.
+

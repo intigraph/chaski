@@ -170,6 +170,7 @@ class Reactor:
         self.runners: list = []  # stage 2 emitters, attached by main()
         self.request_budget = None  # aegis-ssvr C1: one process-wide quipu request budget
         self.reconciler = None
+        self.scheduled = None  # Quipu ScheduledJobs runner; only with an enabled config block
         from deadline_heap import DeadlineHeap
         self.deadlines = DeadlineHeap()
         self._rules = {r.label: r for r in rules}
@@ -193,6 +194,8 @@ class Reactor:
             self.deadlines.set(('poll', ''), self.last_event_poll + self.event_poll_s)
         if self.reconciler is not None:
             self.deadlines.set(('reconcile', ''), now)
+        if self.scheduled is not None:
+            self.deadlines.set(('scheduled', ''), now)
         self._timers_ready = True
 
     def update_rule(self, rule):
@@ -283,7 +286,7 @@ class Reactor:
         self._initialize_timers(now)
         self.wakes += 1
         poll_changes, event_due, runners_due = False, set(), set()
-        reconcile_due = False
+        reconcile_due = scheduled_due = False
         with self.lock:
             # Freeze this batch before rescheduling; an invalid zero interval
             # cannot make pop_due consume its own new entry forever.
@@ -297,6 +300,8 @@ class Reactor:
                     runners_due.add(label)
                 elif kind == 'reconcile':
                     reconcile_due = True
+                elif kind == 'scheduled':
+                    scheduled_due = True
                 else:
                     event_due |= self.poll_events(now)
                     poll_changes = self.change_feed is not None and self.change_stream is None
@@ -337,6 +342,16 @@ class Reactor:
             self.change_stream.pump(self.change_feed)
         if self.change_feed is not None:
             runners_due.update(self.change_feed.take_dirty())
+            if self.scheduled is not None and self.change_feed.take_watched():
+                self.scheduled.mark_changed()  # a write landed in the job graph
+                scheduled_due = True
+        if scheduled_due:
+            # OUTSIDE the lock as well: a shuttle start is a subprocess.
+            wake = self.scheduled.step(now)
+            if wake is None:
+                self.deadlines.cancel(('scheduled', ''))
+            else:
+                self.deadlines.set(('scheduled', ''), max(wake, now + 1))
         # OUTSIDE the lock: an adapter run takes minutes, and metrics() takes
         # this lock. Runners publish their own snapshots for the scrape.
         for label in runners_due:
@@ -425,6 +440,8 @@ class Reactor:
             if self.request_budget is not None:
                 lines += self.request_budget.metrics(_esc)
             lines += getattr(self, "_reconcile_lines", [])
+            if self.scheduled is not None:
+                lines += _scheduled_metrics(self.scheduled)
             if self.runners:
                 lines += ["# HELP chaski_emitter_outbox_pending Events queued and not yet received.",
                           "# TYPE chaski_emitter_outbox_pending gauge"]
@@ -435,6 +452,20 @@ class Reactor:
 
 def _esc(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _scheduled_metrics(runner) -> list[str]:
+    modes: dict[str, int] = {}
+    for job in list(runner.jobs or []):
+        modes[job.mode] = modes.get(job.mode, 0) + 1
+    lines = ["# HELP chaski_scheduled_jobs Quipu ScheduledJobs in the loaded set, by mode.",
+             "# TYPE chaski_scheduled_jobs gauge"]
+    lines += [f'chaski_scheduled_jobs{{mode="{_esc(m)}"}} {n}' for m, n in sorted(modes.items())]
+    lines += ["# HELP chaski_scheduled_job_reads_total Job-graph reads; unknown = could not look.",
+              "# TYPE chaski_scheduled_job_reads_total counter",
+              f'chaski_scheduled_job_reads_total{{result="ok"}} {runner.reads - runner.unknown_reads}',
+              f'chaski_scheduled_job_reads_total{{result="unknown"}} {runner.unknown_reads}']
+    return lines
 
 
 def serve_metrics(reactor: Reactor, port: int) -> ThreadingHTTPServer:
@@ -765,9 +796,43 @@ def _bind_consumer_source(args, inbox):
     return 0
 
 
+def scheduled_jobs_config(path: Path) -> dict | None:
+    """The rules file's ``scheduled_jobs:`` block; None (off) unless enabled: true."""
+    doc = yaml.safe_load(path.read_text()) or {}
+    if "scheduled_jobs" not in doc:
+        return None  # absent: the module is not even imported
+    from quipu_scheduled_jobs import config_block
+    try:
+        return config_block(doc)
+    except ValueError as exc:
+        raise RuleError(str(exc)) from None
+
+
+def attach_scheduled_jobs(args, reactor, conf: dict) -> None:
+    """Drive Quipu ScheduledJobs from the reactor's deadline heap (no new loop)."""
+    import quipu_scheduled_jobs as qs
+    from quipu_reactions import _knot_writer
+
+    def query(sparql: str) -> list[dict]:
+        out = reactor.quipu._request("POST", "/query", {"query": sparql})
+        if out.get("truncated") or out.get("rows") is None:
+            raise qs.Unknown("query truncated or without rows")
+        return out["rows"]
+
+    ledger = qs.SlotLedger(conf.get("state") or args.state.with_name("scheduled-jobs.db"))
+    reactor.scheduled = qs.Runner(conf, query, _knot_writer({**conf, "quipu": args.quipu}),
+                                  ledger, admit=reactor._admit_read)
+    if reactor.change_feed is not None:
+        reactor.change_feed.watch_graphs.add(conf["graph"])
+    else:
+        LOG.info("scheduled jobs: no change feed; job-graph edits load at the next due"
+                 " wakeup or restart")
+
+
 def run_consumer(args) -> int:
     """Enter only after both persistent cursor and inbox custody are held."""
     rules = load_rules(args.rules)
+    scheduled = scheduled_jobs_config(args.rules)
     reactor = Reactor(Quipu(args.quipu), rules, args.state, args.event_poll)
     conn, sinks = None, []
     try:
@@ -813,6 +878,8 @@ def run_consumer(args) -> int:
                     if not reactor.reconciler.is_eligible:
                         LOG.warning("reconcile mode DISABLED: emitters without the contract: %s",
                                     ", ".join(reactor.reconciler.blocking))
+        if scheduled is not None:
+            attach_scheduled_jobs(args, reactor, scheduled)
         return _serve_consumer(args, reactor, rules)
     finally:
         # Drain before releasing ConsumerLease; pending outbox rows remain
@@ -844,6 +911,8 @@ def _serve_consumer(args, reactor, rules):
         now = time.time()
         for rule in rules:
             reactor.evaluate(rule, now)
+        if reactor.scheduled is not None:
+            reactor.scheduled.step(now)
         print(reactor.metrics(), end="")
         return 0
     if args.changes_stream and reactor.change_feed is not None:
