@@ -29,6 +29,18 @@ defaults, then per-repository overrides.
 | `merge` | An approving verdict from an agent other than the PR's author agent, and CI green, both on the **same head**; the author is a declared member; the PR holds the head of its repo's merge lane | `st … --job merge` |
 | `outside-contribution` | Same condition, but the author is not in `members` | none: a seeds item assigned to the administrator |
 | `triage` | The latest completed run of an explicitly required workflow on the default branch concludes `failure` or `timed_out` (a newer green run or passing re-run supersedes it) | `st … --job task --head <sha>` |
+
+Before filing or spawning a triage request, the receiver reads the failing
+commit's associated PRs once through `gh api` (at most 100 rows, no pagination).
+Exactly one closed, merged PR must have that exact merge commit and target the
+configured repository and default branch. Every failed run must have a known
+completion time at or after the merge. Missing, ambiguous, malformed or truncated
+evidence leaves the request retryable without filing an item or spawning a job.
+The verified PR number, title, URL, merge SHA and merge time are included under
+`facts.merge` in the private work item. Replayed dispatched requests do not read
+the forge again. This check proves merge identity; it does not classify a flake
+or establish that the parent was green. The task still performs those checks
+and the revert guard before proposing a revert.
 | `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
 | `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 

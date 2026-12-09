@@ -403,6 +403,36 @@ def item_body(req: dict) -> str:
             "```json\n" + json.dumps(req, indent=1, sort_keys=True) + "\n```\n")
 
 
+def triage_merge(req: dict, cfg: gr.Config) -> dict:
+    """Resolve one exact merged PR with one bounded read; never infer from titles."""
+    repo, sha = req["repo"], req["revision"]
+    response = _run(["gh", "api", f"repos/{repo}/commits/{sha}/pulls?per_page=100"], timeout=60)
+    if response.returncode:
+        raise Refused("triage merge identity read failed")
+    pulls = json.loads(response.stdout)
+    if not isinstance(pulls, list) or len(pulls) >= 100 or any(not isinstance(p, dict) for p in pulls):
+        raise Refused("triage merge identity is malformed or truncated")
+    matches = []
+    for pull in pulls:
+        base = pull.get("base") or {}
+        if (pull.get("merge_commit_sha") == sha and pull.get("merged_at")
+                and pull.get("state") == "closed" and isinstance(base, dict)
+                and base.get("ref") == cfg.repos[repo].default_branch
+                and isinstance(base.get("repo"), dict) and base["repo"].get("full_name") == repo):
+            matches.append(pull)
+    if len(matches) != 1:
+        raise Refused("triage requires exactly one merged PR for the failing commit")
+    pull = matches[0]
+    merged_at = gr.epoch(pull["merged_at"])
+    failures = [gr.epoch(run.get("at")) for run in req["facts"]["failed"]]
+    if (merged_at is None or any(at is None or at < merged_at for at in failures)
+            or type(pull.get("number")) is not int or pull["number"] <= 0
+            or not isinstance(pull.get("title"), str) or not pull["title"]):
+        raise Refused("triage merge identity or failure chronology is unknown")
+    return {"pr": pull["number"], "merge_sha": sha, "merged_at": pull["merged_at"],
+            "title": pull["title"], "url": f"https://github.com/{repo}/pull/{pull['number']}"}
+
+
 def dedupe_label(rid: str) -> str:
     return f"chaski-req:{rid[:16]}"
 
@@ -628,6 +658,9 @@ def _deliver_claimed(req, row, cfg, ledger, items, spawner, now) -> tuple[int, s
             ledger.upsert(req, "spent", now, detail=str(exc))
             return 0, str(exc)
     try:
+        if req["kind"] == "triage":
+            # Resolve at the receiver boundary, never trust a caller-supplied identity.
+            req = {**req, "facts": {**req["facts"], "merge": triage_merge(req, cfg)}}
         if req["route"] == "crew":
             recipient = ledger.recipient(rid)
             if recipient is None:
