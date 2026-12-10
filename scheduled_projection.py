@@ -46,7 +46,7 @@ def validated_job(catalogue, graph, scope):
     return job
 
 
-def validate_pins(scope, graph, target, owner, anchor_s, timezone, effective_at):
+def validate_pins(scope, graph, target, owner, anchor_s, timezone, effective_at, max_lateness_s=None):
     scope.validate()
     if not all(_text(v) for v in (graph, target, owner, timezone)):
         raise ValueError('bounded pinned graph, target, owner and timezone required')
@@ -55,10 +55,22 @@ def validate_pins(scope, graph, target, owner, anchor_s, timezone, effective_at)
     for value in (anchor_s, effective_at):
         if type(value) is not int or not 0 <= value <= MAX_TIME:
             raise ValueError('bounded integer UTC anchors required')
+    if max_lateness_s is not None and (type(max_lateness_s) is not int or
+                                       not 0 <= max_lateness_s <= MAX_TIME):
+        raise ValueError('bounded nonnegative integer max_lateness_s required')
     try:
         ZoneInfo(timezone)
     except (ValueError, ZoneInfoNotFoundError) as exc:
         raise ValueError('valid pinned IANA timezone required') from exc
+
+
+def within_lateness(slot, now, max_lateness_s):
+    """A local projection bound can suppress work, never grant Shuttle admission.
+
+    Without this pin, a restart creates a fresh outbox row for an already-late
+    slot, so creation-time delivery TTL cannot prevent its repeated refusal.
+    """
+    return max_lateness_s is None or now - slot <= max_lateness_s
 
 
 @dataclass(frozen=True)
@@ -71,10 +83,11 @@ class ScheduledProjection:
     interval_s: int
     timezone: str
     effective_at: int
+    max_lateness_s: int | None = None
 
     def __post_init__(self):
         validate_pins(self.scope, self.graph, self.target, self.owner,
-                      self.anchor_s, self.timezone, self.effective_at)
+                      self.anchor_s, self.timezone, self.effective_at, self.max_lateness_s)
         if type(self.interval_s) is not int or not 0 < self.interval_s <= MAX_TIME:
             raise ValueError('bounded positive fixed interval required')
 
@@ -107,8 +120,9 @@ class ScheduledProjection:
             next_check = None
         elif now >= first:
             slot = self.anchor_s + (math.floor(now) - self.anchor_s) // self.interval_s * self.interval_s
-            record.update(verdict='UNBLOCKED', event_id=run_id(self.scope, slot),
-                          evidence='Current eligible UTC slot; historical slots are not replayed.')
+            if within_lateness(slot, now, self.max_lateness_s):
+                record.update(verdict='UNBLOCKED', event_id=run_id(self.scope, slot),
+                              evidence='Current eligible UTC slot; historical slots are not replayed.')
             next_check = slot + self.interval_s
             if next_check > MAX_TIME:
                 next_check = None

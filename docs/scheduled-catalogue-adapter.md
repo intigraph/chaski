@@ -79,3 +79,13 @@ creates a catch-up slot. The existing durable outbox/slot receiver deduplicates
 redelivery; the paired Shuttle policy must accept only this one slot and
 apply its normal lateness check. No graph read failure becomes an empty success,
 and no configuration change grants executable or identity admission.
+
+Versions 1, 2 and 3 also accept optional `projection.max_lateness_s`, the trusted
+local lateness bound described in [projection policy](scheduled-projection.md).
+For example, `"max_lateness_s": 90` suppresses a current slot observed more than
+90 seconds after its scheduled UTC time, while preserving the next recurring
+deadline. It is a local pin, never a catalogue field. Omission or null preserves
+legacy behavior. Set it at or below the receiver's authoritative Shuttle limit,
+then refresh the pinned configuration SHA through the reviewed activation path.
+Existing pending rows and receiver claims are preserved; changing this pin does
+not expire a backlog or authorize an execution.
