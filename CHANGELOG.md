@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.16.2](https://github.com/intigraph/chaski/compare/v0.16.1...v0.16.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **quipu:** declare reconciliation for rule evaluation reads ([7c9aea2](https://github.com/intigraph/chaski/commit/7c9aea26da05e0a6b3911dba50e4d02800623b10))
+* **quipu:** declare reconciliation for rule evaluation reads ([2e480d6](https://github.com/intigraph/chaski/commit/2e480d698bb0e70e7fcfe7b4f70ac24f2cf350b0))
+* **sink:** declare exact firing readback operations ([#138](https://github.com/intigraph/chaski/issues/138)) ([336920b](https://github.com/intigraph/chaski/commit/336920b29d123ea14b0298ee440fca7916a95f7d))
+
 ## [0.16.1](https://github.com/intigraph/chaski/compare/v0.16.0...v0.16.1) (2026-12-10)
 
 
