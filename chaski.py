@@ -126,7 +126,8 @@ class Quipu:
         req = urllib.request.Request(
             self.base + path, data=data, method=method,
             headers={"Content-Type": "application/json", "User-Agent": USER_AGENT,
-                     "X-Quipu-Client": CLIENT_LABEL},
+                     "X-Quipu-Client": CLIENT_LABEL,
+                     "X-Quipu-Operation": "reconcile" if path == "/query" else "poll"},
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.load(resp)

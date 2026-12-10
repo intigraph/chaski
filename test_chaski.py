@@ -18,6 +18,7 @@ class FakeQuipu:
         self.status = 200
         self.events: list[dict] = []
         self.requests: list[str] = []
+        self.operations = []
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -31,6 +32,8 @@ class FakeQuipu:
 
             def do_POST(self):  # noqa: N802
                 fake.requests.append("POST " + self.path)
+                fake.operations.append((self.headers.get("X-Quipu-Client"),
+                                        self.headers.get("X-Quipu-Operation")))
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 if self.path != "/query":
                     return self._send(404, {"error": "chaski must not call " + self.path})
@@ -128,6 +131,10 @@ class Evaluation(unittest.TestCase):
         self.assertEqual(self.st().last_success, 1.0)  # no fresh answer, so no fresh success
         self.assertIn('chaski_rule_firing{rule="r",focus="urn:a",severity="warning",keeper="ops"} 1',
                       self.reactor.metrics())
+
+    def test_rule_evaluation_declares_reconciliation_on_the_wire(self):
+        self.reactor.evaluate(self.r, 1000)
+        self.assertEqual(self.q.operations, [(chaski.CLIENT_LABEL, "reconcile")])
 
     def test_chaski_only_calls_public_read_endpoints(self):
         self.reactor.evaluate(self.r, 1.0)
