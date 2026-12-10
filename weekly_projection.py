@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import math
 
-from scheduled_projection import MAX_TIME, _text, validated_job, validate_pins
+from scheduled_projection import MAX_TIME, _text, validated_job, validate_pins, within_lateness
 from scheduled_receiver import ExecutionScope, run_id
 from wall_clock_schedule import WeeklyWallClock
 
@@ -18,10 +18,11 @@ class WeeklyScheduledProjection:
     local_time: str
     timezone: str
     effective_at: int
+    max_lateness_s: int | None = None
 
     def __post_init__(self):
         validate_pins(self.scope, self.graph, self.target, self.owner,
-                      self.anchor_s, self.timezone, self.effective_at)
+                      self.anchor_s, self.timezone, self.effective_at, self.max_lateness_s)
         WeeklyWallClock(self.weekday, self.local_time, self.timezone, 0).next_after(self.anchor_s)
 
     def evaluate(self, catalogue, now):
@@ -47,7 +48,8 @@ class WeeklyScheduledProjection:
             window = WeeklyWallClock(self.weekday, self.local_time, self.timezone,
                                     max(self.anchor_s, self.effective_at)).window(now)
             deadline = window.next_deadline
-            if window.scheduled_at is not None:
+            if (window.scheduled_at is not None
+                    and within_lateness(window.scheduled_at, now, self.max_lateness_s)):
                 record.update(verdict='UNBLOCKED', event_id=run_id(self.scope, window.scheduled_at),
                               evidence='Current weekly wall-clock slot; no historical catch-up.')
         return dict(version=1, scope=[self.scope.job], records=[record],

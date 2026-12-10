@@ -81,6 +81,7 @@ def load_config(path, digest):
     if type(config['version']) is not int or config['version'] not in (1, 2, 3):
         raise ValueError('adapter configuration version unsupported')
     fields = ('scope', 'graph', 'target', 'owner', 'anchor_s', 'timezone', 'effective_at')
+    fields += ('max_lateness_s',) if 'max_lateness_s' in config['projection'] else ()
     _keys(config['projection'], fields + (('interval_s',) if config['version'] == 1
                                         else ('weekday', 'local_time') if config['version'] == 2
                                         else ('repeat_count',)))

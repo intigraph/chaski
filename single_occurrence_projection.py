@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import math
 
-from scheduled_projection import MAX_TIME, _text, validated_job, validate_pins
+from scheduled_projection import MAX_TIME, _text, validated_job, validate_pins, within_lateness
 from scheduled_receiver import ExecutionScope, run_id
 
 
@@ -17,9 +17,11 @@ class SingleOccurrenceProjection:
     timezone: str
     effective_at: int
     repeat_count: int
+    max_lateness_s: int | None = None
 
     def __post_init__(self):
-        validate_pins(self.scope, self.graph, self.target, self.owner, self.anchor_s, self.timezone, self.effective_at)
+        validate_pins(self.scope, self.graph, self.target, self.owner,
+                      self.anchor_s, self.timezone, self.effective_at, self.max_lateness_s)
         if type(self.repeat_count) is not int or self.repeat_count != 1:
             raise ValueError("one explicit occurrence required")
         if self.effective_at > self.anchor_s:
@@ -68,7 +70,7 @@ class SingleOccurrenceProjection:
         if job["enabled"]:
             if now < self.anchor_s:
                 deadline = self.anchor_s
-            else:
+            elif within_lateness(self.anchor_s, now, self.max_lateness_s):
                 # Never advance/rebase the slot. Late execution admission remains
                 # the signed receiver's decision; no fresh catch-up identity.
                 record.update(
