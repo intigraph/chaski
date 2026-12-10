@@ -87,6 +87,22 @@ class Sink(unittest.TestCase):
     def tearDown(self):
         self.q.server.shutdown()
 
+    def test_readback_declares_show_on_the_wire(self):
+        seen = []
+        original = self.q.server.RequestHandlerClass.do_POST
+
+        def spy(handler):
+            if handler.path == "/query":
+                seen.append((handler.headers.get("X-Quipu-Client"),
+                             handler.headers.get("X-Quipu-Operation")))
+            return original(handler)
+
+        self.q.server.RequestHandlerClass.do_POST = spy
+        sink = gs.QuipuFiringSink(self.q.url, None, REACTION)
+        sink.deliver({"event_id": "operation-test", "item": "w1", "observed_at": 1.0})
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {(gs.CLIENT_LABEL, "show")})
+
     def test_identity_is_label_and_event_id_and_a_resend_is_one_firing(self):
         self.sink.deliver(EVENT)
         self.sink.deliver(EVENT)
