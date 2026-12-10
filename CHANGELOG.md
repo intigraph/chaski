@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.1](https://github.com/intigraph/chaski/compare/v0.16.0...v0.16.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* suppress scheduled events beyond pinned lateness window ([#133](https://github.com/intigraph/chaski/issues/133)) ([1f8ca55](https://github.com/intigraph/chaski/commit/1f8ca55f6ee803a0f0da6e977ad43af736fc3cb7))
+
 ## [0.16.0](https://github.com/intigraph/chaski/compare/v0.15.0...v0.16.0) (2026-12-08)
 
 
