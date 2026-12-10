@@ -339,15 +339,18 @@ def _repo_config(name: str, d: dict) -> RepoConfig:
 
 # --------------------------------------------------------------------------- keys
 
-def item_key(kind: str, repo: str, subject: str, revision: str) -> str:
+def item_key(kind: str, repo: str, subject: str, revision: str, forge: str = "github") -> str:
     if kind not in KINDS:
         raise ValueError(f"unknown work kind {kind!r}")
-    return f"github:{kind}:{repo}:{subject}:{revision}"
+    if forge not in {"github", "forgejo"} or (forge == "forgejo" and kind != "triage"):
+        raise ValueError("Forgejo work requests support only default-branch triage")
+    return f"{forge}:{kind}:{repo}:{subject}:{revision}"
 
 
 def parse_item(item: str) -> tuple[str, str, str, str]:
     parts = item.split(":")
-    if len(parts) != 5 or parts[0] != "github" or parts[1] not in KINDS or not REPO.match(parts[2]):
+    if (len(parts) != 5 or parts[0] not in {"github", "forgejo"} or parts[1] not in KINDS
+            or not REPO.match(parts[2]) or (parts[0] == "forgejo" and parts[1] != "triage")):
         raise ValueError(f"not a github work item key: {item!r}")
     return parts[1], parts[2], parts[3], parts[4]
 
@@ -683,6 +686,25 @@ class Decision:
     facts: dict
 
 
+def triage_decision(repo_cfg: RepoConfig, sha: str, failed: list[dict], forge: str = "github") -> Decision | None:
+    """One shared required-workflow/main-red contract for both event sources."""
+    if not repo_cfg.triage_enabled or "triage" not in repo_cfg.enabled_kinds:
+        return None
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        raise ValueError("triage needs an exact commit")
+    etype = {"github": "GitHubWorkflowRun", "forgejo": "ForgejoWorkflowRun"}[forge]
+    qualifying = [r for r in failed if r.get("type") == etype
+                  and r.get("name") in repo_cfg.required_checks
+                  and r.get("conclusion") in {"failure", "timed_out"}]
+    if not qualifying:
+        return None
+    item = item_key("triage", repo_cfg.name, f"branch/{repo_cfg.default_branch}", sha, forge)
+    return Decision(item, "triage", READY, None, {
+        "repo": repo_cfg.name, "branch": repo_cfg.default_branch, "head_sha": sha,
+        "required_checks": list(repo_cfg.required_checks),
+        "failed": sorted(qualifying, key=lambda r: r["name"])})
+
+
 def _latest(rows: list[dict], key=None) -> dict | None:
     key = key or (lambda r: (r["ts"] or 0, r["a"] or ""))
     return max(rows, key=key) if rows else None
@@ -968,12 +990,11 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
                     and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])):
                 red.setdefault(r["sha"], []).append(r)
         for sha, failed in red.items():
-            put("triage", f"branch/{repo_cfg.default_branch}", sha, READY, None, {
-                "repo": repo, "branch": repo_cfg.default_branch, "head_sha": sha,
-                "required_checks": list(repo_cfg.required_checks),
-                "failed": [{"name": r["name"], "type": r["etype"], "conclusion": r["conclusion"], "at": r["at"],
-                            "url": r["url"], "attempt": r["attempt"]}
-                           for r in sorted(failed, key=lambda r: r["name"] or "")]})
+            decision = triage_decision(repo_cfg, sha, [
+                {"name": r["name"], "type": r["etype"], "conclusion": r["conclusion"], "at": r["at"],
+                 "url": r["url"], "attempt": r["attempt"]} for r in failed])
+            if decision is not None:
+                out[decision.item] = decision
 
     # (d) release published -> install / announce
     for r in rows:
@@ -1108,6 +1129,8 @@ def record_for(cfg: Config, d: Decision) -> dict:
                "administrator": cfg.administrator, "facts": d.facts}
     if kind == "conflict":
         request["assignee"] = assignee
+    if d.item.startswith("forgejo:"):
+        request["forge"] = "forgejo"
     rec = {"item": d.item, "verdict": d.verdict, "work_kind": kind, "assignee": assignee,
            "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))}
     if d.verdict == READY:
