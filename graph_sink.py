@@ -121,6 +121,7 @@ class QuipuFiringSink:
             self.base + path, data=json.dumps(body).encode(), method="POST",
             headers={"Content-Type": "application/json", "User-Agent": USER_AGENT,
                      "X-Quipu-Client": CLIENT_LABEL, **provenance_headers(),
+                     **({"X-Quipu-Operation": "show"} if path == "/query" else {}),
                      **({"Authorization": f"Bearer {self.token}"} if self.token else {})})
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             raw = resp.read()
