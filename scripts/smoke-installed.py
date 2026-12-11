@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 MODULES = ["adapter_process", "adapter_stderr", "chaski_version", "chaski_prime", "chaski_prime_state", "chaski_primer",
            "alertmanager_sink", "change_frames", "change_stream", "chaski", "command_sink", "consumer_lease",
@@ -49,6 +51,48 @@ def required_modules(distribution, records):
         detail = "; ".join(f"{name} (imported by {', '.join(users)})" for name, users in sorted(missing.items()))
         raise RuntimeError(f"wheel omits imported local modules: {detail}")
     return sorted(shipped | set(MODULES))
+
+
+def check_discovery_progress():
+    """Exercise the installed discovery producer, without network or service state."""
+    import emitter
+    import incremental
+    import reconcile
+
+    with tempfile.TemporaryDirectory(prefix="chaski-discovery-smoke-") as directory:
+        conn = emitter.connect(Path(directory) / "emitter.db")
+        try:
+            conn.executescript(incremental.SCHEMA + incremental.INBOX_PROJECTION)
+            runner = SimpleNamespace(
+                emitter=SimpleNamespace(label="wheel-smoke", resolve_recovery=False),
+                subscription={"budget_cap": 1, "reconcile_contract": 1})
+            budget = reconcile.RequestBudget(conn, 1, 40)
+            recon = reconcile.Reconciler(conn, SimpleNamespace(lag=10000), [runner],
+                                         budget, page_requests=1, head=lambda: 10000)
+            # A fresh persisted bucket starts empty; establish its clock first.
+            budget.try_reserve(reconcile.FEED, 1, 0)
+            if not recon.enter(1000):
+                raise RuntimeError("installed discovery could not enter reconcile")
+            pages = iter([
+                {"items": ["first"], "next_cursor": 1, "cost": {"quipu_requests": 1}},
+                {"items": ["second"], "complete": True, "cost": {"quipu_requests": 1}},
+            ])
+            with patch.object(incremental, "call", side_effect=lambda *_: next(pages)):
+                for page, now in enumerate((1001, 1002), 1):
+                    complete = recon.discover_step(now)
+                    metrics = dict(line.rsplit(" ", 1) for line in recon.metrics(str, 1))
+                    expected = {
+                        "pages_total": page, "items_total": page,
+                        "last_success_timestamp_seconds": now, "complete": int(complete),
+                    }
+                    for suffix, value in expected.items():
+                        key = 'chaski_reconcile_discover_' + suffix + '{emitter="wheel-smoke"}'
+                        if key not in metrics or float(metrics[key]) != value:
+                            raise RuntimeError(f"installed discovery progress differs: {key}")
+                    if complete != (page == 2):
+                        raise RuntimeError("installed discovery phase differs")
+        finally:
+            conn.close()
 
 
 def main():
@@ -93,6 +137,7 @@ def main():
                                 check=True, timeout=20)
         if result.stdout.strip() != command.name + " " + distribution.version or result.stderr:
             raise RuntimeError(f"{command.name} version differs from wheel metadata")
+    check_discovery_progress()
     version = "chaski " + distribution.version
     with tempfile.TemporaryDirectory(prefix="chaski-wheel-smoke-") as directory:
         receipt = str(Path(directory) / "demo.json")
