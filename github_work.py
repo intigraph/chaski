@@ -98,6 +98,9 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
         raise RequestError(f"evidence schema is not {gr.SCHEMA}")
     item = req.get("item")
     kind, repo, subject, revision = gr.parse_item(item)
+    forge = "forgejo" if item.startswith("forgejo:") else "github"
+    if req.get("forge", "github") != forge:
+        raise RequestError("forge discriminator disagrees with request identity")
     rid = gr.request_id(item)
     # The id is recomputed, never trusted: a request cannot claim another's slot.
     if req.get("request_id") != rid or event.get("event_id") != rid or event.get("item") != item:
@@ -143,7 +146,8 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
             raise RequestError("triage request without its exact default-branch sha")
         failed = facts.get("failed")
         if (not isinstance(failed, list) or not failed
-                or any(not isinstance(run, dict) or run.get("type") != "GitHubWorkflowRun"
+                or any(not isinstance(run, dict) or run.get("type") != (
+                    "ForgejoWorkflowRun" if forge == "forgejo" else "GitHubWorkflowRun")
                        or run.get("name") not in cfg.repos[repo].required_checks
                        or run.get("conclusion") not in {"failure", "timed_out"}
                        or not isinstance(run.get("url"), str) or not gr.IRI.fullmatch(run["url"])
@@ -363,7 +367,8 @@ def item_title(req: dict) -> str:
         what = f"{req['repo']} {f.get('branch')} @ {req['revision'][:12]}"
     else:
         what = f"{req['repo']} {f.get('tag')}"
-    return f"[{req['kind']}] {what} (chaski github routing)"
+    forge = req.get("forge", "github")
+    return f"[{req['kind']}] {what} (chaski {forge} routing)"
 
 
 REVERT_PROCEDURE = """Default-branch CI failure: classify once, then revert a proven regression.
@@ -397,7 +402,8 @@ def item_body(req: dict) -> str:
                  if req.get('route') in {'crew', 'administrator'} else
                  "Report through `st agent spawn --report`.")
     procedure = REVERT_PROCEDURE if req["kind"] == "triage" else ""
-    return (procedure + "Work request filed by chaski's GitHub routing rules.\n"
+    forge = "Forgejo" if req.get("forge") == "forgejo" else "GitHub"
+    return (procedure + f"Work request filed by chaski's {forge} routing rules.\n"
             "The JSON below is the handoff contract (chaski docs/github-routing.md): the job works on\n"
             "exactly `revision` (the head sha for PR jobs). " + reporting + "\n\n"
             "```json\n" + json.dumps(req, indent=1, sort_keys=True) + "\n```\n")
