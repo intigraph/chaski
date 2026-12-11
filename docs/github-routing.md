@@ -30,6 +30,9 @@ defaults, then per-repository overrides.
 | `outside-contribution` | Same condition, but the author is not in `members` | none: a seeds item assigned to the administrator |
 | `triage` | The latest completed run of an explicitly required workflow on the default branch concludes `failure` or `timed_out` (a newer green run or passing re-run supersedes it) | `st … --job task --head <sha>` |
 
+| `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
+| `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
+
 Before filing or spawning a triage request, the receiver reads the failing
 commit's associated PRs once through `gh api` (at most 100 rows, no pagination).
 Exactly one closed, merged PR must have that exact merge commit and target the
@@ -41,8 +44,6 @@ The verified PR number, title, URL, merge SHA and merge time are included under
 the forge again. This check proves merge identity; it does not classify a flake
 or establish that the parent was green. The task still performs those checks
 and the revert guard before proposing a revert.
-| `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
-| `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 
 CI green means every workflow run and check run reported for that commit has
 completed with success, skipped or neutral, at least one exists, and every
