@@ -32,6 +32,18 @@ defaults, then per-repository overrides.
 | `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
 | `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 
+Before filing or spawning a triage request, the receiver reads the failing
+commit's associated PRs once through `gh api` (at most 100 rows, no pagination).
+Exactly one closed, merged PR must have that exact merge commit and target the
+configured repository and default branch. Every failed run must have a known
+completion time at or after the merge. Missing, ambiguous, malformed or truncated
+evidence leaves the request retryable without filing an item or spawning a job.
+The verified PR number, title, URL, merge SHA and merge time are included under
+`facts.merge` in the private work item. Replayed dispatched requests do not read
+the forge again. This check proves merge identity; it does not classify a flake
+or establish that the parent was green. The task still performs those checks
+and the revert guard before proposing a revert.
+
 CI green means every workflow run and check run reported for that commit has
 completed with success, skipped or neutral, at least one exists, and every
 name in `required_checks` is among them. A run's latest attempt counts.

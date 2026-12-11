@@ -384,7 +384,29 @@ def test_trigger_at_is_the_latest_event_fact_per_kind():
     assert gw.spawn_latency({"facts": {}}, 0) == "event_to_spawn_s=UNKNOWN"
 
 
-def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path):
+def merged_pull(sha):
+    return {"number": 177, "title": "fix: restore checks", "merge_commit_sha": sha,
+            "merged_at": "2026-10-27T18:00:00Z", "state": "closed",
+            "base": {"ref": "main", "repo": {"full_name": REPO}}}
+
+
+def mock_pull_read(monkeypatch, pulls):
+    from types import SimpleNamespace
+
+    native = gw._run
+    calls = []
+
+    def run(argv, *args, **kwargs):
+        if argv[:2] == ['gh', 'api']:
+            calls.append(argv)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pulls))
+        return native(argv, *args, **kwargs)
+
+    monkeypatch.setattr(gw, '_run', run)
+    return calls
+
+
+def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monkeypatch):
     from test_github_routes import MAIN_SHA, variant
 
     doc = cfg_doc(tmp_path)
@@ -396,6 +418,7 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path):
     second = variant('workflow_run.completed', 'second', {'githubConclusion': 'timed_out'},
                      subject='github.WFR_second', subject_props={'githubName': 'other'})
     now = ts(GREEN_AT) + 3600
+    reads = mock_pull_read(monkeypatch, [merged_pull(MAIN_SHA)])
     try:
         for episodes in ([red], [red, second], [red]):
             event = events_for(cfg, episodes, now)['triage']
@@ -403,9 +426,12 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path):
         assert len(lines(tmp_path / 'items.jsonl')) == 1
         calls = lines(tmp_path / 'spawns.jsonl')
         assert len(calls) == 1
+        assert reads == [['gh', 'api', f'repos/{REPO}/commits/{MAIN_SHA}/pulls?per_page=100']]
         assert calls[0]['argv'][4:6] == ['--job', 'task']
         assert calls[0]['argv'][-2:] == ['--head', MAIN_SHA]
         req = lines(tmp_path / 'items.jsonl')[0]['request']
+        assert req['facts']['merge']['pr'] == 177
+        assert req['facts']['merge']['merge_sha'] == MAIN_SHA
         body = gw.item_body(req)
         assert 'Never automatically revert a revert' in body
         assert 'Re-run failed jobs exactly once' in body
@@ -420,5 +446,53 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path):
         bad['facts']['failed'][0]['name'] = 'optional'
         with pytest.raises(gw.RequestError, match='required failed workflow'):
             gw.parse_request({**event, 'evidence': json.dumps(bad)}, cfg)
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize('case', ['missing', 'ambiguous', 'wrong-sha', 'wrong-base', 'wrong-repo',
+                                  'unmerged', 'predates-merge', 'missing-time', 'truncated', 'malformed'])
+def test_triage_unknown_merge_never_files_or_spawns(tmp_path, monkeypatch, case):
+    from test_github_routes import MAIN_SHA, variant
+
+    doc = cfg_doc(tmp_path)
+    doc['repos'][REPO]['required_checks'] = ['ci']
+    cfg = gr.parse_config(doc)
+    now = ts(GREEN_AT) + 3600
+    red = variant('workflow_run.completed', 'red', {'githubConclusion': 'failure'})
+    event = events_for(cfg, [red], now)['triage']
+    pull = merged_pull(MAIN_SHA)
+    pulls = [pull]
+    if case == 'missing':
+        pulls = []
+    elif case == 'ambiguous':
+        pulls = [pull, {**pull, 'number': 178}]
+    elif case == 'wrong-sha':
+        pull['merge_commit_sha'] = 'f' * 40
+    elif case == 'wrong-base':
+        pull['base']['ref'] = 'other'
+    elif case == 'wrong-repo':
+        pull['base']['repo']['full_name'] = 'other/repo'
+    elif case == 'unmerged':
+        pull['merged_at'] = None
+    elif case == 'predates-merge':
+        pull['merged_at'] = '2026-10-28T18:00:00Z'
+    elif case == 'missing-time':
+        req = json.loads(event['evidence'])
+        req['facts']['failed'][0]['at'] = None
+        event['evidence'] = json.dumps(req)
+    elif case == 'truncated':
+        pulls = [pull] * 100
+    elif case == 'malformed':
+        pulls = {'message': 'unknown'}
+    mock_pull_read(monkeypatch, pulls)
+    ledger = gw.Ledger(cfg.ledger)
+    try:
+        items, spawner = gw.make_ports(cfg)
+        code, _ = gw.deliver(event, cfg, ledger, items, spawner, now)
+        assert code == gw.EX_TEMPFAIL
+        assert ledger.get(event['event_id'])['state'] == 'retry'
+        assert not lines(tmp_path / 'items.jsonl')
+        assert not lines(tmp_path / 'spawns.jsonl')
     finally:
         ledger.close()
