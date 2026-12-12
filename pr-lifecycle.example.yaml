@@ -92,3 +92,17 @@ emitters:
       jsonl:
         path: /var/lib/chaski/ready-work.jsonl
         project: action
+  - label: stale-blocker
+    schedule: PT30M
+    owner: example
+    command: [chaski-stale-blocker, --config, /etc/chaski/pr-lifecycle.yaml, --emitter]
+    key: item
+    event: stale_blocker
+    from: WAIT
+    to: READY
+    baseline_emits: true
+    timeout_s: 90
+    sink:
+      jsonl:
+        path: /var/lib/chaski/stale-blocker.jsonl
+        project: action
