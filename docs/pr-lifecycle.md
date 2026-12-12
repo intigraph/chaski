@@ -53,6 +53,14 @@ skipped. In order, the first that applies:
 | no verdict | `review` | `new-head-unreviewed` |
 | latest verdict is APPROVE and required checks green | `merge` | `green-and-approved` |
 
+**Hold label.** A red head on a PR carrying a `hold_labels` label (default
+`hold`) recruits no `ci-red` fix task: a hold gate fails its own check by
+design, so the red is the hold working. Labels that could not be read in full
+(more than 20, or missing from the answer) count as held, so unknown never
+emits. The hold gates only `ci-red`; a change request still recruits a fix and
+an unreviewed head still recruits a review. Removing the label lets the next
+run emit `ci-red` for the same head, once.
+
 A red head gets a fix task rather than a review, so a review and a fix do not
 race on the same head; the fix's push re-arms the review. Approved with
 pending checks waits; the run after the last required check goes green

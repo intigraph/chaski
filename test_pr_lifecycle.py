@@ -896,3 +896,73 @@ def test_github_details_override_stale_fixture_workflow_classification(monkeypat
     [p] = pl.add_details(CFG, [pr(review_mode="none")])
     assert p["workflow_change"] is True
     assert jobs(p) == [("review", "new-head-unreviewed")]
+
+
+# ---------------------------------------------------------------- hold label (aegis-fh6.3)
+
+RED = [{"name": "Build", "state": "FAILURE", "required": True}]
+
+
+def test_held_red_head_recruits_no_fix_but_unheld_red_still_fires():
+    assert jobs(pr(checks=RED, labels=["hold"], labels_complete=True)) == []
+    assert jobs(pr(checks=RED, labels=["bug"], labels_complete=True)) == [("task", "ci-red")]
+    # A source that does not read labels keeps today's behaviour.
+    assert jobs(pr(checks=RED)) == [("task", "ci-red")]
+
+
+def test_unreadable_labels_never_recruit_a_fix():
+    assert jobs(pr(checks=RED, labels=[], labels_complete=False)) == []
+
+
+def test_hold_only_gates_the_ci_red_fix():
+    held = dict(labels=["hold"], labels_complete=True)
+    assert jobs(pr(comments=[verdict("REQUEST CHANGES", H1)], **held)) == [("task", "changes-requested")]
+    assert jobs(pr(**held)) == [("review", "new-head-unreviewed")]
+
+
+def test_hold_labels_are_configurable(tmp_path):
+    cfg = pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\nhold_labels: [parked]\n"))
+    assert jobs(pr(checks=RED, labels=["parked"], labels_complete=True), cfg) == []
+    assert jobs(pr(checks=RED, labels=["hold"], labels_complete=True), cfg) == [("task", "ci-red")]
+    assert pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\n")).hold_labels == {"hold"}
+
+
+def test_list_open_reads_labels_and_flags_truncation(monkeypatch):
+    def node(n, labels):
+        return {"number": n, "isDraft": False, "headRefOid": H1, "headRefName": "x", "title": "t",
+                "body": "", "authorAssociation": "OWNER",
+                "author": {"login": "scbrown", "__typename": "User"}, "labels": labels}
+    data = {"r0": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [
+        node(1, {"nodes": [{"name": "hold"}], "pageInfo": {"hasNextPage": False}}),
+        node(2, {"nodes": [], "pageInfo": {"hasNextPage": True}}),
+        node(3, None)]}}}
+    monkeypatch.setattr(pl, "_graphql", lambda cfg, q: (q, data)[1])
+    a, b, c = pl.list_open(CFG)
+    assert (a["labels"], a["labels_complete"]) == (["hold"], True)
+    assert b["labels_complete"] is False and c["labels_complete"] is False
+
+
+def test_a_held_red_head_emits_once_and_unholding_it_does_not_re_emit(tmp_path):
+    # Dedupe: the hold suppresses the event; releasing it emits the ci-red
+    # for that head once, and a later tick on the same head adds nothing.
+    sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
+    held = pr(checks=RED, labels=["hold"], labels_complete=True)
+    assert pl.records(CFG, [held], NOW) == []
+    unheld = pr(checks=RED, labels=[], labels_complete=True)
+    for _ in range(2):
+        for r in pl.records(CFG, [unheld], NOW):
+            sink.deliver(r)
+    lines = sink.path.read_text().splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["reason"] == "ci-red"
+
+
+def test_forgejo_hold_label_gates_ci_red():
+    red = {"id": 1, "context": "ci", "status": "failure"}
+    get, _, detail = forgejo_api(statuses=[red])
+
+    def labelled(cfg, path):
+        out = get(cfg, path)
+        if isinstance(out, dict) and "head" in out:
+            out = {**out, "labels": [{"name": "hold"}]}
+        return out
+    assert [pl.judge(FJ, p) for p in pl.forgejo_prs(FJ, labelled)] == [[], []]

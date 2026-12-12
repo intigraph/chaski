@@ -110,6 +110,7 @@ class Config:
     item_prefixes: tuple[str, ...] = ("aegis",)
     skip_authors: frozenset[str] = frozenset()
     skip_branch_prefixes: tuple[str, ...] = ("release-please--",)
+    hold_labels: frozenset[str] = frozenset({"hold"})
     max_prs_per_repo: int = 30
     gh: tuple[str, ...] = ("gh",)
     timeout_s: int = 60
@@ -189,6 +190,7 @@ def load_config(path: Path | str) -> Config:
                   trusted_associations=frozenset(assoc), trusted_logins=frozenset(strings("trusted_logins")),
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
+                  hold_labels=frozenset(strings("hold_labels", ("hold",))),
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
                   carry_verdicts_over_base_merges=carry, quipu_url=quipu, git_cache=cache, git=git,
                   forge=forge, forgejo_url=forgejo_url, forgejo_token_env=token_env)
@@ -224,6 +226,16 @@ def skipped(cfg: Config, pr: dict) -> bool:
                 or author in cfg.skip_authors
                 or not trusted(cfg, author, pr.get("author_association"))
                 or any((pr.get("head_ref") or "").startswith(p) for p in cfg.skip_branch_prefixes))
+
+
+def held(cfg: Config, pr: dict) -> bool:
+    """True when a hold label parks the PR, or its labels could not be read in
+    full. A PR dict without a `labels` key (a source that does not read labels)
+    is not held. A held PR recruits no `ci-red` fix: a hold gate fails its own
+    check by design, so red there is the hold working, not a fault to fix."""
+    if pr.get("labels_complete") is False:
+        return True
+    return any(name in cfg.hold_labels for name in pr.get("labels") or ())
 
 
 def base_merges(cfg: Config, pr: dict) -> list[tuple[str, list[str]]]:
@@ -339,7 +351,8 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
     if verdicts is not None and verdicts and verdicts[-1] == "changes":
         out.append(("task", "changes-requested"))
     elif checks == "red":
-        out.append(("task", "ci-red"))
+        if not held(cfg, pr):
+            out.append(("task", "ci-red"))
     elif (pr.get("review_mode") == "none"
           and (cfg.forge != "github" or pr.get("workflow_change") is False)):
         # No review needed: hand pending CI to GitHub without recruiting an agent.
@@ -545,7 +558,8 @@ def list_open(cfg: Config) -> list[dict]:
         parts.append(f"r{i}: repository(owner: {owner}, name: {name}) {{ pullRequests(states: OPEN, "
                      f"first: {cfg.max_prs_per_repo}, orderBy: {{field: UPDATED_AT, direction: DESC}}) "
                      "{ nodes { number isDraft headRefOid headRefName title body authorAssociation "
-                     "author { login __typename } } pageInfo { hasNextPage } } }")
+                     "author { login __typename } labels(first: 20) { nodes { name } "
+                     "pageInfo { hasNextPage } } } pageInfo { hasNextPage } } }")
     data = _graphql(cfg, "query { " + " ".join(parts) + " }")
     prs = []
     for i, repo in enumerate(cfg.repos):
@@ -558,12 +572,16 @@ def list_open(cfg: Config) -> list[dict]:
                   "updated ones not read this run (truncated)", file=sys.stderr)
         for p in node["pullRequests"]["nodes"]:
             author = p.get("author") or {}
+            labels = p.get("labels")
             prs.append({"repo": repo, "number": p["number"], "draft": bool(p["isDraft"]),
                         "head_ref_oid": p["headRefOid"], "head_ref": p["headRefName"],
                         "title": p.get("title") or "", "body": p.get("body") or "",
                         "author": author.get("login"),
                         "author_association": p.get("authorAssociation"),
-                        "author_is_bot": author.get("__typename") == "Bot"})
+                        "author_is_bot": author.get("__typename") == "Bot",
+                        "labels": [n.get("name") for n in (labels or {}).get("nodes") or []],
+                        "labels_complete": bool(isinstance(labels, dict) and not
+                                                (labels.get("pageInfo") or {}).get("hasNextPage"))})
     return prs
 
 
@@ -762,7 +780,9 @@ def forgejo_prs(cfg: Config, get=_forgejo_get) -> list[dict]:
                           "head_ref_oid": head, "head_ref": p["head"]["ref"],
                           "draft": p.get("draft", False), "title": p.get("title") or "",
                           "body": p.get("body") or "", "author": p["user"]["login"],
-                          "author_is_bot": p["user"].get("type") == "bot"}
+                          "author_is_bot": p["user"].get("type") == "bot",
+                          "labels": [lb.get("name") for lb in p.get("labels") or []],
+                          "labels_complete": isinstance(p.get("labels", []), list)}
             if skipped(cfg, normalized):
                 continue
             reviews = _forgejo_pages(cfg, path + "/reviews", get)

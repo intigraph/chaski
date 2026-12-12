@@ -25,6 +25,8 @@ trusted_logins: []
 item_prefixes: [aegis]
 skip_authors: []
 skip_branch_prefixes: [release-please--]
+# Labels that park a PR: a red head there recruits no ci-red fix task.
+hold_labels: [hold]
 max_prs_per_repo: 30
 # A verdict carries to a new head that only merged the base branch in
 # (Stiwi 2026-11-28: no re-review when main changes). docs/pr-lifecycle.md.
