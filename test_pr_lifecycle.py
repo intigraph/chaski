@@ -200,7 +200,7 @@ EXAMPLE = Path(__file__).parent / "pr-lifecycle.example.yaml"
 def test_rules_file_accepts_the_projecting_jsonl_sink(tmp_path):
     rules = tmp_path / "rules.yaml"
     rules.write_text(EXAMPLE.read_text().split("# --- emitter ---\n", 1)[1])
-    [(e, sink), (red, red_sink)] = chaski.load_emitters(rules)
+    [(e, sink), (red, red_sink), (ready, ready_sink), (stale, stale_sink)] = chaski.load_emitters(rules)
     assert (e.label, e.interval_s, e.baseline_emits) == ("pr-lifecycle", 120, True)
     made = chaski.make_sink(e, sink, "http://unused")
     assert isinstance(made, em.JsonlSink) and made.project == "action"
@@ -208,6 +208,13 @@ def test_rules_file_accepts_the_projecting_jsonl_sink(tmp_path):
     assert (red.label, red.interval_s, red.baseline_emits) == ("main-red", 120, False)
     made = chaski.make_sink(red, red_sink, "http://unused")
     assert isinstance(made, em.JsonlSink) and made.project == "action" and str(made.path).endswith("main-red.jsonl")
+    assert ready.label == "ready-work" and ready.baseline_emits
+    made = chaski.make_sink(ready, ready_sink, "http://unused")
+    assert isinstance(made, em.JsonlSink) and made.project == "action"
+    assert (stale.label, stale.interval_s, stale.baseline_emits) == ("stale-blocker", 1800, True)
+    made = chaski.make_sink(stale, stale_sink, "http://unused")
+    assert isinstance(made, em.JsonlSink) and made.project == "action"
+    assert str(made.path).endswith("stale-blocker.jsonl")
     rules.write_text("emitters:\n- {label: x, schedule: PT2M, owner: o, command: [true],"
                      " sink: {jsonl: {path: /x, extra: 1}}}\n")
     with pytest.raises(chaski.RuleError):
