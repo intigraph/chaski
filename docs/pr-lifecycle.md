@@ -255,3 +255,26 @@ colliding with GitHub. GitHub IDs and records are unchanged. Configure a
 separate JSONL sink and a consumer that recognizes the Forgejo discriminator
 before enabling this emitter; source publication does not install that
 consumer or deploy the configuration.
+
+## Ready work
+
+Like [main-red](main-red.md), ready work proposes a task without a PR.
+Run `chaski-ready-work --config pr-lifecycle.example.yaml` for JSONL.
+Set `sd` to an executable or argv list, `quipu` (or the shared `quipu_url`)
+to the server, and `graph` to the project graph. Set the required
+`focus_epics` list to your epic IDs. An empty list disables all matches.
+
+Each invocation runs `sd --quipu SERVER --graph GRAPH ready --json` once.
+The result must be a complete list with an ID, positive integer revision,
+status and labels on every row. A timeout, command failure, stderr diagnostic
+or malformed snapshot fails the whole run without output. Use `--fixture FILE`
+to replay a JSON list offline.
+
+An open item qualifies by dotted epic prefix or exact parent. Holds, blockers,
+parked work and decision labels suppress it. A single valid `repo:owner/name`
+or `project:owner/name` supplies the repository. Otherwise it is null.
+The example emitter uses `--emitter` to wrap each action in a READY verdict
+keyed by item and revision. Its sink projects the action to JSONL.
+Repeated reads yield the same event ID for the same item revision, even
+when observation time changes. The consumer checks liveness, claims, PRs
+and previous job results before acting.

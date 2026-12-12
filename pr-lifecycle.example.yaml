@@ -40,6 +40,9 @@ git: [git]
 quipu_url: http://quipu.svc
 gh: [gh]
 timeout_s: 60
+sd: [sd]
+graph: https://seeds.example/project/demo
+focus_epics: [demo-launch, demo-tools]
 # --- emitter ---
 # Add this block to the chaski rules file (the adapter config above goes to
 # /etc/chaski/pr-lifecycle.yaml).
@@ -74,4 +77,18 @@ emitters:
     sink:
       jsonl:
         path: /var/lib/chaski/main-red.jsonl
+        project: action
+  - label: ready-work
+    schedule: PT2M
+    owner: example
+    command: [chaski-ready-work, --config, /etc/chaski/pr-lifecycle.yaml, --emitter]
+    key: item
+    event: ready_work
+    from: WAIT
+    to: READY
+    baseline_emits: true
+    timeout_s: 90
+    sink:
+      jsonl:
+        path: /var/lib/chaski/ready-work.jsonl
         project: action
