@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.1](https://github.com/intigraph/chaski/compare/v0.17.0...v0.17.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **pr-lifecycle:** a held PR recruits no ci-red fix task ([#142](https://github.com/intigraph/chaski/issues/142)) ([fa79530](https://github.com/intigraph/chaski/commit/fa79530a639e0084977be610e047de0c7b6da964))
+
 ## [0.17.0](https://github.com/intigraph/chaski/compare/v0.16.2...v0.17.0) (2026-12-12)
 
 
