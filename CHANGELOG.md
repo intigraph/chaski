@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.17.0](https://github.com/intigraph/chaski/compare/v0.16.2...v0.17.0) (2026-12-12)
+
+
+### Features
+
+* **adapters:** emit one chase task per stale work blocker revision ([#143](https://github.com/intigraph/chaski/issues/143)) ([66bf587](https://github.com/intigraph/chaski/commit/66bf58724e56a1215d53aceb6bd65f1c75fa2e31))
+* **adapters:** emit ready task events by item revision ([#140](https://github.com/intigraph/chaski/issues/140)) ([4277153](https://github.com/intigraph/chaski/commit/42771530b3574b0cfd3c2773bd1bd1d8acc18878))
+
 ## [0.16.2](https://github.com/intigraph/chaski/compare/v0.16.1...v0.16.2) (2026-12-10)
 
 
