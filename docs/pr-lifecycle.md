@@ -278,3 +278,22 @@ keyed by item and revision. Its sink projects the action to JSONL.
 Repeated reads yield the same event ID for the same item revision, even
 when observation time changes. The consumer checks liveness, claims, PRs
 and previous job results before acting.
+
+### Stale work blockers
+
+Run `chaski-stale-blocker --config FILE` with the ready-work configuration.
+The adapter shares its Seeds connection settings. Focus epics apply only
+to ready work. Use `--emitter` for verdicts in place of action JSONL.
+
+The adapter reads up to 512 blocked items, then reads up to 512 distinct
+blockers in batches of 32. Truncated lists or incomplete batches fail the
+run before output. Gate descriptions and external references are skipped.
+Open work must have gone more than 24 hours since both the last update
+and the latest comment. The adapter skips blockers with pending dependencies,
+gates, deferrals, or decision labels.
+
+Each action targets the blocker. The ID hashes the condition, blocker ID,
+revision and task kind. Multiple dependents share that identity. The
+`dependent` field supplies one witness for the drain to recheck. Before
+admission the consumer must verify the live edge, revision, activity,
+eligibility and job ownership. Emitting a verdict alone launches no job.
