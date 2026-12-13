@@ -97,6 +97,9 @@ class RequestBudget:
         self.demand_ttl = max(DEMAND_TTL_S, 1.5 * burst / self.rate)
         self.demand: dict[int, float] = {}        # last failed attempt per class
         self.waiting_since: dict[int, float] = {}  # first failed attempt of the current wait
+        # FIFO for overdue adapter calls. Protect only the oldest reservation
+        # from competing adapters, leaving feed, sink and catch-up unchanged.
+        self._turns: dict[tuple[str, str], tuple[int, float]] = {}
         self.last_grant: dict[int, float] = {}
         self.reserved_total = {c: 0 for c in CLASS_NAMES}
         self.refunded_total = 0
@@ -151,7 +154,16 @@ class RequestBudget:
         """Take k tokens for a call that will make at most k requests."""
         return self.reserve(cls, k, now) is None
 
-    def reserve(self, cls: int, k: int, now: float, starved: bool = False) -> str | None:
+    def _held_for_peer(self, caller, now):
+        while self._turns:
+            first = next(iter(self._turns))
+            size, last = self._turns[first]
+            if now - last < self.demand_ttl:
+                return 0 if caller == first else size
+            del self._turns[first]  # suspended or no longer asking
+        return 0
+
+    def reserve(self, cls: int, k: int, now: float, starved: bool = False, *, caller=None) -> str | None:
         """try_reserve that says why not: None when granted, else "priority" (a
         higher class is waiting) or "tokens" (the bucket holds fewer than k).
         `starved` skips the priority wait, as the reconcile class's guard does;
@@ -165,12 +177,19 @@ class RequestBudget:
             # grant passes through is not one a lower class can ever hold.
             self._refill(now, observe=False)
             blocked = not starved and self._blocked_by_higher(cls, now)
+            if caller is not None:
+                held = self._held_for_peer(caller, now)
+                if starved:
+                    self._turns[caller] = (k, now)
+                if held and self.tokens < held + k:
+                    blocked = True
             if blocked or self.tokens < k:
                 self._observe(now)
                 self.demand[cls] = now                 # refreshed on every attempt
                 self.waiting_since.setdefault(cls, now)
                 # nothing spent; the refill is persisted with the next grant
                 return "priority" if blocked else "tokens"
+            self._turns.pop(caller, None)
             self.tokens -= k
             self._observe(now)
             self.demand.pop(cls, None)
@@ -207,13 +226,14 @@ class RequestBudget:
         with self.lock:
             self.adapter_accounting_unknown_total += 1
 
-    def due(self, k: int, now: float, cls: int | None = None) -> float:
+    def due(self, k: int, now: float, cls: int | None = None, *, caller=None) -> float:
         """When to try again: refill time for k tokens, and never sooner than a
         bounded re-check while only a higher class's demand blocks (no busy-spin)."""
         with self.lock:
             self._refill(now)
             at = now if self.tokens >= k else now + (k - self.tokens) / self.rate
-            if cls is not None and self._blocked_by_higher(cls, now):
+            held = self._held_for_peer(caller, now) if caller is not None else 0
+            if (held and self.tokens < held + k) or (cls is not None and self._blocked_by_higher(cls, now)):
                 at = max(at, now + BLOCKED_RECHECK_S)
             return at
 
@@ -321,6 +341,7 @@ class Reconciler:
         self.unknown = 0
         self.purge_seconds = None
         self.retry_at = 0.0
+        self._daily_wait = None
         self.dirty = set()  # daily pages must wake runners parked until tomorrow
         # Discovery progress (aegis-p1u4): the change cursor is static while a run
         # discovers, so without these "slow" and "stuck" look identical from outside.
@@ -491,13 +512,24 @@ class Reconciler:
             return True
         label, cursor = pending[0]
         runner = next(r for r in self.runners if r.emitter.label == label)
+        reservation = self.page_requests
+        unavailable = getattr(runner, "suspended", False) or (daily and getattr(runner, "stranded", False))
         if daily:
+            if not unavailable:
+                reservation = min(reservation, self.budget.attainable(now))
+                starved = self._daily_wait is not None and now - self._daily_wait >= STARVATION_S
+                if self.budget.reserve(RECONCILE, reservation, now, starved, caller=("", "discover")):
+                    if self._daily_wait is None:
+                        self._daily_wait = now
+                    return False
+                self._daily_wait = None
+            # Rotate on actual attempts, including adapter failures. Rotating
+            # on token waits can give every available refill to the same peer.
             self.conn.execute("UPDATE reconcile_cycle SET last_attempt=? WHERE emitter=?", (now, label))
             self.conn.commit()
-        if getattr(runner, "suspended", False) or (daily and getattr(runner, "stranded", False)):
-            return False   # UNKNOWN until restart: the run cannot complete without it
-        reservation = min(self.page_requests, self.budget.attainable(now)) if daily else self.page_requests
-        if not self.budget.try_reserve(RECONCILE if daily else DISCOVER, reservation, now):
+        if unavailable:
+            return False
+        if not daily and not self.budget.try_reserve(DISCOVER, reservation, now):
             return False
         request = {"discover": True, "now": now, "as_of_tx": target,
                    "cursor": None if cursor is None else json.loads(cursor),

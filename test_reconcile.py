@@ -827,3 +827,38 @@ def test_daily_page_wakes_a_runner_parked_until_tomorrow(tmp_path, monkeypatch):
     assert runners[0].runs['ok'] == 1
     assert any(label == 'a' and 'items' in req for label, req in adapters.calls)
     assert recon.take_dirty() == set()
+
+
+def test_daily_verdicts_under_continuous_live_saturation(tmp_path, monkeypatch):
+    conn, budget, runners, recon, adapters, _ = build(tmp_path, monkeypatch, labels=("busy", "a", "b"))
+    run_until(recon, 0.0, "draining")
+    conn.execute("DELETE FROM adapter_deadlines")
+    conn.commit()
+    recon.step(1000)
+    # The busy runner goes first and can spend every five-token refill.
+    runners[0].call_requests = 5
+    for start in (88000, 180000):
+        budget.tokens, budget.updated = 0, start
+        for now in range(start, start + 7200, 5):
+            conn.execute("INSERT OR REPLACE INTO adapter_deadlines VALUES ('busy','live',?,0)", (now,))
+            conn.commit()
+            runners[0].tick(now)
+            if now % 60 == start % 60:
+                recon.step(now)
+            for runner in runners[1:]:
+                runner.tick(now)
+        assert {row[0] for row in conn.execute(
+            "SELECT DISTINCT emitter FROM verdicts WHERE updated>=? AND item!='live'", (start,))} == {"busy", "a", "b"}
+        assert conn.execute("SELECT COUNT(*) FROM adapter_reconcile WHERE last_success>=?", (start,)).fetchone() == (3,)
+        assert budget.tokens >= 0
+
+
+def test_overdue_turn_expires_and_does_not_block_feed_or_spare_capacity(tmp_path):
+    budget = rc.RequestBudget(connect(tmp_path / "e.db"), 1, 10)
+    peer = ("b", "evaluate")
+    assert budget.reserve(rc.RECONCILE, 7, 0, starved=True, caller=("a", "evaluate")) == "tokens"
+    assert budget.reserve(rc.LIVE, 3, 10, caller=peer) is None
+    assert budget.reserve(rc.LIVE, 1, 10, caller=peer) == "priority"
+    assert budget.due(1, 10, rc.LIVE, caller=peer) > 10
+    assert budget.try_reserve(rc.FEED, 1, 10)
+    assert budget.reserve(rc.LIVE, 10, budget.demand_ttl, caller=peer) is None
