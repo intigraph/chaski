@@ -1,10 +1,13 @@
 """Offline merge activity and delivery policy tests."""
 import json
+import sqlite3
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import Mock
 
 import pytest
@@ -70,10 +73,8 @@ def event_id_for(cfg, body):
 
 
 @pytest.fixture
-def sink(config, monkeypatch):
+def delivery(config, monkeypatch):
     path = config()
-    send = Mock()
-    monkeypatch.setattr(mn, "publish", send)
     now = [NOW]
     monkeypatch.setattr(mn.time, "time", lambda: now[0])
 
@@ -84,7 +85,14 @@ def sink(config, monkeypatch):
         event, = adapter.evaluate(adapter.discover(ts), ts)["records"]
         return mn.deliver(event, path)
 
-    return deliver, send
+    return deliver, now
+
+
+@pytest.fixture
+def sink(delivery, monkeypatch):
+    send = Mock()
+    monkeypatch.setattr(mn, "publish", send)
+    return delivery[0], send
 
 
 def test_window_and_duplicates(sink):
@@ -182,3 +190,74 @@ def test_post(config):
                                 "messageColor", "messageSize", "backgroundColor"}
     with pytest.raises(ConnectionError):
         mn.publish(cfg, "hello")
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_server_error_consumes_window(config, delivery, status):
+    deliver, _ = delivery
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            posts.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(status)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        host, port = server.server_address
+        cfg = mn.load_config(config(device=dict(host=host, port=port, name="test", denylist=[])))
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            assert deliver(1) == 0
+            assert deliver(2, 1) == 0
+            assert deliver(1, 601, age=601) == 0
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(posts) == 1
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        assert db.execute("SELECT state FROM merges ORDER BY at").fetchall() == [("ambiguous",), ("folded",)]
+
+
+@pytest.mark.parametrize("change", ["quiet", "disable", "sentinel", "denylist"])
+def test_gate_changes_while_waiting_for_lock(config, delivery, sink, monkeypatch, change):
+    deliver, send = sink
+    _, now = delivery
+    cfg = mn.load_config(config())
+    deliver(1)  # Create the ledger before taking the lock.
+    send.reset_mock()
+    waiting = Event()
+    connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    with ThreadPoolExecutor(1) as pool, closing(connect(cfg.ledger)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        result = pool.submit(deliver, 2, 10 * 3600 - 1)
+        assert waiting.wait(5)
+        if change == "quiet":
+            now[0] += 6
+        elif change == "disable":
+            config(enabled=False)
+        elif change == "sentinel":
+            cfg.sentinel.touch()
+        else:
+            config(device={**cfg.device, "denylist": [cfg.device["name"]]})
+        lock.commit()
+        assert result.result() == 0
+        assert lock.execute("SELECT state FROM merges ORDER BY at DESC LIMIT 1").fetchone() == ("dropped",)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 409, 429])
+def test_explicit_refusal(config, monkeypatch, status):
+    connection = Mock()
+    connection.getresponse.return_value.status = status
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    with pytest.raises(ConnectionError, match=f"HTTP {status}"):
+        mn.publish(mn.load_config(config()), "hello")

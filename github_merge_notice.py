@@ -157,24 +157,35 @@ def publish(cfg, message):
     # Direct connection only. Never follow redirects or consult proxy settings.
     with closing(http.client.HTTPConnection(device["host"], device["port"], timeout=device["timeout_s"])) as conn:
         try:
+            conn.connect()
+        except (ConnectionRefusedError, socket.gaierror) as exc:
+            raise ConnectionError(str(exc)) from exc
+        except OSError as exc:
+            raise Ambiguous(str(exc)) from exc
+        try:
             conn.request("POST", "/notify", json.dumps({**cfg.display, "message": message}),
                          {"Content-Type": "application/json"})
             status = conn.getresponse().status
-        except (ConnectionRefusedError, socket.gaierror) as exc:
-            raise ConnectionError(str(exc)) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise Ambiguous(str(exc)) from exc
-        if not 200 <= status < 300:
+        if status in {400, 401, 403, 404, 405, 409, 413, 415, 422, 429}:
             raise ConnectionError(f"HTTP {status}")
+        if not 200 <= status < 300:
+            raise Ambiguous(f"HTTP {status}")
 
 
-def claim(db, cfg, eid, ts, now):
+def claim(db, path, ledger, repo, eid, ts):
     """Serialize the window decision and reserve folded rows before network I/O."""
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT state FROM merges WHERE id=?", (eid,)).fetchone()
         if row and row[0] != "retry":
             return None
+        # Lock acquisition can outlast the current delivery policy.
+        cfg = load_config(path)
+        if cfg.ledger != ledger or repo not in cfg.repos:
+            raise ValueError("ledger or repository changed during delivery")
+        now = time.time()
         period = cfg.period(now)
         stopped = cfg.stopped()
         for key, at in db.execute("SELECT id, at FROM merges WHERE state='folded'").fetchall():
@@ -190,7 +201,8 @@ def claim(db, cfg, eid, ts, now):
             state = "ambiguous"
         db.execute("INSERT OR REPLACE INTO merges(id, at, attempted, state) VALUES(?,?,?,?)", (eid, ts, now, state))
         if state == "ambiguous":
-            return db.execute("UPDATE merges SET state='included', batch=? WHERE state='folded'", (eid,)).rowcount
+            count = db.execute("UPDATE merges SET state='included', batch=? WHERE state='folded'", (eid,)).rowcount
+            return cfg, count
     return None
 
 
@@ -214,13 +226,10 @@ def deliver(event, path):
         if (not cfg.stopped() and 0 <= now - ts <= cfg.age and cfg.period(now) is not None
                 and not db.execute("SELECT 1 FROM merges WHERE id=? AND state!='retry'", (eid,)).fetchone()):
             title = first_line(cfg, {"url": f"https://github.com/{repo}/pull/{number}"}, fallback="")[:60]
-        # The title reader can take time. Recheck policy before reserving a send.
-        current = load_config(path)
-        if current.ledger != cfg.ledger or repo not in current.repos:
-            raise ValueError("ledger or repository changed during delivery")
-        count = claim(db, current, eid, ts, time.time())
-        if count is None:
+        reservation = claim(db, path, cfg.ledger, repo, eid, ts)
+        if reservation is None:
             return 0
+        current, count = reservation
         message = f"merged: {repo} #{number} {title}".rstrip()
         if count:
             message += f" and {count} more"

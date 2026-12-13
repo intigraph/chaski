@@ -54,8 +54,10 @@ limit and never cross quiet hours (default 22:00 inclusive to 08:00
 exclusive, local time). Display duration defaults to eight seconds.
 
 The SQLite ledger records an ambiguous outcome before sending. Success
-changes it to sent. A connection refusal or HTTP rejection returns exit 75
-for retry until expiry. Timeouts and crashes can leave ambiguous rows.
+changes it to sent. DNS failure, connection refusal or an explicit client
+error such as HTTP 403 or 429 returns exit 75 for retry until expiry.
+Server errors, timeouts, resets during delivery and crashes can leave
+ambiguous rows.
 Inspect the `merges` table for these outcomes. They consume the window and
 are never automatically resent. Keep the ledger across restarts to preserve
 duplicate suppression.
