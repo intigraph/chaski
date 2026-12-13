@@ -52,6 +52,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
@@ -151,6 +152,15 @@ CREATE TABLE IF NOT EXISTS verdicts (
     updated    REAL NOT NULL,
     PRIMARY KEY (emitter, item)
 );
+CREATE TABLE IF NOT EXISTS directive_digests (
+    emitter TEXT NOT NULL,
+    day TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt REAL NOT NULL DEFAULT 0,
+    delivered_at REAL,
+    PRIMARY KEY (emitter, day)
+);
 CREATE TABLE IF NOT EXISTS outbox (
     event_id     TEXT PRIMARY KEY,
     emitter      TEXT NOT NULL,
@@ -217,6 +227,15 @@ class Emitter:
     drain_interval_s: int = 300
     persist_runs: bool = False
     resolve_recovery: bool = False
+    directive_backlog_jsonl: str | None = None
+
+    def __post_init__(self):
+        if self.directive_backlog_jsonl is None:
+            return
+        if (not isinstance(self.directive_backlog_jsonl, str) or not self.directive_backlog_jsonl.strip()
+                or (self.from_verdict, self.to_verdict) != ("NOT_LAPSED", "LAPSED")
+                or self.externally_triggered or self.missing_is_from):
+            raise ProtocolError("directive_backlog_jsonl requires a path and NOT_LAPSED to LAPSED observations")
 
     @property
     def verdicts(self) -> set[str]:
@@ -231,6 +250,7 @@ def connect(path: Path | str) -> sqlite3.Connection:
     if "last_event" not in cols:  # a state file from before last_event existed
         conn.execute("ALTER TABLE verdicts ADD COLUMN last_event TEXT")
     for table, column, kind in (("verdicts", "recovery_at", "REAL"),
+                                ("verdicts", "backlog_since", "REAL"),
                                 ("outbox", "recovery_queued", "INTEGER NOT NULL DEFAULT 0"),
                                 ("outbox", "delivery_scope", "TEXT")):
         if column not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
@@ -331,16 +351,21 @@ def observe(conn: sqlite3.Connection, emitter: Emitter, records: list[dict], now
         raise ProtocolError("adapter record outside its partial scope")
     queued: list[str] = []
 
+    backlog = emitter.directive_backlog_jsonl
+
     def emit(r: dict, item: str, generation: int) -> None:
-        if emitter.generation_event_ids:
+        if emitter.generation_event_ids or backlog:
             r = {**r, "event_id": hashlib.sha256(
                 f"{emitter.label}:{r['event_id']}:{generation}".encode()).hexdigest()}
+        recipient = r.get("assignee") or r.get("owner")
+        if backlog:
+            recipient = r.get("recipient") or recipient or emitter.owner
         payload = {
             "event_id": r["event_id"], "event": emitter.event, "emitter": emitter.label,
             "item": item, "generation": generation,
             # whoever the adapter says should act: the assignee of a work item,
             # the owner of an aged entity
-            "recipient": r.get("assignee") or r.get("owner"),
+            "recipient": recipient,
             "evidence": r.get("evidence"), "observed_at": now,
             **({"work_kind": r["work_kind"]} if r.get("work_kind") else {}),
             # an adapter-shaped receiver line (pr-lifecycle's event contract),
@@ -358,6 +383,12 @@ def observe(conn: sqlite3.Connection, emitter: Emitter, records: list[dict], now
 
     conn.execute("SAVEPOINT observation")
     try:
+        if backlog:
+            # Legacy generation zero proves a baseline. Later firings may be
+            # genuine transitions. Never reclassify their delivery records.
+            conn.execute("UPDATE verdicts SET backlog_since=updated WHERE emitter=? AND tracked=1"
+                         " AND verdict=? AND generation=0 AND backlog_since IS NULL",
+                         (emitter.label, emitter.to_verdict))
         present = set()
         for r in records:
             item, verdict = r[emitter.key], r["verdict"]
@@ -371,10 +402,13 @@ def observe(conn: sqlite3.Connection, emitter: Emitter, records: list[dict], now
                 conn.execute(
                     "INSERT INTO verdicts (emitter, item, verdict, generation, evidence, tracked, updated)"
                     " VALUES (?,?,?,?,?,1,?) ON CONFLICT(emitter, item) DO UPDATE SET"
-                    " verdict=excluded.verdict, evidence=excluded.evidence, tracked=1,"
+                    " verdict=excluded.verdict, evidence=excluded.evidence, tracked=1, backlog_since=NULL,"
                     " generation=generation+1, updated=excluded.updated",
                     (emitter.label, item, verdict, 0, r.get("evidence"), now))
-                if emitter.baseline_emits and verdict == emitter.to_verdict:
+                if backlog and verdict == emitter.to_verdict:
+                    conn.execute("UPDATE verdicts SET backlog_since=?, last_event=NULL WHERE emitter=? AND item=?",
+                                 (now, emitter.label, item))
+                elif emitter.baseline_emits and verdict == emitter.to_verdict:
                     gen = conn.execute("SELECT generation FROM verdicts WHERE emitter=? AND item=?",
                                        (emitter.label, item)).fetchone()[0]
                     emit(r, item, gen)
@@ -388,8 +422,8 @@ def observe(conn: sqlite3.Connection, emitter: Emitter, records: list[dict], now
                 # Same verdict, NEW transition: it went away and came back
                 # between two runs (re-blocked and unblocked again; re-verified
                 # and lapsed again). The adapter's id says so; the verdict cannot.
-                if (not emitter.generation_event_ids and verdict == emitter.to_verdict and last_event is not None
-                        and r["event_id"] != last_event):
+                if (not backlog and not emitter.generation_event_ids and verdict == emitter.to_verdict
+                        and last_event is not None and r["event_id"] != last_event):
                     generation += 2
                     conn.execute("UPDATE verdicts SET generation=? WHERE emitter=? AND item=?",
                                  (generation, emitter.label, item))
@@ -397,7 +431,8 @@ def observe(conn: sqlite3.Connection, emitter: Emitter, records: list[dict], now
                 continue
             generation += 1
             conn.execute(
-                "UPDATE verdicts SET verdict=?, generation=?, evidence=?, updated=? WHERE emitter=? AND item=?",
+                "UPDATE verdicts SET verdict=?, generation=?, evidence=?, updated=?, backlog_since=NULL"
+                " WHERE emitter=? AND item=?",
                 (verdict, generation, r.get("evidence"), now, emitter.label, item))
             if last == emitter.from_verdict and verdict == emitter.to_verdict:
                 emit(r, item, generation)
@@ -710,7 +745,7 @@ def renew_active(conn: sqlite3.Connection, sink: Sink, now: float, definition: E
         "FROM verdicts v JOIN outbox o ON o.event_id=v.last_event "
         "LEFT JOIN renewal_receipts r ON r.event_id=o.event_id "
         "WHERE v.emitter=? AND v.tracked=1 AND v.verdict=? "
-        "AND v.item IN (SELECT value FROM json_each(?)) "
+        "AND v.backlog_since IS NULL AND v.item IN (SELECT value FROM json_each(?)) "
         "AND " + undisposed("o") + " AND o.delivered_at IS NOT NULL AND COALESCE(r.next_attempt,0)<=? "
         "AND COALESCE(r.last_received,o.delivered_at)<=? "
         "ORDER BY COALESCE(r.last_received,o.delivered_at) LIMIT ?",
@@ -788,6 +823,41 @@ class Runner:
         self._snapshot: dict = {}
         self._publish()
 
+    def _deliver_backlog(self, now):
+        """Freeze one last-known snapshot per UTC day, isolated from firing sinks."""
+        path = self.emitter.directive_backlog_jsonl
+        if not path:
+            return
+        label = self.emitter.label
+        day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
+        if not self.conn.execute("SELECT 1 FROM directive_digests WHERE emitter=? AND day=?",
+                                 (label, day)).fetchone():
+            items = [{"item": item, "first_observed_at": since, "evidence": evidence}
+                     for item, since, evidence in self.conn.execute(
+                         "SELECT item,backlog_since,evidence FROM verdicts WHERE emitter=? AND tracked=1"
+                         " AND verdict='LAPSED' AND backlog_since IS NOT NULL ORDER BY item", (label,))]
+            if items:
+                payload = {"event_id": f"directive-backlog:{label}:{day}", "event": "directive-backlog",
+                           "emitter": label, "day": day, "observed_at": now, "items": items}
+                self.conn.execute("INSERT OR IGNORE INTO directive_digests(emitter,day,payload) VALUES(?,?,?)",
+                                  (label, day, json.dumps(payload, sort_keys=True)))
+        row = self.conn.execute("SELECT day,payload,attempts FROM directive_digests"
+                                " WHERE emitter=? AND delivered_at IS NULL AND next_attempt<=?"
+                                " ORDER BY day LIMIT 1", (label, now)).fetchone()
+        if row is None:
+            return
+        day, raw, attempts = row
+        try:
+            JsonlSink(path).deliver(json.loads(raw))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            delay = min(MAX_BACKOFF_S, BASE_BACKOFF_S * 2 ** min(attempts, 20))
+            self.conn.execute("UPDATE directive_digests SET attempts=attempts+1,next_attempt=?"
+                              " WHERE emitter=? AND day=?", (now + delay, label, day))
+            LOG.warning("backlog delivery for %s on %s failed: %s", label, day, exc)
+        else:
+            self.conn.execute("UPDATE directive_digests SET delivered_at=? WHERE emitter=? AND day=?",
+                              (now, label, day))
+
     def delivery_due(self, now):
         """Earliest retained delivery, including global write pacing."""
         values = []
@@ -803,11 +873,17 @@ class Runner:
                 (now + 5, self.emitter.label)).fetchone()
             if row[0] is not None:
                 values.append(row[0])
+        if values and self.budget is not None:
+            values = [max(min(values), self.budget._last + self.budget.interval_s)]
+        if self.emitter.directive_backlog_jsonl:
+            values.append((now // 86400 + 1) * 86400)
+            retry = self.conn.execute("SELECT MIN(next_attempt) FROM directive_digests"
+                                      " WHERE emitter=? AND delivered_at IS NULL", (self.emitter.label,)).fetchone()[0]
+            if retry is not None:
+                values.append(retry)
         if not values:
             return None
         due = min(values)
-        if self.budget is not None:
-            due = max(due, self.budget._last + self.budget.interval_s)
         # A retained but not deliverable dependency is pending work, not an idle
         # population. Avoid a zero-time loop without changing its durable state.
         return max(now + 0.01, due)
@@ -852,6 +928,7 @@ class Runner:
             except Exception as exc:  # noqa: BLE001 — a failed run is UNKNOWN for every item
                 self.runs["unknown"] += 1
                 LOG.warning("emitter %s UNKNOWN (no verdict changed): %s", self.emitter.label, exc)
+        self._deliver_backlog(now)
         self.queued_total += len(queue_recoveries(self.conn, self.emitter))
         deliver_pending(self.conn, self.sink, now, self.emitter.label, self.budget, limit=DELIVER_PER_TICK,
                         resolve_recovery=self.emitter.resolve_recovery)
