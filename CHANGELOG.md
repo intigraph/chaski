@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.18.0](https://github.com/intigraph/chaski/compare/v0.17.2...v0.18.0) (2026-12-13)
+
+
+### Features
+
+* **github:** notify the administrator of new issues on our repos ([#148](https://github.com/intigraph/chaski/issues/148)) ([510e75c](https://github.com/intigraph/chaski/commit/510e75c76af2ceb75e19c738c23aae39e6edb5b1))
+
+
+### Bug Fixes
+
+* **reconcile:** protect overdue adapter calls from competing refills ([c6379dd](https://github.com/intigraph/chaski/commit/c6379ddee13db04f23a3fedc9831f1ff827c7316))
+* **reconcile:** protect overdue adapter calls under sustained load ([0db94de](https://github.com/intigraph/chaski/commit/0db94dea8a976e1b80531fa4ee8bc06fd0b23fad))
+
 ## [0.17.2](https://github.com/intigraph/chaski/compare/v0.17.1...v0.17.2) (2026-12-13)
 
 
