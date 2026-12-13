@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 
-REPOSITORY = "scbrown/chaski"
+REPOSITORY = "intigraph/chaski"
 MEMBERS = {"export.nt", "export.ttl", "payload.nq", "manifest.json", "manifest.ttl", "shapes.ttl", "queries.ttl"}
 
 

@@ -277,11 +277,11 @@ def verify_former_names(export):
 
 
 def build(revision, source, tooling, binary, bobbin, output):
-    repository = "scbrown/chaski"
+    repository = "intigraph/chaski"
     source, tooling, output = map(Path, (source, tooling, output))
     if output.exists():
         raise ValueError("repository share output already exists")
-    if not re.fullmatch(r"scbrown/[a-z][a-z0-9-]*", repository):
+    if not re.fullmatch(r"intigraph/[a-z][a-z0-9-]*", repository):
         raise ValueError("invalid repository identity")
     slug = repository.split("/")[1]
     if (
