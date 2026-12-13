@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.20.0](https://github.com/intigraph/chaski/compare/v0.19.0...v0.20.0) (2026-12-13)
+
+
+### Features
+
+* **github:** show rate-limited merge notices on a configured display ([#152](https://github.com/intigraph/chaski/issues/152)) ([07c6f97](https://github.com/intigraph/chaski/commit/07c6f976a7d509a91da5ee387149bb1c645f2231))
+
+## [0.19.0](https://github.com/intigraph/chaski/compare/v0.18.0...v0.19.0) (2026-12-13)
+
+
+### Features
+
+* **emitter:** separate daily directive backlog from observed lapses ([#150](https://github.com/intigraph/chaski/issues/150)) ([2b372a9](https://github.com/intigraph/chaski/commit/2b372a94c6f2410bf5c600a84c7a9627df304bdb))
+
 ## [0.18.0](https://github.com/intigraph/chaski/compare/v0.17.2...v0.18.0) (2026-12-13)
 
 

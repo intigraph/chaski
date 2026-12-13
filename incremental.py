@@ -599,6 +599,7 @@ class ChangeRunner(Runner):
                 # (e.g. 408s) must not drain faster than a healthy backlog.
                 self._drained(now)
                 LOG.warning("incremental emitter %s UNKNOWN (work retained): %s", self.emitter.label, exc)
+        self._deliver_backlog(now)
         self.queued_total += len(queue_recoveries(self.conn, self.emitter))
         deliver_pending(self.conn, self.sink, now, self.emitter.label, self.budget, limit=DELIVER_PER_TICK,
                         resolve_recovery=getattr(self.emitter, "resolve_recovery", False))

@@ -425,7 +425,7 @@ def _intv(value):
 
 ROW_FIELDS = ("a", "kind", "at", "actor", "sha", "state", "merged", "draft", "base", "status", "conclusion",
               "attempt", "review", "pre", "e", "etype", "num", "author", "name", "tag", "url", "thread", "tnum",
-              "mergeable", "mergeable_state", "base_sha", "created", "ref")
+              "mergeable", "mergeable_state", "base_sha", "created", "ref", "merge_sha")
 
 
 def normalize_row(raw: dict) -> dict:
@@ -439,7 +439,7 @@ def normalize_row(raw: dict) -> dict:
     for k in ("a", "e", "thread"):
         row[k] = None if row[k] is None else str(expand_ref(row[k]))
     for k in ("kind", "at", "actor", "sha", "state", "base", "status", "conclusion", "review", "author", "name",
-              "tag", "url", "mergeable_state", "base_sha", "created", "ref"):
+              "tag", "url", "mergeable_state", "base_sha", "created", "ref", "merge_sha"):
         row[k] = None if row[k] is None else str(row[k])
     if row["review"]:
         row["review"] = row["review"].lower()
@@ -482,6 +482,7 @@ def activity_query(graph: str, repo: str, since: str) -> str:
         raise ValueError("invalid graph or repo")
     opt = "".join(" OPTIONAL { " + _read_pattern("?a", p, "?"+v) + "}" for p, v in (
         ("githubActorLogin", "actor"), ("commitSha", "sha"), ("githubState", "state"),
+        ("githubMergeCommitSha", "merge_sha"),
         ("githubMerged", "merged"), ("githubDraft", "draft"), ("githubBaseRef", "base"),
         ("githubStatus", "status"), ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
         ("reviewState", "review"), ("githubPrerelease", "pre"),
@@ -491,7 +492,7 @@ def activity_query(graph: str, repo: str, since: str) -> str:
         ("githubNumber", "num"), ("githubAuthorLogin", "author"), ("githubName", "name"),
         ("githubTagName", "tag"), ("githubUrl", "url"), ("githubCreatedAt", "created"),
         ("githubRef", "ref")))
-    return ("SELECT ?a ?kind ?at ?actor ?sha ?state ?merged ?draft ?base ?status "
+    return ("SELECT ?a ?kind ?at ?actor ?sha ?state ?merged ?merge_sha ?draft ?base ?status "
             "?conclusion ?attempt ?review ?pre ?e ?etype ?num ?author ?name ?tag ?url ?thread ?tnum "
             "?mergeable ?mergeable_state ?base_sha ?created ?ref WHERE { GRAPH <"+graph+"> { "
             + _read_pattern("?repo", "githubFullName", _q(repo))
@@ -629,6 +630,7 @@ def rows_from_episodes(episodes: list[dict]) -> list[dict]:
             out.append(normalize_row({
                 "a": AEGIS + n["name"], "kind": p.get("githubEventKind"), "at": p.get("occurredAt"),
                 "actor": p.get("githubActorLogin"), "sha": p.get("commitSha"), "state": p.get("githubState"),
+                "merge_sha": p.get("githubMergeCommitSha"),
                 "merged": p.get("githubMerged"), "draft": p.get("githubDraft"), "base": p.get("githubBaseRef"),
                 "mergeable": p.get("githubMergeable"), "mergeable_state": p.get("githubMergeableState"),
                 "base_sha": p.get("githubBaseSha"), "created": sp.get("githubCreatedAt"),

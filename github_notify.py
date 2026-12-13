@@ -261,19 +261,16 @@ def candidates(cfg: Config, repo: str, rows: list[dict], now: float) -> dict[str
     return out
 
 
-class Adapter:
-    def __init__(self, cfg: Config, facts):
+class ActivityAdapter:
+    """Shared changes protocol for repository-scoped activity notifications."""
+
+    def __init__(self, cfg, facts):
         self.cfg, self.facts = cfg, facts
         self._cache: dict[str, dict[str, dict]] = {}
 
     def describe(self) -> dict:
         return {"version": 1, "graphs": [self.cfg.graph], "types": [gr.AEGIS + "GitHubActivity"],
                 "attributes": [gr.AEGIS + "inGitHubRepository", gr.AEGIS + "githubEventKind"]}
-
-    def notices(self, repo: str, now: float) -> dict[str, dict]:
-        if repo not in self._cache:
-            self._cache[repo] = candidates(self.cfg, repo, self.facts.snapshot(repo, now).rows, now)
-        return self._cache[repo]
 
     def discover(self, now: float, repos=None) -> list[str]:
         items: set[str] = set()
@@ -295,6 +292,23 @@ class Adapter:
         names = self.facts.repos_of(refs)
         return self.discover(now, [n for n in names if n in self.cfg.repos])
 
+    def handle(self, request: dict) -> dict:
+        now = float(request.get("now"))
+        if request.get("discover"):
+            return {"version": 1, "items": self.discover(now)}
+        if "route" in request:
+            return {"version": 1, "items": self.route(request["route"], now)}
+        if isinstance(request.get("items"), list):
+            return self.evaluate(request["items"], now)
+        raise ValueError("request needs discover, route or items")
+
+
+class Adapter(ActivityAdapter):
+    def notices(self, repo: str, now: float) -> dict[str, dict]:
+        if repo not in self._cache:
+            self._cache[repo] = candidates(self.cfg, repo, self.facts.snapshot(repo, now).rows, now)
+        return self._cache[repo]
+
     def evaluate(self, items: list[str], now: float) -> dict:
         records, next_checks = [], {}
         for item in items:
@@ -311,16 +325,6 @@ class Adapter:
                             "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))})
             next_checks[item] = None
         return {"version": 1, "scope": list(items), "records": records, "next_checks": next_checks}
-
-    def handle(self, request: dict) -> dict:
-        now = float(request.get("now"))
-        if request.get("discover"):
-            return {"version": 1, "items": self.discover(now)}
-        if "route" in request:
-            return {"version": 1, "items": self.route(request["route"], now)}
-        if isinstance(request.get("items"), list):
-            return self.evaluate(request["items"], now)
-        raise ValueError("request needs discover, route or items")
 
 
 # --------------------------------------------------------------------------- receiver
@@ -481,19 +485,19 @@ class NtfyPublisher:
             raise Ambiguous(f"ntfy outcome unknown: {exc}") from None
 
 
-def first_line(cfg: Config, req: dict) -> str:
+def first_line(cfg, req: dict, fallback: str = "(text is not stored in Quipu; open the link)") -> str:
     """The event's first line, from the configured reader, else a fixed note."""
     if cfg.first_line and req.get("url"):
         try:
             done = subprocess.run([*cfg.first_line, req["url"]], capture_output=True, text=True, timeout=20,
                                   check=False)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
             done = None
         if done is not None and done.returncode == 0:
             for line in done.stdout.splitlines():
                 if line.strip():
                     return line.strip()[:200]
-    return "(text is not stored in Quipu; open the link)"
+    return fallback
 
 
 def message_for(cfg: Config, req: dict) -> tuple[str, str]:
