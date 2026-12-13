@@ -134,6 +134,7 @@ emitters:
     from: NOT_LAPSED
     to: LAPSED
     baseline_emits: true
+    generation_event_ids: true
     resolve_recovery: true
     directive_backlog_jsonl: /var/lib/chaski/directive-list.jsonl
     sink:
@@ -163,5 +164,7 @@ On upgrade, tracked generation-zero lapses join the backlog using the last
 stored update as the best available observation time. Later generations
 retain their existing routing. Historical pending deliveries still retry
 unchanged. To roll back, remove `directive_backlog_jsonl` and restart with
-the same database. This pauses list retries and restores ordinary baseline
-and event-ID behavior. Review `baseline_emits` before restarting.
+the same database. Keep `generation_event_ids: true` while any policy-era
+firings are open. Switching to raw adapter IDs can make an unchanged lapse
+look like a new event. Removing the list option pauses list retries and
+restores ordinary baseline behavior. Review `baseline_emits` before restarting.

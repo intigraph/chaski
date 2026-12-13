@@ -133,3 +133,38 @@ def test_config_is_opt_in_and_requires_dedicated_output(tmp_path):
             load(directive_backlog_jsonl=path)
     with pytest.raises(chaski.RuleError):
         load(directive_backlog_jsonl="list", to="UNBLOCKED")
+
+
+def test_rollback_keeps_open_generation_and_restores_baselines(tmp_path):
+    d = definition(tmp_path, generation_event_ids=True)
+    c = em.connect(":memory:")
+    em.observe(c, d, [{"item": "a", "verdict": "NOT_LAPSED"}], DAY)
+    assert len(em.observe(c, d, [lapse("a"), lapse("b")], DAY + 1)) == 1
+    d.directive_backlog_jsonl = None
+    assert not em.observe(c, d, [lapse("a"), lapse("b")], DAY + 2)
+    assert len(em.observe(c, d, [lapse("a"), lapse("b"), lapse("c")], DAY + 3)) == 1
+    assert c.execute("SELECT item FROM outbox ORDER BY item").fetchall() == [("a",), ("c",)]
+
+
+def test_idle_change_runner_reports_retained_items_without_an_adapter_read(tmp_path, monkeypatch):
+    import incremental
+
+    def adapter(_, request=None):
+        if request is None:
+            return {"version": 1, "attributes": ["status"], "graphs": ["ROOT"]}
+        if request.get("discover"):
+            return {"items": ["a", "b"]}
+        return {"scope": ["a", "b"], "records": [lapse("a"), lapse("b")], "next_checks": {"a": None, "b": None}}
+
+    monkeypatch.setattr(incremental, "call", adapter)
+    d = definition(tmp_path, change_driven=True, drain_interval_s=0)
+    d.interval_s = 3 * DAY
+    c = em.connect(tmp_path / "db")
+    runner = incremental.ChangeRunner(d, c, em.JsonlSink(tmp_path / "alerts"))
+    runner.tick(4 * DAY)
+    assert runner.next_wakeup(4 * DAY) == 5 * DAY
+    monkeypatch.setattr(incremental, "call", lambda *_: pytest.fail("unexpected adapter read"))
+    runner.tick(5 * DAY)
+    first, second = lines(tmp_path / "list.jsonl")
+    assert first["items"] == second["items"]
+    assert not (tmp_path / "alerts").exists()
