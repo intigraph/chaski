@@ -338,10 +338,29 @@ def check_state(pr: dict) -> str:
     return "pending"
 
 
+# A merge-queue entry in one of these states is GitHub's to land or eject. Every
+# job recruited for it could only refuse to move the enqueued head, so nothing
+# is emitted; an ejected (UNMERGEABLE) or absent entry is ordinary work again.
+QUEUED = frozenset({"QUEUED", "AWAITING_CHECKS", "MERGEABLE", "LOCKED"})
+
+
+def queued(pr: dict) -> str | None:
+    """The merge-queue state that parks this head, or None.
+
+    A source that does not read the queue (no `merge_queue` key) is not
+    queued. An unreadable queue state ("unknown") parks the head: unknown
+    recruits nothing, as everywhere in this adapter.
+    """
+    state = pr.get("merge_queue")
+    return state if state in QUEUED or state == "unknown" else None
+
+
 def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
     """[(job, reason)] the current head needs; [] when nothing or unknown."""
     head = pr.get("head")
     if skipped(cfg, pr) or not isinstance(head, str) or not SHA_RE.fullmatch(head):
+        return []
+    if queued(pr):
         return []
     if pr.get("head_ref_oid") and pr["head_ref_oid"] != head:
         return []  # head moved between reads: next run decides
@@ -370,6 +389,9 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
     for pr in prs:
+        if queued(pr) and not skipped(cfg, pr):
+            print(f"pr-lifecycle: {pr['repo']}#{pr['number']}@{str(pr.get('head'))[:8]}: "
+                  f"skipped, in merge queue ({queued(pr)})", file=sys.stderr)
         for job, reason in judge(cfg, pr):
             identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
             eid = event_id(identity, pr["number"], pr["head"], job)
@@ -551,6 +573,15 @@ def _split(repo: str) -> tuple[str, str]:
     return json.dumps(owner), json.dumps(name)
 
 
+def _queue_state(node: dict) -> str | None:
+    """None when the head is not queued, its entry state, or "unknown"."""
+    flag = node.get("isInMergeQueue")
+    if flag is False:
+        return None
+    state = (node.get("mergeQueueEntry") or {}).get("state")
+    return state if flag is True and isinstance(state, str) and state else "unknown"
+
+
 def list_open(cfg: Config) -> list[dict]:
     parts = []
     for i, repo in enumerate(cfg.repos):
@@ -558,6 +589,7 @@ def list_open(cfg: Config) -> list[dict]:
         parts.append(f"r{i}: repository(owner: {owner}, name: {name}) {{ pullRequests(states: OPEN, "
                      f"first: {cfg.max_prs_per_repo}, orderBy: {{field: UPDATED_AT, direction: DESC}}) "
                      "{ nodes { number isDraft headRefOid headRefName title body authorAssociation "
+                     "isInMergeQueue mergeQueueEntry { state } "
                      "author { login __typename } labels(first: 20) { nodes { name } "
                      "pageInfo { hasNextPage } } } pageInfo { hasNextPage } } }")
     data = _graphql(cfg, "query { " + " ".join(parts) + " }")
@@ -581,7 +613,8 @@ def list_open(cfg: Config) -> list[dict]:
                         "author_is_bot": author.get("__typename") == "Bot",
                         "labels": [n.get("name") for n in (labels or {}).get("nodes") or []],
                         "labels_complete": bool(isinstance(labels, dict) and not
-                                                (labels.get("pageInfo") or {}).get("hasNextPage"))})
+                                                (labels.get("pageInfo") or {}).get("hasNextPage")),
+                        "merge_queue": _queue_state(p)})
     return prs
 
 

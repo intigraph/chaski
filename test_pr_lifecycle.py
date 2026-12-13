@@ -295,6 +295,7 @@ def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tm
                 "r1": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{
                     "number": 127, "isDraft": False, "headRefOid": H1, "headRefName": "fix/transforms",
                     "title": "fix(transforms): parse colors", "body": "", "authorAssociation": "OWNER",
+                    "isInMergeQueue": False, "mergeQueueEntry": None,
                     "author": {"login": "scbrown", "__typename": "User"}}]}},
             }
         assert 'p0: repository(owner: "scbrown", name: "pixelsrc")' in query
@@ -973,3 +974,47 @@ def test_forgejo_hold_label_gates_ci_red():
             out = {**out, "labels": [{"name": "hold"}]}
         return out
     assert [pl.judge(FJ, p) for p in pl.forgejo_prs(FJ, labelled)] == [[], []]
+
+
+# fx7y: a fresh quipu head recruits exactly one review; an enqueued head none.
+def test_a_fresh_quipu_head_yields_exactly_one_review_recruit():
+    p = pr(merge_queue=None)
+    first = pl.records(CFG, [p], NOW)
+    assert [(r["work_kind"], r["evidence"]) for r in first] == [("review", "new-head-unreviewed")]
+    assert pl.records(CFG, [p], NOW) == first  # one head-bound event id per head
+
+
+@pytest.mark.parametrize("state", sorted(pl.QUEUED) + ["unknown"])
+@pytest.mark.parametrize("case", ["review", "ci-red", "auto-merge"])
+def test_an_enqueued_head_recruits_nothing_and_says_so(state, case, capsys):
+    over = {"review": {}, "ci-red": {"checks": RED},
+            "auto-merge": {"comments": [verdict("APPROVE", H1)]}}[case]
+    assert jobs(pr(**over)) != []  # the same head outside the queue would recruit
+    p = pr(merge_queue=state, **over)
+    assert pl.records(CFG, [p], NOW) == []
+    assert f"#1354@{H1[:8]}: skipped, in merge queue ({state})" in capsys.readouterr().err
+
+
+def test_an_ejected_entry_is_ordinary_work_again():
+    assert jobs(pr(merge_queue="UNMERGEABLE")) == [("review", "new-head-unreviewed")]
+
+
+@pytest.mark.parametrize("flag,entry,want", [
+    (False, None, None),
+    (True, {"state": "AWAITING_CHECKS"}, "AWAITING_CHECKS"),
+    (True, None, "unknown"),
+    (None, None, "unknown"),
+])
+def test_list_open_reads_the_merge_queue_entry(monkeypatch, flag, entry, want):
+    node = {"number": 1, "isDraft": False, "headRefOid": H1, "headRefName": "x", "title": "t",
+            "body": "", "authorAssociation": "OWNER", "author": {"login": "scbrown", "__typename": "User"},
+            "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            "isInMergeQueue": flag, "mergeQueueEntry": entry}
+    if flag is None:
+        del node["isInMergeQueue"]
+    data = {"r0": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [node]}}}
+    seen = []
+    monkeypatch.setattr(pl, "_graphql", lambda cfg, q: seen.append(q) or data)
+    [p] = pl.list_open(CFG)
+    assert p["merge_queue"] == want
+    assert "isInMergeQueue mergeQueueEntry { state }" in seen[0]
