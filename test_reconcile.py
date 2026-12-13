@@ -831,6 +831,7 @@ def test_daily_page_wakes_a_runner_parked_until_tomorrow(tmp_path, monkeypatch):
 
 def test_daily_verdicts_under_continuous_live_saturation(tmp_path, monkeypatch):
     conn, budget, runners, recon, adapters, _ = build(tmp_path, monkeypatch, labels=("busy", "a", "b"))
+    conn.execute("PRAGMA synchronous=OFF")  # simulated time, thousands of disposable commits
     run_until(recon, 0.0, "draining")
     conn.execute("DELETE FROM adapter_deadlines")
     conn.commit()
@@ -862,3 +863,14 @@ def test_overdue_turn_expires_and_does_not_block_feed_or_spare_capacity(tmp_path
     assert budget.due(1, 10, rc.LIVE, caller=peer) > 10
     assert budget.try_reserve(rc.FEED, 1, 10)
     assert budget.reserve(rc.LIVE, 10, budget.demand_ttl, caller=peer) is None
+
+
+def test_route_grant_does_not_reset_evaluation_wait(tmp_path, monkeypatch):
+    conn, budget, (runner,), _, adapters, _ = build(tmp_path, monkeypatch, labels=("a",))
+    conn.execute("INSERT INTO adapter_deadlines VALUES ('a','daily',0,2)")
+    assert not runner.evaluate_pending(0)
+    fill_inbox(conn, ["a"], rows=1)
+    assert runner.route_pending(rc.STARVATION_S)
+    budget.demand[rc.FEED] = rc.STARVATION_S
+    assert runner.evaluate_pending(rc.STARVATION_S)
+    assert len(adapters.calls[-1][1]["items"]) == 1

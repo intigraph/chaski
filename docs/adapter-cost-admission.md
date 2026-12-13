@@ -51,3 +51,15 @@ whole database. The live acceptance check belongs after installation: verify a
 fresh catalogue stamp for each drained emitter within its next interval, confirm
 slow-emitter drain throughput, and verify the stranded alert is loaded and quiet
 for healthy emitters. Source tests alone do not establish that live outcome.
+
+Under sustained adapter load, a call still waiting after ten minutes can
+protect its next reservation from competing adapters. Overdue calls take
+turns in arrival order. Other adapters may spend the surplus. Feed, sink
+and initial catch-up requests retain their usual admission rules. No tokens
+are charged until a grant, and an abandoned turn expires after the demand
+timeout. This queue is local to the running process.
+
+Routing and evaluation track waits separately. A successful route therefore
+cannot restart the wait for an evaluation. Daily discovery shares one turn
+across emitters and rotates after each adapter attempt or unavailable emitter.
+Token waits keep the same page next in line.
