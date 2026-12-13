@@ -59,5 +59,12 @@ error such as HTTP 403 or 429 returns exit 75 for retry until expiry.
 Server errors, timeouts, resets during delivery and crashes can leave
 ambiguous rows.
 Inspect the `merges` table for these outcomes. They consume the window and
-are never automatically resent. Keep the ledger across restarts to preserve
+are never automatically resent.
+
+The policy is checked twice: when the send is reserved under the ledger
+lock, and again after the connection opens, immediately before the request.
+Connecting can block for up to `timeout_s`. If quiet hours begin, the switch
+or sentinel turns delivery off, the device is denylisted or its address
+changes in that interval, nothing is requested. The reservation and any
+merges folded into it are recorded as dropped. Keep the ledger across restarts to preserve
 duplicate suppression.

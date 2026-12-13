@@ -261,3 +261,52 @@ def test_explicit_refusal(config, monkeypatch, status):
     monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
     with pytest.raises(ConnectionError, match=f"HTTP {status}"):
         mn.publish(mn.load_config(config()), "hello")
+
+
+@pytest.mark.parametrize("change", ["quiet", "disable", "sentinel", "denylist", "target"])
+def test_gate_changes_during_connect(config, delivery, monkeypatch, change):
+    deliver, now = delivery
+    path = config()
+    cfg = mn.load_config(path)
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+
+    def slow_connect():
+        if change == "quiet":
+            now[0] += 6
+        elif change == "disable":
+            config(enabled=False)
+        elif change == "sentinel":
+            cfg.sentinel.touch()
+        elif change == "denylist":
+            config(device={**cfg.device, "denylist": [cfg.device["name"]]})
+        else:
+            config(device={**cfg.device, "port": cfg.device["port"] + 1})
+
+    connection.connect.side_effect = slow_connect
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    # One second before quiet hours begin, so a slow connect crosses the boundary.
+    assert deliver(2, 10 * 3600 - 1) == 0
+    connection.connect.assert_called_once()
+    connection.request.assert_not_called()
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        assert db.execute("SELECT state FROM merges").fetchall() == [("dropped",)]
+
+
+def test_gate_drops_folded_merges_with_a_suppressed_send(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config())
+    send = Mock()
+    monkeypatch.setattr(mn, "publish", send)
+    deliver(1)                       # sent, opens the window
+    deliver(3, 60)                   # folded into the next notice
+    monkeypatch.undo()
+    monkeypatch.setattr(mn.time, "time", lambda: now[0])
+    connection = Mock()
+    connection.connect.side_effect = lambda: cfg.sentinel.touch()
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(2, cfg.window + 1) == 0
+    connection.request.assert_not_called()
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        states = dict(db.execute("SELECT id, state FROM merges").fetchall())
+    assert sorted(states.values()) == ["dropped", "dropped", "sent"]

@@ -152,7 +152,13 @@ class Adapter(ActivityAdapter):
                 "next_checks": {r["item"]: None for r in records}}
 
 
-def publish(cfg, message):
+class Suppressed(RuntimeError):
+    """The delivery policy no longer allows this send; nothing was requested."""
+
+
+def publish(cfg, message, gate=None):
+    """POST one notice. ``gate`` runs after connect, immediately before the request:
+    connect can block for up to ``timeout_s``, and policy must hold when the POST starts."""
     device = cfg.device
     # Direct connection only. Never follow redirects or consult proxy settings.
     with closing(http.client.HTTPConnection(device["host"], device["port"], timeout=device["timeout_s"])) as conn:
@@ -162,6 +168,8 @@ def publish(cfg, message):
             raise ConnectionError(str(exc)) from exc
         except OSError as exc:
             raise Ambiguous(str(exc)) from exc
+        if gate is not None and not gate():
+            raise Suppressed("delivery policy changed before the request")
         try:
             conn.request("POST", "/notify", json.dumps({**cfg.display, "message": message}),
                          {"Content-Type": "application/json"})
@@ -233,8 +241,30 @@ def deliver(event, path):
         message = f"merged: {repo} #{number} {title}".rstrip()
         if count:
             message += f" and {count} more"
+        def still_allowed():
+            fresh = load_config(path)
+            at = time.time()
+            if (fresh.ledger != current.ledger or repo not in fresh.repos or fresh.stopped()
+                    or (fresh.device["host"], fresh.device["port"])
+                    != (current.device["host"], current.device["port"])):
+                return False
+            period = fresh.period(at)
+            if period is None or fresh.period(ts) != period or not 0 <= at - ts <= fresh.age:
+                return False
+            # Another send in the window, excluding this reservation, means this one must not go.
+            return not db.execute("SELECT 1 FROM merges WHERE id!=? AND state IN ('sent','ambiguous') "
+                                  "AND attempted > ? LIMIT 1", (eid, at - fresh.window)).fetchone()
+
         try:
-            publish(current, message)
+            publish(current, message, still_allowed)
+        except Suppressed as exc:
+            # Nothing was requested. Fail closed: the reservation and the merges folded into it
+            # are dropped, never queued for a later send (quiet hours drop, not defer).
+            with db:
+                db.execute("UPDATE merges SET state='dropped' WHERE id=?", (eid,))
+                db.execute("UPDATE merges SET state='dropped' WHERE batch=?", (eid,))
+            print(f"suppressed: {exc}", file=sys.stderr)
+            return 0
         except Ambiguous as exc:
             print(f"ambiguous: {exc}", file=sys.stderr)
             return 0
