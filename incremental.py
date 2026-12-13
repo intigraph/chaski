@@ -182,6 +182,8 @@ class ChangeRunner(Runner):
         self.paused = False      # set by the reactor while reconcile mode discovers
         self.suspended = False   # an adapter broke its cost contract; UNKNOWN until restart
         self.batch = BATCH
+        self._reconcile_retry_limit = None
+        self._reconcile_growth_limit = None
         self.cost_per_item = None
         self._kind_cost = {}      # call kind -> EWMA of the settled request cost
         # Per-kind one-item floor, restored from emitter.db below. A successful
@@ -293,7 +295,7 @@ class ChangeRunner(Runner):
         return self.request_budget is not None and any(
             floor > self.request_budget.burst for floor in self._min_cost.values())
 
-    def _reservation(self, kind, items=None, now=None):
+    def _reservation(self, kind, items=None, now=None, *, reconcile_retry=False):
         """Requests to pre-reserve for one call of this kind (aegis-g68w.14).
 
         The reservation is also the hard cap passed to the adapter, so the bucket
@@ -303,7 +305,10 @@ class ChangeRunner(Runner):
         Reserving the full cap for every call held ~2.6x the tokens actually spent
         and starved the drain behind them. An evaluation scales with its batch,
         which _adapt_batch grows, so it reserves per item for the batch it sends."""
-        return self._floored(kind, self._estimate(kind, items, now))
+        # A live success can repopulate the shared estimate between attempts.
+        # Keep the usual post-failure cap for the smaller reconcile probe.
+        estimate = self._cap(now) if reconcile_retry else self._estimate(kind, items, now)
+        return self._floored(kind, estimate)
 
     def _estimate(self, kind, items, now):
         cap = self._cap(now)
@@ -368,7 +373,9 @@ class ChangeRunner(Runner):
             return call(self.emitter, request)
         units = len(request.get("items") or ()) or len(
             {c.get("entity") for c in request.get("route") or () if isinstance(c, dict)})
-        reserve = self._reservation(kind, units, now)
+        from reconcile import RECONCILE
+        retry = cls == RECONCILE and self._reconcile_retry_limit is not None
+        reserve = self._reservation(kind, units, now, reconcile_retry=retry)
         starved = self._starved(now)
         c = self._min_cost.get(kind)
         # A typed refusal can prove that one item exceeds the whole burst.
@@ -397,6 +404,12 @@ class ChangeRunner(Runner):
         except Exception as error:
             rb.adapter_accounting_unknown()
             self._kind_cost.pop(kind, None)   # the next call of this kind reserves the full cap
+            if (cls == RECONCILE and units > 1 and isinstance(error, RequestCapRefused)
+                    and error.cap == reserve):
+                # The attainable cap may have cut the actual call far below
+                # self.batch. Restart at most at the cold batch size, strictly
+                # smaller than the failed prefix. Keep the original deadlines.
+                self._reconcile_retry_limit = min(BATCH, units // 2)
             if units == 1:
                 # A typed cap refusal gives a lower bound; other failures remain
                 # ambiguous. Only a successful call gives a measured cost.
@@ -503,6 +516,8 @@ class ChangeRunner(Runner):
             else:
                 selected = [r for r in selected if r[1] < 2]   # never charge reconcile work as live
                 self._live_streak = self._live_streak + 1 if reconcile_due else 0
+        if selected and selected[0][1] == 2:
+            selected = selected[:self._reconcile_retry_limit or self._reconcile_growth_limit]
         items = [r[0] for r in selected]
         if not items:
             return False
@@ -540,6 +555,14 @@ class ChangeRunner(Runner):
         self.runs["ok"] += 1
         self.last_success = now
         if self.request_budget is not None:
+            if cls == RECONCILE:
+                self._reconcile_growth_limit = None
+                if self._reconcile_retry_limit is not None:
+                    # Relearn from the committed probe. Its first item(s) may be
+                    # unusually cheap, so at most double once before normal sizing.
+                    self.cost_per_item = None
+                    self._reconcile_growth_limit = 2 * len(items)
+                    self._reconcile_retry_limit = None
             self._adapt_batch(len(items))
         return True
 
@@ -601,10 +624,17 @@ class ChangeRunner(Runner):
         if self.request_budget is not None:
             from reconcile import LIVE
             kind = "route" if pending else "evaluate"
-            source_due = max(source_due, self.retry_at,
-                             self.request_budget.due(
-                                 self._reservation(kind, self._limit(kind, self.batch, now), now), now,
-                                 None if self._starved(now) else LIVE))
+            live_due = None
+            if not pending and self._reconcile_retry_limit is not None:
+                live_due = self.conn.execute(
+                    "SELECT MIN(due) FROM adapter_deadlines WHERE emitter=? AND priority<2", (label,)).fetchone()[0]
+            retry = (not pending and self._reconcile_retry_limit is not None
+                     and (live_due is None or live_due > now))
+            reserve = self._reservation(kind, self._limit(kind, self.batch, now), now, reconcile_retry=retry)
+            ready = self.request_budget.due(reserve, now, None if self._starved(now) else LIVE)
+            if retry and live_due is not None:
+                ready = min(ready, live_due)  # recheck live work before a larger probe
+            source_due = max(source_due, self.retry_at, ready)
             if (self.suspended or self.paused
                     or self._min_cost.get(kind, 0) > self.request_budget.burst):
                 source_due = max(source_due, now + 60)
