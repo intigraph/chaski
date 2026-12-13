@@ -740,6 +740,7 @@ class ChangeFeed:
         # from `lag`, which drives reconcile entry and is unchanged.
         self.head_tx = -1
         self.head_observed_at = None
+        self.head_sample_unknown = 0
         self.poll_events_received = 0
         self.dirty = set()
         self.request_budget = None   # aegis-ssvr C1: each polled page costs one request
@@ -756,6 +757,34 @@ class ChangeFeed:
         """Record an observed watermark; never moves backwards."""
         if type(tx) is int and tx >= 0 and tx >= self.head_tx:
             self.head_tx, self.head_observed_at = tx, at
+
+    def sample_head(self, now, every_s=60.0):
+        """Read the Quipu head at most once per `every_s` when nothing else has
+        observed it, so a stream that delivers no pages still reports a real lag.
+        One FEED request from the shared budget when one is configured. A failed
+        read keeps the previous measurement and counts in head_sample_unknown."""
+        if self.head_observed_at is not None and now - self.head_observed_at < every_s:
+            return False
+        last = getattr(self, "_head_sampled_at", None)
+        if last is not None and now - last < every_s:
+            return False
+        if self.request_budget is not None:
+            from reconcile import FEED
+            if not self.request_budget.try_reserve(FEED, 1, now):
+                return False
+        self._head_sampled_at = now
+        try:
+            out = self.quipu._request(
+                "GET", "/changes?since=9223372036854775807&capture=old_and_new_values&limit=1")
+            watermark = out.get("watermark_tx") if isinstance(out, dict) else None
+            if type(watermark) is not int or watermark < 0:
+                raise ProtocolError("change head watermark missing")
+        except Exception as exc:  # noqa: BLE001
+            self.head_sample_unknown += 1
+            LOG.warning("head sample UNKNOWN (lag kept UNKNOWN or stale): %s", exc)
+            return False
+        self.note_head(watermark, now)
+        return True
 
     def lag_report(self):
         """Transactions between the durable cursor and the newest observed

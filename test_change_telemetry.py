@@ -126,3 +126,69 @@ def test_change_lag_is_never_the_minus_one_sentinel(tmp_path):
         assert 'chaski_changes_head_observed_timestamp_seconds 1795616815\n' in metrics
     finally:
         feed.conn.close()
+
+
+class HeadQuipu:
+    def __init__(self, *answers):
+        self.answers, self.paths = list(answers), []
+
+    def _request(self, method, path):
+        self.paths.append(path)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def test_a_stream_that_delivers_nothing_still_reports_its_real_lag(tmp_path):
+    # A stream-mode consumer whose cursor stayed at 1333398 reported -1 for both
+    # lag gauges while Quipu's watermark was 1447035: nothing observed the head.
+    feed = feed_at(1_333_398)
+    feed.cursor_tx = 1_333_398
+    feed.quipu = HeadQuipu({'watermark_tx': 1_447_035, 'records': [], 'next_tx': 0})
+    try:
+        reactor = Reactor(SimpleNamespace(), [], tmp_path / 'state', 60)
+        reactor.change_feed = feed
+        before = reactor.metrics()
+        assert 'chaski_events_lag -1\n' in before and 'chaski_changes_lag_known 0\n' in before
+        assert feed.sample_head(1000.0)
+        after = reactor.metrics()
+        assert 'chaski_changes_lag_transactions 113637\n' in after
+        assert 'chaski_changes_lag_known 1\n' in after
+        assert 'chaski_events_lag 113637\n' in after
+        assert not feed.sample_head(1030.0)            # inside the interval: no request
+        assert len(feed.quipu.paths) == 1
+    finally:
+        feed.conn.close()
+
+
+def test_a_failed_stream_head_sample_stays_unknown_and_is_counted(tmp_path):
+    feed = feed_at(100)
+    feed.cursor_tx = 100
+    feed.quipu = HeadQuipu(RuntimeError('quipu 503'), {'records': []},
+                           {'watermark_tx': 400, 'records': []})
+    try:
+        reactor = Reactor(SimpleNamespace(), [], tmp_path / 'state', 60)
+        reactor.change_feed = feed
+        assert not feed.sample_head(1000.0)
+        assert not feed.sample_head(1010.0)            # a failure is retried a minute later
+        assert not feed.sample_head(1061.0)            # a page without a watermark is UNKNOWN
+        metrics = reactor.metrics()
+        assert 'chaski_changes_lag_known 0\n' in metrics
+        assert 'chaski_changes_head_sample_unknown_total 2\n' in metrics
+        assert '\nchaski_changes_lag_transactions ' not in metrics
+        assert feed.sample_head(1122.0)
+        assert 'chaski_changes_lag_transactions 300\n' in reactor.metrics()
+    finally:
+        feed.conn.close()
+
+
+def test_a_head_observed_by_a_page_needs_no_extra_request(tmp_path):
+    feed = feed_at(10)
+    feed.quipu = HeadQuipu()
+    try:
+        feed.accept_page(page(11), 10, stream_id=11)
+        assert not feed.sample_head(feed.head_observed_at + 1)
+        assert feed.quipu.paths == []
+    finally:
+        feed.conn.close()

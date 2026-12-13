@@ -338,6 +338,11 @@ class Reactor:
         if poll_changes and not paused:
             self.change_feed.poll(now)
         if self.change_stream is not None and not paused:
+            # A stream that delivers nothing observes no watermark; sample the
+            # head so a stuck consumer reports its real lag instead of UNKNOWN.
+            sample = getattr(self.change_feed, "sample_head", None)
+            if sample is not None:
+                sample(now)
             if self.request_budget is not None:
                 self.change_stream.grant(self.request_budget, now)
             self.change_stream.pump(self.change_feed)
@@ -401,10 +406,14 @@ class Reactor:
             lines += ["# TYPE chaski_transitions_total counter"]
             for r in self.rules:
                 lines.append(f'chaski_transitions_total{{rule="{_esc(r.label)}"}} {self.states[r.label].transitions}')
-            feed_lag = max(self.event_lag, self.change_feed.lag if self.change_feed else -1)
+            change_lag = self.change_feed.lag_report() if self.change_feed else None
+            if change_lag is None:
+                change_lag = self.change_feed.lag if self.change_feed else -1
+            feed_lag = max(self.event_lag, change_lag)
             feed_errors = (self.event_errors + (self.change_feed.errors if self.change_feed else 0)
                            + (self.change_stream.errors if self.change_stream else 0))
-            lines += ["# HELP chaski_events_lag Events behind the feed head at the last poll; -1 = not yet known.",
+            lines += ["# HELP chaski_events_lag Events (or change transactions: observed watermark minus "
+                      "cursor) behind the feed head; -1 = not yet known (see chaski_changes_lag_known).",
                       "# TYPE chaski_events_lag gauge", f"chaski_events_lag {feed_lag}",
                       "# TYPE chaski_event_poll_errors_total counter",
                       f"chaski_event_poll_errors_total {feed_errors}"]
@@ -424,7 +433,12 @@ class Reactor:
                               "behind the reported lag was observed.",
                               "# TYPE chaski_changes_head_observed_timestamp_seconds gauge",
                               f"chaski_changes_head_observed_timestamp_seconds {seen:.0f}"]
-                lines += [f"chaski_changes_errors_total {self.change_feed.errors}"]
+                lines += [f"chaski_changes_errors_total {self.change_feed.errors}",
+                          "# HELP chaski_changes_head_sample_unknown_total Head samples that could "
+                          "not read the Quipu watermark.",
+                          "# TYPE chaski_changes_head_sample_unknown_total counter",
+                          "chaski_changes_head_sample_unknown_total "
+                          f"{getattr(self.change_feed, 'head_sample_unknown', 0)}"]
                 lines += ["# HELP chaski_changes_cursor_offset Durable transaction cursor; "
                           "-1 means UNKNOWN. Not an /events offset.",
                           "# TYPE chaski_changes_cursor_offset gauge",

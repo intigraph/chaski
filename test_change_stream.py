@@ -60,12 +60,16 @@ def test_stream_reactor_idle_never_polls_change_feed(tmp_path):
     reactor = Reactor(q, [], tmp_path / 'cursor.json', 60)
     def forbidden():
         raise AssertionError('idle stream must not poll graph metadata')
-    reactor.change_feed = SimpleNamespace(poll=forbidden, ready=True, take_dirty=lambda: set())
+    sampled = []
+    reactor.change_feed = SimpleNamespace(poll=forbidden, ready=True, take_dirty=lambda: set(),
+                                          sample_head=sampled.append)
     pumped = []
     reactor.change_stream = SimpleNamespace(pump=lambda feed: pumped.append(feed))
     for now in range(60, 7201, 60):
         reactor.tick(now)
     assert len(pumped) == 120
+    # The only idle read is the bounded head sample that keeps the lag measurable.
+    assert sampled == list(range(60, 7201, 60))
 
 
 @pytest.mark.parametrize('cursor', [0, 629277])

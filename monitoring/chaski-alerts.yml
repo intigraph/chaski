@@ -9,3 +9,24 @@ groups:
         annotations:
           summary: 'Emitter {{ $labels.emitter }} cannot fit one item in the request burst'
           description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'
+  - name: chaski-change-lag
+    rules:
+      # A consumer is stuck when it is measurably behind Quipu and its durable
+      # cursor has not moved. The lag gauge is absent while UNKNOWN, never -1,
+      # so a consumer that cannot measure its lag alerts separately below.
+      - alert: ChaskiChangeLagging
+        expr: chaski_changes_lag_transactions > 0 and on(instance, job) changes(chaski_changes_cursor_offset[15m]) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Chaski on {{ $labels.instance }} is {{ $value }} transactions behind Quipu with a static cursor'
+          description: 'The newest observed Quipu watermark is ahead of the durable change cursor and the cursor has not advanced for 15 minutes. Change-driven emitters are not seeing new facts.'
+      - alert: ChaskiChangeLagUnknown
+        expr: chaski_changes_lag_known == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Chaski on {{ $labels.instance }} cannot measure its change lag'
+          description: 'No Quipu watermark or no durable cursor has been observed for 30 minutes, so ChaskiChangeLagging cannot fire. Check chaski_changes_head_sample_unknown_total and the Quipu change endpoint.'

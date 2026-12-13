@@ -21,3 +21,54 @@ tests:
             exp_annotations:
               summary: 'Emitter stuck cannot fit one item in the request burst'
               description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'
+  - interval: 1m
+    input_series:
+      # Behind with an advancing cursor: catching up, not stuck.
+      - series: 'chaski_changes_lag_transactions{instance="moving",job="chaski"}'
+        values: '5000x40'
+      - series: 'chaski_changes_cursor_offset{instance="moving",job="chaski"}'
+        values: '1000+100x40'
+      # Behind with a static cursor: the stuck central consumer.
+      - series: 'chaski_changes_lag_transactions{instance="stuck",job="chaski"}'
+        values: '113637x40'
+      - series: 'chaski_changes_cursor_offset{instance="stuck",job="chaski"}'
+        values: '1333398x40'
+      # Caught up with a static cursor: idle, not lagging.
+      - series: 'chaski_changes_lag_transactions{instance="idle",job="chaski"}'
+        values: '0x40'
+      - series: 'chaski_changes_cursor_offset{instance="idle",job="chaski"}'
+        values: '42x40'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ChaskiChangeLagging
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: ChaskiChangeLagging
+        exp_alerts:
+          - exp_labels:
+              instance: stuck
+              job: chaski
+              severity: warning
+            exp_annotations:
+              summary: 'Chaski on stuck is 113637 transactions behind Quipu with a static cursor'
+              description: 'The newest observed Quipu watermark is ahead of the durable change cursor and the cursor has not advanced for 15 minutes. Change-driven emitters are not seeing new facts.'
+  - interval: 1m
+    input_series:
+      - series: 'chaski_changes_lag_known{instance="measured",job="chaski"}'
+        values: '1x40'
+      - series: 'chaski_changes_lag_known{instance="blind",job="chaski"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ChaskiChangeLagUnknown
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: ChaskiChangeLagUnknown
+        exp_alerts:
+          - exp_labels:
+              instance: blind
+              job: chaski
+              severity: warning
+            exp_annotations:
+              summary: 'Chaski on blind cannot measure its change lag'
+              description: 'No Quipu watermark or no durable cursor has been observed for 30 minutes, so ChaskiChangeLagging cannot fire. Check chaski_changes_head_sample_unknown_total and the Quipu change endpoint.'
