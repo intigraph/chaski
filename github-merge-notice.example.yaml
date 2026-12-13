@@ -1,0 +1,28 @@
+version: 1
+enabled: false
+graph: https://graph.example.org/github
+repos: [example/project]
+ledger: ~/.local/state/chaski/merge-notice.db
+sentinel: ~/.local/state/chaski/merge-notice.off
+max_age_minutes: 30
+window_minutes: 10
+timezone: America/New_York
+quiet_start: "22:00"
+quiet_end: "08:00"
+device:
+  name: example-display
+  denylist: [other-display]
+  host: 192.0.2.10
+  port: 7979
+  timeout_s: 5
+display:
+  duration: 8
+  position: 0
+  title: GitHub
+  titleColor: "#ffffff"
+  titleSize: 16
+  messageColor: "#ffffff"
+  messageSize: 14
+  backgroundColor: "#cc000000"
+# first_line:
+#   argv: [read-pr-title]
