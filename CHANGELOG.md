@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.1](https://github.com/intigraph/chaski/compare/v0.20.0...v0.20.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **pr-lifecycle:** recruit nothing for a head in the merge queue ([#151](https://github.com/intigraph/chaski/issues/151)) ([c898315](https://github.com/intigraph/chaski/commit/c898315bbbc653fb6903bf65cacb37d848159b67))
+
 ## [0.20.0](https://github.com/intigraph/chaski/compare/v0.19.0...v0.20.0) (2026-12-13)
 
 
