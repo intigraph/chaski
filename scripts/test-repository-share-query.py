@@ -5,6 +5,7 @@
 """
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -31,8 +32,6 @@ def public(node):
         return URIRef(f"{W3ID}tambo/id/repo")
     if text.startswith(f"{A}repo_"):
         return URIRef(f"{W3ID}{text[len(str(A)) + 5:]}/id/repo")
-    if text == f"{A}repo-embedded-knowledge-databases-directive-2026-09-03":
-        return URIRef(f"{W3ID}stack/id/repo-embedded-knowledge-databases-directive-2026-09-03")
     if text.startswith(IDEA) and not text.startswith(IDEA + "publication-policy/"):
         return URIRef(f"{W3ID}quipu/id/idea/{text[len(IDEA):]}")
     return node
@@ -45,8 +44,6 @@ def published(triples):
         new = public(s)
         obj = o if p == RDF.type or not isinstance(o, URIRef) else public(o)
         out.add((new, p, obj))
-        if new != s:
-            out.add((new, OWL_NS.sameAs, s))
     return out
 
 
@@ -176,13 +173,41 @@ class RepositoryQuery(unittest.TestCase):
         self.assertIn((new, RDF.type, A.Document), result)
         self.assertIn((new, RDFS.seeAlso, URIRef(W3ID + "quipu/id/doc/README.md")), result)
         self.assertIn((new, A.mentions, literal), result)
-        self.assertIn((new, OWL_NS.sameAs, own), result)
+        self.assertFalse(any(p == OWL_NS.sameAs for _, p, _ in result))
         for s, p, o in result:
             self.assertFalse(str(s).startswith(str(A)), s)
-            if p not in (OWL_NS.sameAs, RDF.type) and isinstance(o, URIRef):
+            if p != RDF.type and isinstance(o, URIRef):
                 self.assertFalse(str(o).startswith(str(A)), o)
 
-    def test_build_admits_only_exact_former_name_links(self):
+    def test_context_keeps_repository_provenance_without_untraced_directive(self):
+        source = Graph()
+        repo = A.repo_chaski
+        directive = A["repo-embedded-knowledge-databases-directive-2026-09-03"]
+        expected = {
+            (repo, RDF.type, A.GitRepo),
+            (repo, RDFS.label, Literal("repo_chaski")),
+            (repo, A.repositorySha, Literal("a" * 40)),
+        }
+        for triple in expected:
+            source.add(triple)
+        source.add((directive, RDF.type, A.Directive))
+        source.add((directive, RDFS.label, Literal("Untraced directive")))
+        source.add((directive, A.applies_to, repo))
+        source.add((repo, RDFS.seeAlso, directive))
+        self.assertEqual(set(source.query(QUERY).graph), published(expected))
+
+    def test_stored_queries_find_public_records(self):
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location("knowledge", root / "scripts/build-repository-knowledge.py")
+        knowledge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(knowledge)
+        source = Graph().parse(data=knowledge.render(root, "a" * 40, lambda subject: "fixture"), format="nt")
+        exported = source.query(QUERY).graph
+        for definition in json.loads((root / "docs/knowledge/stored-queries.json").read_text()):
+            with self.subTest(query=definition["name"]):
+                self.assertTrue(list(exported.query(definition["template"])))
+
+    def test_build_refuses_identity_aliases(self):
         spec = importlib.util.spec_from_file_location(
             "share_builder", Path(__file__).resolve().parents[1] / "scripts/build-repository-share.py")
         builder = importlib.util.module_from_spec(spec)
@@ -196,20 +221,20 @@ class RepositoryQuery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             export = Path(work) / "export.nt"
             export.write_bytes(source.query(QUERY).graph.serialize(format="nt", encoding="utf-8"))
-            self.assertEqual(builder.verify_former_names(export), 1)
+            builder.verify_no_aliases(export)
             refused = {
                 "arbitrary": f"<{new}> {same} <https://example.org/other> .",
                 "mismatched path": f"<{new}> {same} <{A}doc/chaski/OTHER.md> .",
                 "other repository": f"<{new}> {same} <{A}doc/quipu/README.md> .",
                 "reverse": f"<{own}> {same} <{new}> .",
                 "public to public": f"<{new}> {same} <https://w3id.org/intigraph/quipu/id/doc/README.md> .",
-                "second link": f"<{new}> {same} <{own}> .\n<{new}> {same} <{own}> .",
+                "former name": f"<{new}> {same} <{own}> .",
             }
             for name, line in refused.items():
                 with self.subTest(name=name):
                     export.write_text(line + "\n")
                     with self.assertRaises(ValueError):
-                        builder.verify_former_names(export)
+                        builder.verify_no_aliases(export)
 
 if __name__ == "__main__":
     unittest.main()
