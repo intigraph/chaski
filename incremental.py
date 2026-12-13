@@ -183,6 +183,7 @@ class ChangeRunner(Runner):
         self.suspended = False   # an adapter broke its cost contract; UNKNOWN until restart
         self.batch = BATCH
         self._reconcile_retry_limit = None
+        self._reconcile_growth_limit = None
         self.cost_per_item = None
         self._kind_cost = {}      # call kind -> EWMA of the settled request cost
         # Per-kind one-item floor, restored from emitter.db below. A successful
@@ -515,8 +516,8 @@ class ChangeRunner(Runner):
             else:
                 selected = [r for r in selected if r[1] < 2]   # never charge reconcile work as live
                 self._live_streak = self._live_streak + 1 if reconcile_due else 0
-        if selected and selected[0][1] == 2 and self._reconcile_retry_limit is not None:
-            selected = selected[:self._reconcile_retry_limit]
+        if selected and selected[0][1] == 2:
+            selected = selected[:self._reconcile_retry_limit or self._reconcile_growth_limit]
         items = [r[0] for r in selected]
         if not items:
             return False
@@ -554,10 +555,14 @@ class ChangeRunner(Runner):
         self.runs["ok"] += 1
         self.last_success = now
         if self.request_budget is not None:
-            if cls == RECONCILE and self._reconcile_retry_limit is not None:
-                # Relearn from the committed probe, not a stale cheap estimate.
-                self.cost_per_item = None
-                self._reconcile_retry_limit = None
+            if cls == RECONCILE:
+                self._reconcile_growth_limit = None
+                if self._reconcile_retry_limit is not None:
+                    # Relearn from the committed probe. Its first item(s) may be
+                    # unusually cheap, so at most double once before normal sizing.
+                    self.cost_per_item = None
+                    self._reconcile_growth_limit = 2 * len(items)
+                    self._reconcile_retry_limit = None
             self._adapt_batch(len(items))
         return True
 

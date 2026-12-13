@@ -42,8 +42,11 @@ def test_retry_uses_attempted_prefix_and_survives_live_work(tmp_path, monkeypatc
     assert budget.tokens == 10
 
 
-@pytest.mark.parametrize("unit_cost", [2, 3, 4, 6])
-def test_hour_envelope(tmp_path, monkeypatch, unit_cost):
+@pytest.mark.parametrize("costs,minimum_drain", [
+    ((2,), 60), ((3,), 43), ((4,), 30), ((6,), 20),
+    ((2, 3, 4), 43), ((1, 3, 5), 43), ((1, 2, 6), 43),
+])
+def test_hour_envelope(tmp_path, monkeypatch, costs, minimum_drain):
     """Sensitivity model, not a production trace. Hold all other charges fixed.
 
     Seven cap-exhausted reconcile reservations left 172 tokens for this work.
@@ -59,7 +62,7 @@ def test_hour_envelope(tmp_path, monkeypatch, unit_cost):
 
     def evaluate(emitter, request):
         cap = request["budget"]["max_requests"]
-        adapter.cost = unit_cost * len(request["items"])
+        adapter.cost = sum(costs[int(item[3:]) % len(costs)] for item in request["items"])
         if adapter.cost > cap:
             refused.append(cap)
             raise inc.RequestCapRefused("refused", cap, cap + 1)
@@ -75,10 +78,10 @@ def test_hour_envelope(tmp_path, monkeypatch, unit_cost):
             assert budget.try_reserve(rc.LIVE, 1, now)
         runner.tick(now)
     done = 200 - conn.execute("SELECT count(*) FROM adapter_deadlines").fetchone()[0]
-    print(f"reads/item={unit_cost} refusals={len(refused)} wasted={sum(refused)} drained={done}")
+    print(f"reads/item={costs} refusals={len(refused)} wasted={sum(refused)} drained={done}")
     assert len(refused) < 7 and sum(refused) < 172
-    assert done >= {2: 60, 3: 43, 4: 30, 6: 20}[unit_cost]
-    assert budget.adapter_requests_total == done * unit_cost
+    assert done >= minimum_drain
+    assert budget.adapter_requests_total == sum(costs[i % len(costs)] for i in range(done))
     assert budget.adapter_requests_total + sum(refused) <= 172
 
 
