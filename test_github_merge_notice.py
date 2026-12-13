@@ -1,5 +1,6 @@
 """Offline merge activity and delivery policy tests."""
 import json
+import socket
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +32,19 @@ def episode(key=1, at=NOW, repo="example/project", **props):
                         "githubMergeCommitSha": f"{key:040x}", **props}}],
         "edges": [{"source": activity, "relation": "aboutGitHubEntity", "target": "pr"},
                   {"source": activity, "relation": "inGitHubRepository", "target": "repo"}]}
+
+
+@pytest.fixture(autouse=True)
+def no_external_connections(monkeypatch):
+    """Tests may reach loopback servers only; any other connection is a test bug."""
+    create = socket.create_connection
+
+    def guarded(address, *args, **kwargs):
+        if address[0] not in ("127.0.0.1", "localhost", "::1"):
+            raise AssertionError(f"external connection attempted to {address}")
+        return create(address, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", guarded)
 
 
 @pytest.fixture
@@ -315,7 +329,9 @@ def test_gate_drops_folded_merges_with_a_suppressed_send(config, delivery, monke
 def test_lock_wait_after_connect_crossing_quiet_hours(config, delivery, monkeypatch):
     deliver, now = delivery
     cfg = mn.load_config(config())
-    deliver(9, -3600)  # Create the ledger before it is locked.
+    config(enabled=False)
+    deliver(9, -3600)  # Create the ledger, delivery off: no connection is attempted.
+    config(enabled=True)
     connection = Mock()
     connection.getresponse.return_value.status = 200
     holder = {}
@@ -386,3 +402,33 @@ def test_expired_folded_merge_is_not_advertised(config, delivery, monkeypatch):
     with closing(sqlite3.connect(cfg.ledger)) as db:
         states = sorted(state for (state,) in db.execute("SELECT state FROM merges"))
     assert states == ["dropped", "sent", "sent"]
+
+
+def test_reader_holding_the_ledger_across_quiet_hours(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config(enabled=False))
+    deliver(9, -3600)  # Create the ledger, delivery off.
+    config(enabled=True)
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    holder = {}
+
+    def connect():
+        reader = sqlite3.connect(cfg.ledger, check_same_thread=False, isolation_level=None)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM merges").fetchone()  # A shared lock, held.
+        holder["reader"] = reader
+
+        def release():
+            now[0] += 6  # 22:00:05 local by the time the reader lets go.
+            reader.execute("COMMIT")
+
+        holder["timer"] = Timer(0.3, release)
+        holder["timer"].start()
+
+    connection.connect.side_effect = connect
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(2, 10 * 3600 - 1) == 0
+    holder["timer"].join()
+    holder["reader"].close()
+    connection.request.assert_not_called()

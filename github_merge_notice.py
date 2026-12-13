@@ -252,7 +252,10 @@ def deliver(event, path):
             transaction. On success ``attempted`` becomes the request time, so the window is
             measured between requests, and the count covers only folded merges still valid."""
             with db:
-                db.execute("BEGIN IMMEDIATE")
+                # EXCLUSIVE, not IMMEDIATE: in rollback-journal mode an IMMEDIATE transaction
+                # still admits readers, and its COMMIT can then wait on them after the clock
+                # was read. Holding the exclusive lock first makes the sampled time final.
+                db.execute("BEGIN EXCLUSIVE")
                 fresh = load_config(path)
                 at = time.time()
                 period = fresh.period(at)

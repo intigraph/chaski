@@ -63,7 +63,7 @@ are never automatically resent.
 
 The policy is checked twice: when the send is reserved under the ledger
 lock, and again after the connection opens, immediately before the request.
-The second check takes the ledger lock first and only then reads the clock
+The second check takes the exclusive ledger lock first and only then reads the clock
 and the configuration, so neither connecting (up to `timeout_s`) nor waiting
 for the lock can carry a stale decision past 22:00 or past an off switch,
 sentinel, denylist or address change. If it fails, nothing is requested and
