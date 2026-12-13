@@ -63,8 +63,12 @@ are never automatically resent.
 
 The policy is checked twice: when the send is reserved under the ledger
 lock, and again after the connection opens, immediately before the request.
-Connecting can block for up to `timeout_s`. If quiet hours begin, the switch
-or sentinel turns delivery off, the device is denylisted or its address
-changes in that interval, nothing is requested. The reservation and any
-merges folded into it are recorded as dropped. Keep the ledger across restarts to preserve
+The second check takes the ledger lock first and only then reads the clock
+and the configuration, so neither connecting (up to `timeout_s`) nor waiting
+for the lock can carry a stale decision past 22:00 or past an off switch,
+sentinel, denylist or address change. If it fails, nothing is requested and
+the reservation and the merges folded into it are recorded as dropped. If it
+passes, folded merges that have since expired or left the period are
+dropped and not counted in the message, and the reservation's attempt time
+becomes the request time, so the window is measured between requests. Keep the ledger across restarts to preserve
 duplicate suppression.

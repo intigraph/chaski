@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from unittest.mock import Mock
 
 import pytest
@@ -310,3 +310,79 @@ def test_gate_drops_folded_merges_with_a_suppressed_send(config, delivery, monke
     with closing(sqlite3.connect(cfg.ledger)) as db:
         states = dict(db.execute("SELECT id, state FROM merges").fetchall())
     assert sorted(states.values()) == ["dropped", "dropped", "sent"]
+
+
+def test_lock_wait_after_connect_crossing_quiet_hours(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config())
+    deliver(9, -3600)  # Create the ledger before it is locked.
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    holder = {}
+
+    def connect():
+        lock = sqlite3.connect(cfg.ledger, check_same_thread=False)
+        lock.execute("BEGIN EXCLUSIVE")
+        holder["lock"] = lock
+
+        def release():
+            now[0] += 6  # 22:00:05 local by the time the lock is free.
+            lock.commit()
+
+        holder["timer"] = Timer(0.3, release)
+        holder["timer"].start()
+
+    connection.connect.side_effect = connect
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(2, 10 * 3600 - 1) == 0
+    holder["timer"].join()
+    holder["lock"].close()
+    connection.request.assert_not_called()
+
+
+def test_window_is_measured_from_the_request(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config())
+    requests = []
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    connection.request.side_effect = lambda *args: requests.append(now[0])
+    slow = {"first": True}
+
+    def connect():
+        if slow.pop("first", False):
+            now[0] += cfg.window - 10  # A slow connect: the request starts late.
+
+    connection.connect.side_effect = connect
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(1) == 0
+    assert deliver(2, cfg.window + 1) == 0  # Window from the reservation would allow this.
+    assert requests == [NOW + cfg.window - 10]
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        assert sorted(state for (state,) in db.execute("SELECT state FROM merges")) == ["folded", "sent"]
+
+
+def test_expired_folded_merge_is_not_advertised(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config())
+    send = Mock()
+    monkeypatch.setattr(mn, "publish", send)
+    deliver(1)                                   # Sent; opens the window.
+    deliver(3, 60, age=cfg.age - cfg.window)     # Folded, and nearly at the age limit.
+    monkeypatch.undo()
+    monkeypatch.setattr(mn.time, "time", lambda: now[0])
+    bodies = []
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    connection.request.side_effect = lambda method, url, body, headers: bodies.append(json.loads(body))
+
+    def connect():
+        now[0] += 120  # The folded merge expires while connecting.
+
+    connection.connect.side_effect = connect
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(2, cfg.window + 1) == 0
+    assert len(bodies) == 1 and "more" not in bodies[0]["message"]
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        states = sorted(state for (state,) in db.execute("SELECT state FROM merges"))
+    assert states == ["dropped", "sent", "sent"]
