@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.1](https://github.com/intigraph/chaski/compare/v0.21.0...v0.21.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **pendant:** publish no aliases and no operational directive ([#160](https://github.com/intigraph/chaski/issues/160)) ([62a1ec3](https://github.com/intigraph/chaski/commit/62a1ec3b8f7cb1a103bd27c57fab154b36e48572))
+
 ## [0.21.0](https://github.com/intigraph/chaski/compare/v0.20.1...v0.21.0) (2026-12-13)
 
 
