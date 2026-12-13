@@ -279,3 +279,73 @@ def test_cli_adapter_runs_offline_against_the_fixture(tmp_path):
                           str(fixture), "--changes"], input=json.dumps({"now": NOW, "discover": True}),
                          capture_output=True, text=True, check=True)
     assert len(json.loads(run.stdout)["items"]) == 6
+
+
+def inbox_config(**over):
+    return config(ntfy=None, issue_inbox={"administrator": "oncall"}, **over)
+
+
+def test_issue_inbox_filters_and_rechecks_comments():
+    cfg = inbox_config()
+    reqs = requests(evaluate(cfg))
+    assert sorted(r["number"] for r in reqs) == [1242, 1250]
+    comment = next(r for r in reqs if r["number"] == 1242)
+    assert comment["actor"] == "outside-person"
+    assert not gn.issue_target(dict(comment, url=comment["url"].replace("/issues/", "/pull/")))
+    changed = inbox_config(crew=["outside-person"])
+    record = records_by(evaluate(cfg))[("issue_comment.created", "outside-person")]
+    assert not gn.issue_target(gn.parse_request(event_of(record), changed))
+
+
+@pytest.mark.parametrize("repo", ["example/sandbox", "scbrown/pixelsrc"])
+def test_issue_inbox_one_pointer_per_thread(tmp_path, monkeypatch, repo):
+    cfg = inbox_config(repos=[repo])
+    episodes = json.loads(json.dumps(EPISODES).replace(REPO, repo).replace("1242", "1250"))
+    a = adapter(cfg, episodes)
+    records = a.evaluate(a.discover(NOW), NOW)["records"]
+    assert len(records) == 2
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs.get("input")))
+        return gn.subprocess.CompletedProcess(argv, 0, '{"author":{"login":"reporter"},"title":"Broken export"}')
+
+    monkeypatch.setattr(gn.subprocess, "run", run)
+    for record in records * 2:
+        ledger = gn.Ledger(tmp_path / "issues.db")
+        assert gn.deliver(event_of(record), cfg, ledger, None, NOW)[0] == 0
+        ledger.close()
+    lookup, send = calls
+    url = f"https://github.com/{repo}/issues/1250"
+    assert lookup[0][:4] == ["gh", "issue", "view", url]
+    assert send[0][:5] == ["st", "inbox", "broadcast", "--to", "oncall"]
+    assert "--delivery-key" in send[0]
+    assert send[1] == f"GitHub issue {repo}#1250 by @reporter — Broken export\n{url}"
+
+
+def test_issue_inbox_retries_with_same_delivery_key_and_body(tmp_path, monkeypatch):
+    cfg = inbox_config()
+    event = event_of(records_by(evaluate(cfg))[("issue_comment.created", "outside-person")])
+    ledger = gn.Ledger(tmp_path / "issues.db")
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs.get("input")))
+        if len(calls) == 1:
+            raise OSError("lookup unavailable")
+        if len(calls) == 3:
+            raise gn.subprocess.TimeoutExpired(argv, 25)
+        return gn.subprocess.CompletedProcess(argv, 0, '{"author":{"login":"owner"},"title":"Title"}')
+
+    monkeypatch.setattr(gn.subprocess, "run", run)
+    for code in (gn.EX_TEMPFAIL, gn.EX_TEMPFAIL, 0, 0):
+        assert gn.deliver(event, cfg, ledger, None, NOW)[0] == code
+    ledger.close()
+    assert len(calls) == 4 and calls[2] == calls[3]
+    assert "by @owner" in calls[2][1]
+
+
+def test_issue_comment_without_source_url_is_not_assumed_to_be_an_issue():
+    row = next(r for r in gr.FixtureFacts(EPISODES).snapshot(REPO, NOW).rows
+               if r["kind"] == "issue_comment.created" and r["actor"] == "outside-person")
+    assert gn.notice_for(inbox_config(), REPO, dict(row, url=None)) is None

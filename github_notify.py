@@ -95,6 +95,7 @@ class Config:
     ledger: Path | None
     ntfy: dict
     first_line: list[str] | None
+    administrator: str | None
     raw: dict
 
     def route_for(self, actor: str | None) -> str:
@@ -121,6 +122,22 @@ def _logins(value, key) -> frozenset[str]:
     return frozenset(v.lower() for v in value)
 
 
+def _ntfy(doc) -> dict:
+    ntfy = doc.get("ntfy")
+    if not isinstance(ntfy, dict):
+        raise ConfigError("ntfy: {url, topic} is required")
+    if not isinstance(ntfy.get("url"), str) or not gr.IRI.match(ntfy["url"]):
+        raise ConfigError("ntfy.url must be an http(s) URL")
+    if not isinstance(ntfy.get("topic"), str) or not TOPIC.match(ntfy["topic"]):
+        raise ConfigError("ntfy.topic must be [A-Za-z0-9_-]{1,64}")
+    if "token_file" in ntfy and not isinstance(ntfy["token_file"], str):
+        raise ConfigError("ntfy.token_file must be a path")
+    timeout = ntfy.get("timeout_s", 10)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 60:
+        raise ConfigError("ntfy.timeout_s must be in [1, 60]")
+    return {**ntfy, "timeout_s": float(timeout)}
+
+
 def parse_config(doc) -> Config:
     if not isinstance(doc, dict) or doc.get("version") != 1:
         raise ConfigError("notify config needs version: 1")
@@ -141,18 +158,16 @@ def parse_config(doc) -> Config:
     max_age = doc.get("max_age_minutes", 180)
     if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= 10080:
         raise ConfigError("max_age_minutes must be an integer in [1, 10080]")
-    ntfy = doc.get("ntfy")
-    if not isinstance(ntfy, dict):
-        raise ConfigError("ntfy: {url, topic} is required")
-    if not isinstance(ntfy.get("url"), str) or not gr.IRI.match(ntfy["url"]):
-        raise ConfigError("ntfy.url must be an http(s) URL")
-    if not isinstance(ntfy.get("topic"), str) or not TOPIC.match(ntfy["topic"]):
-        raise ConfigError("ntfy.topic must be [A-Za-z0-9_-]{1,64}")
-    if "token_file" in ntfy and not isinstance(ntfy["token_file"], str):
-        raise ConfigError("ntfy.token_file must be a path")
-    timeout = ntfy.get("timeout_s", 10)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= 60:
-        raise ConfigError("ntfy.timeout_s must be in [1, 60]")
+    admin = None
+    if "issue_inbox" in doc:
+        inbox = doc["issue_inbox"]
+        admin = inbox.get("administrator") if isinstance(inbox, dict) else None
+        if not isinstance(admin, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", admin):
+            raise ConfigError("issue_inbox.administrator must name the administrator agent")
+        if doc.get("ntfy") is not None:
+            raise ConfigError("use separate configurations for issue_inbox and ntfy")
+        kinds = [k for k in kinds if k in ("issues.opened", "issue_comment.created")]
+    ntfy = {} if admin else _ntfy(doc)
     first = doc.get("first_line")
     argv = None
     if first is not None:
@@ -164,7 +179,7 @@ def parse_config(doc) -> Config:
                   kinds={k: DEFAULT_KINDS[k] for k in kinds}, max_age_s=max_age * 60.0,
                   window_days=max(1, -(-max_age // 1440)),
                   ledger=Path(ledger).expanduser() if isinstance(ledger, str) else None,
-                  ntfy={**ntfy, "timeout_s": float(timeout)}, first_line=argv, raw=doc)
+                  administrator=admin, ntfy=ntfy, first_line=argv, raw=doc)
 
 
 # --------------------------------------------------------------------------- items
@@ -205,12 +220,29 @@ def notice_for(cfg: Config, repo: str, row: dict) -> dict | None:
     else:
         thread = "issue-or-pr"  # issue_comment fires on both; the link says which
     url = row.get("url")
+    if cfg.administrator and thread == "issue-or-pr" and not url:
+        return None  # A synthesized issue URL could misclassify a PR comment.
     if not url and number:
         path = {"discussion": "discussions", "pr": "pull"}.get(thread, "issues")
         url = f"https://github.com/{repo}/{path}/{number}"
     return {"repo": repo, "activity": activity, "number": number, "thread": thread, "kind": row["kind"],
             "label": label, "actor": row.get("actor"), "author": row.get("author"), "at": row.get("at"),
             "url": url, "route": cfg.route_for(row.get("actor"))}
+
+
+def issue_target(req: dict) -> str | None:
+    number = req.get("number")
+    if type(number) is not int or number <= 0:
+        return None
+    url = f"https://github.com/{req['repo']}/issues/{number}"
+    if req["kind"] == "issues.opened" and req.get("thread") == "issue":
+        return url
+    # GitHub also sends issue_comment for pull requests.
+    if (req["kind"] == "issue_comment.created" and req.get("actor") and req["route"] == "push"
+            and req.get("thread") == "issue-or-pr"
+            and (req.get("url") or "").partition("#")[0] == url):
+        return url
+    return None
 
 
 def candidates(cfg: Config, repo: str, rows: list[dict], now: float) -> dict[str, dict]:
@@ -224,7 +256,7 @@ def candidates(cfg: Config, repo: str, rows: list[dict], now: float) -> dict[str
         if row.get("ts") is None or now - row["ts"] > cfg.max_age_s:
             continue
         notice = notice_for(cfg, repo, row)
-        if notice is not None:
+        if notice is not None and (not cfg.administrator or issue_target(notice)):
             out[item_key(repo, notice["activity"])] = notice
     return out
 
@@ -472,9 +504,47 @@ def message_for(cfg: Config, req: dict) -> tuple[str, str]:
     return title, body
 
 
+def deliver_issue(req: dict, cfg: Config, ledger: Ledger, now: float) -> tuple[int, str]:
+    url = issue_target(req)
+    if not url:
+        return 0, "ignored: not an issue opening or outside issue comment"
+    repo, number = req["repo"], req["number"]
+    item = f"github-issue:{repo.lower()}:{number}"
+    eid = event_id(item)
+    state, row = ledger.claim(dict(req, item=item, event_id=eid, route="inbox"), now)
+    if state == "final":
+        return 0, f"already delivered {item}"
+    if state != "claimed":
+        return EX_TEMPFAIL, f"pending {item}"
+    try:
+        # Replay the original message even if the issue is later edited.
+        body = row["detail"]
+        if not body:
+            result = subprocess.run(["gh", "issue", "view", url, "--json", "author,title"],
+                                    capture_output=True, text=True, timeout=15, check=True)
+            data = json.loads(result.stdout)
+            author = data["author"]["login"]
+            title = " ".join(data["title"].split())
+            if not gr.LOGIN.fullmatch(author) or not title:
+                raise ValueError("missing issue author or title")
+            body = f"GitHub issue {repo}#{number} by @{author} — {title}\n{url}"
+            ledger.conn.execute("UPDATE notices SET detail=? WHERE event_id=?", (body, eid))
+        # The durable receiver key covers a crash after delivery but before mark().
+        subprocess.run(["st", "inbox", "broadcast", "--to", cfg.administrator,
+                        "--delivery-key", eid, "--json", "-"],
+                       input=body, capture_output=True, text=True, timeout=25, check=True)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        ledger.conn.execute("UPDATE notices SET state='retry', claimed_until=NULL WHERE event_id=?", (eid,))
+        return EX_TEMPFAIL, f"retry {item}: {exc}"
+    ledger.mark(eid, "sent", now)
+    return 0, f"delivered {item}"
+
+
 def deliver(event: dict, cfg: Config, ledger: Ledger, publisher, now: float) -> tuple[int, str]:
     """(exit code, message). 0 = received (incl. duplicates, digest, ambiguous), 75 = retry."""
     req = parse_request(event, cfg)
+    if cfg.administrator:
+        return deliver_issue(req, cfg, ledger, now)
     eid = req["event_id"]
     state, row = ledger.claim(req, now)
     if state == "final":
@@ -539,13 +609,16 @@ def main(argv: list[str] | None = None) -> int:
         json.dump(out, sys.stdout, sort_keys=True)
         sys.stdout.write("\n")
         return 0
+    if cfg.administrator and args.cmd == "digest":
+        ap.error("digest requires ntfy")
     if cfg.ledger is None:
         ap.error("config needs ledger: <path>")
     ledger = Ledger(cfg.ledger)
     try:
         if args.cmd == "deliver":
             try:
-                code, msg = deliver(json.load(sys.stdin), cfg, ledger, NtfyPublisher(cfg.ntfy), time.time())
+                publisher = None if cfg.administrator else NtfyPublisher(cfg.ntfy)
+                code, msg = deliver(json.load(sys.stdin), cfg, ledger, publisher, time.time())
             except (RequestError, ValueError) as exc:
                 print(f"refused request: {exc}", file=sys.stderr)
                 return 2  # stays in chaski's outbox for a person; exit 0 would checkpoint it
