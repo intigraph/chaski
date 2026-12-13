@@ -102,3 +102,38 @@ config file; see `docs/github-watch.md`.
 
 The adapter runs offline against `{"episodes": [{"episode": ...}]}` with
 `--fixture`. See `test_cli_adapter_runs_offline_against_the_fixture`.
+
+## Durable issue inbox
+
+Use a separate instance of the change emitter above with its own label
+(`github-issue-inbox`), ledger and config path in both commands. Replace
+the ntfy settings with the administrator binding from deployment configuration.
+For example, a sandbox config looks like this.
+
+```yaml
+version: 1
+graph: https://camayoc.local/operational/github
+repos: [example/sandbox]
+crew: [example-maintainer]
+bots: []
+ledger: ~/.local/state/chaski/github-issue-inbox.db
+issue_inbox:
+  administrator: example-admin
+```
+
+Populate `repos` with every managed repository covered by ingress. Update
+the administrator binding when the role changes. The service needs read
+access through `gh` and permission to use durable `st inbox broadcast`.
+
+Every issue opening qualifies. An outside comment on an older issue can
+also trigger its first pointer. Comments need an actor outside the configured
+crew and bots and a matching issue URL. Pull request comments are excluded.
+The receiver uses one key per repository and issue number across both events.
+It reads the issue author and title with `gh issue view` on demand because
+ingress omits the title. There is no GitHub polling. Failed lookups retry,
+and send retries reuse the stored message and delivery key.
+
+After deployment, open an issue in a configured sandbox. Check that exactly
+one durable administrator pointer arrives within five minutes with the
+repository, number, author, title and link. Replay the opening and add an
+outside comment. The inbox should still contain one pointer for that issue.
