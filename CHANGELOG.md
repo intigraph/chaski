@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/intigraph/chaski/compare/v0.20.1...v0.21.0) (2026-12-13)
+
+
+### Features
+
+* **pr-lifecycle:** budget workflow reads and share remaining quota with drains ([#157](https://github.com/intigraph/chaski/issues/157)) ([046a446](https://github.com/intigraph/chaski/commit/046a4461c75a628b1a2d6e35b259291e5440f1f1))
+
 ## [0.20.1](https://github.com/intigraph/chaski/compare/v0.20.0...v0.20.1) (2026-12-13)
 
 
