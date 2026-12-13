@@ -279,3 +279,45 @@ def test_cli_adapter_runs_offline_against_the_fixture(tmp_path):
                           str(fixture), "--changes"], input=json.dumps({"now": NOW, "discover": True}),
                          capture_output=True, text=True, check=True)
     assert len(json.loads(run.stdout)["items"]) == 6
+
+
+def inbox_config(**over):
+    return config(ntfy=None, issue_inbox={"administrator": "oncall"}, **over)
+
+
+def test_issue_inbox_filters_and_rechecks_comments():
+    cfg = inbox_config()
+    reqs = requests(evaluate(cfg))
+    assert sorted(r["number"] for r in reqs) == [1242, 1250]
+    comment = next(r for r in reqs if r["number"] == 1242)
+    assert comment["actor"] == "outside-person"
+    assert not gn.issue_target(dict(comment, url=comment["url"].replace("/issues/", "/pull/")))
+    changed = inbox_config(crew=["outside-person"])
+    record = records_by(evaluate(cfg))[("issue_comment.created", "outside-person")]
+    assert not gn.issue_target(gn.parse_request(event_of(record), changed))
+
+
+@pytest.mark.parametrize("repo", ["example/sandbox", "scbrown/pixelsrc"])
+def test_issue_inbox_one_pointer_per_thread(tmp_path, monkeypatch, repo):
+    cfg = inbox_config(repos=[repo])
+    episodes = json.loads(json.dumps(EPISODES).replace(REPO, repo).replace("1242", "1250"))
+    a = adapter(cfg, episodes)
+    records = a.evaluate(a.discover(NOW), NOW)["records"]
+    assert len(records) == 2
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs.get("input")))
+        return gn.subprocess.CompletedProcess(argv, 0, '{"author":{"login":"reporter"},"title":"Broken export"}')
+
+    monkeypatch.setattr(gn.subprocess, "run", run)
+    for record in records * 2:
+        ledger = gn.Ledger(tmp_path / "issues.db")
+        assert gn.deliver(event_of(record), cfg, ledger, None, NOW)[0] == 0
+        ledger.close()
+    lookup, send = calls
+    url = f"https://github.com/{repo}/issues/1250"
+    assert lookup[0][:4] == ["gh", "issue", "view", url]
+    assert send[0][:5] == ["st", "inbox", "broadcast", "--to", "oncall"]
+    assert "--delivery-key" in send[0]
+    assert send[1] == f"GitHub issue {repo}#1250 by @reporter — Broken export\n{url}"
