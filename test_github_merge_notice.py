@@ -523,3 +523,40 @@ def test_quiet_hours_beginning_during_the_final_commit(config, delivery, monkeyp
     connection.request.assert_not_called()
     with closing(connect(cfg.ledger)) as db:
         assert db.execute("SELECT state FROM merges WHERE state != 'dropped'").fetchall() == []
+
+
+def test_quiet_hours_beginning_during_the_final_sentinel_lookup(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config(enabled=False))
+    deliver(9, -3600)  # Create the ledger, delivery off.
+    config(enabled=True)
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    state = {"exclusive": False, "committed": False}
+    connect = sqlite3.connect
+
+    def traced(sql):
+        if sql == "BEGIN EXCLUSIVE":
+            state["exclusive"] = True
+        elif sql == "COMMIT" and state["exclusive"]:
+            state["committed"] = True
+
+    def traced_connect(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(traced)
+        return db
+
+    lstat = Path.lstat
+
+    def slow_lstat(path):
+        if path == cfg.sentinel and state.pop("committed", False):
+            now[0] += 6  # The final check's sentinel lookup stalls across 22:00 local.
+        return lstat(path)
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(Path, "lstat", slow_lstat)
+    assert deliver(2, 10 * 3600 - 1) == 0
+    connection.request.assert_not_called()
+    with closing(connect(cfg.ledger)) as db:
+        assert db.execute("SELECT state FROM merges WHERE state != 'dropped'").fetchall() == []

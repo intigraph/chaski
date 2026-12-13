@@ -287,8 +287,11 @@ def deliver(event, path):
             # The ledger work and COMMIT above take time after the clock was read. Recheck the
             # clock-only gates last, with no database work after them, so the only remaining gap
             # is the request call itself.
+            # Switches first: stopped() can block on a filesystem lookup, so the clock is read
+            # after it, as the very last step.
+            stopped = fresh.stopped()
             last = time.time()
-            if fresh.stopped() or fresh.period(last) != period or not 0 <= last - ts <= fresh.age:
+            if stopped or fresh.period(last) != period or not 0 <= last - ts <= fresh.age:
                 with db:
                     db.execute("UPDATE merges SET state='dropped' WHERE id=? OR batch=?", (eid, eid))
                 return None
