@@ -494,3 +494,32 @@ def test_refusal_keeps_dropped_folded_merges_dropped(config, delivery, monkeypat
     assert "more" not in bodies[-1]["message"]
     with closing(sqlite3.connect(cfg.ledger)) as db:
         assert sorted(s for (s,) in db.execute("SELECT state FROM merges")) == ["dropped", "sent", "sent"]
+
+
+def test_quiet_hours_beginning_during_the_final_commit(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config(enabled=False))
+    deliver(9, -3600)  # Create the ledger, delivery off.
+    config(enabled=True)
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    connect = sqlite3.connect
+    state = {"exclusive": False}
+
+    def traced(sql):
+        if sql == "BEGIN EXCLUSIVE":
+            state["exclusive"] = True
+        elif sql == "COMMIT" and state.pop("exclusive", False):
+            now[0] += 2  # The final COMMIT finishes after 22:00 local.
+
+    def traced_connect(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(traced)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(2, 10 * 3600 - 1) == 0
+    connection.request.assert_not_called()
+    with closing(connect(cfg.ledger)) as db:
+        assert db.execute("SELECT state FROM merges WHERE state != 'dropped'").fetchall() == []

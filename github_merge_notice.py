@@ -283,7 +283,16 @@ def deliver(event, path):
                 db.execute("UPDATE merges SET attempted=? WHERE id=?", (at, eid))
             # A title read by a reader the config no longer names is not sent.
             shown = title if fresh.first_line == cfg.first_line else ""
-            return f"merged: {repo} #{number} {shown}".rstrip() + (f" and {more} more" if more else "")
+            message = f"merged: {repo} #{number} {shown}".rstrip() + (f" and {more} more" if more else "")
+            # The ledger work and COMMIT above take time after the clock was read. Recheck the
+            # clock-only gates last, with no database work after them, so the only remaining gap
+            # is the request call itself.
+            last = time.time()
+            if fresh.stopped() or fresh.period(last) != period or not 0 <= last - ts <= fresh.age:
+                with db:
+                    db.execute("UPDATE merges SET state='dropped' WHERE id=? OR batch=?", (eid, eid))
+                return None
+            return message
 
         try:
             publish(current, message, final)

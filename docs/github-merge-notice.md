@@ -72,3 +72,15 @@ passes, folded merges that have since expired or left the period are
 dropped and not counted in the message, and the reservation's attempt time
 becomes the request time, so the window is measured between requests. Keep the ledger across restarts to preserve
 duplicate suppression.
+
+## Known limits
+
+- The last policy check reads the clock and the switches, with no database
+  work after it, immediately before the request is sent. A request can
+  still start in the moment between that read and the send, so a notice
+  can begin a fraction of a second after quiet hours start. Any check
+  followed by a send has such a gap; this design keeps it to the request
+  call itself.
+- Configuration edits that land while a delivery is in progress are checked
+  at the points described above, not continuously. Edit the configuration
+  while the sink is disabled, or create the sentinel first.
