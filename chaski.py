@@ -561,6 +561,16 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
         recovery = d.get("resolve_recovery", False)
         if not isinstance(recovery, bool) or (recovery and ("command" in kinds or d.get("trigger") == "external")):
             raise RuleError("recovery must be boolean and requires a verdict emitter without a command sink")
+        backlog = d.get("directive_backlog_jsonl")
+        if "directive_backlog_jsonl" in d:
+            if (not isinstance(backlog, str) or not backlog.strip() or d.get("from") != "NOT_LAPSED"
+                    or d.get("to") != "LAPSED" or d.get("trigger") == "external"
+                    or d.get("missing_is_from") or kinds == {"scheduled"}):
+                raise RuleError("directive_backlog_jsonl requires a path and NOT_LAPSED to LAPSED observations")
+            if kinds == {"jsonl"}:
+                target = d["sink"]["jsonl"]
+                if Path(backlog).resolve() == Path(target["path"] if isinstance(target, dict) else target).resolve():
+                    raise RuleError("directive backlog requires a separate nonpaging file")
         e = emitter.Emitter(label=d["label"], command=list(d.get("command", [])),
                             interval_s=parse_duration(d["schedule"]), owner=d["owner"],
                             event=d.get("event", "unblocked"), timeout_s=int(d.get("timeout_s", 300)),
@@ -570,7 +580,7 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
                             baseline_emits=bool(d.get("baseline_emits", False)),
                             generation_event_ids=bool(d.get("generation_event_ids", False)),
                             missing_is_from=bool(d.get("missing_is_from", False)),
-                            resolve_recovery=recovery,
+                            resolve_recovery=recovery, directive_backlog_jsonl=backlog,
                             change_driven=d.get("trigger", "schedule") == "changes",
                             externally_triggered=d.get("trigger", "schedule") == "external",
                             renew_interval_s=renew, drain_interval_s=drain)

@@ -117,3 +117,54 @@ See the repository tests and documentation checks before submitting a change.
 ## 📜 License
 
 [License](LICENSE).
+
+### Daily directive backlog
+
+For a verdict adapter that distinguishes `NOT_LAPSED` from `LAPSED`, set
+`directive_backlog_jsonl` to a dedicated local file. For example, this
+configuration uses two local receivers for a dry run.
+
+```yaml
+emitters:
+  - label: directives
+    schedule: PT15M
+    owner: triage
+    command: [directive-inventory, --json]
+    event: lapse
+    from: NOT_LAPSED
+    to: LAPSED
+    baseline_emits: true
+    generation_event_ids: true
+    resolve_recovery: true
+    directive_backlog_jsonl: /var/lib/chaski/directive-list.jsonl
+    sink:
+      jsonl: /var/lib/chaski/transitions.jsonl
+```
+
+For rollout, keep the existing label, adapter, state database and firing
+sink. Create a writable parent directory and point a read-only daily report
+at the list file. Keep that file out of alert and command pipelines. The
+list bypasses the firing sink entirely. Each JSON line contains a stable
+`event_id`, UTC `day`, `emitter`, snapshot time (`observed_at`) and sorted
+`items` with item key, evidence and first observation time. Retain the file
+for deduplication. A failed append retries the frozen snapshot with backoff.
+
+The first tick with unresolved backlog each UTC day freezes that day's list.
+Later additions appear the next day if still open. Empty days produce no
+line. UNKNOWN and failed reads preserve last known state. Use the adapter's
+`{"scope": [...], "records": [...]}` envelope for sparse updates. Omission
+within scope or from a complete list ends tracking. A returning overdue item
+starts another baseline. Only an observed NOT_LAPSED to LAPSED transition
+pages, even if the adapter changes its event ID while overdue. Transition IDs
+include the generation so reopening can page again. Routing uses recipient,
+assignee, owner, then the configured owner. Keep supplying deterministic
+event IDs for all LAPSED records. Leave `missing_is_from` disabled.
+
+On upgrade, tracked generation-zero lapses join the backlog using the last
+stored update as the best available observation time. Later generations
+retain their existing routing. Historical pending deliveries still retry
+unchanged. To roll back, remove `directive_backlog_jsonl` and restart with
+the same database. Keep `generation_event_ids: true` while any policy-era
+firings are open. Switching to raw adapter IDs can make an unchanged lapse
+look like a new event. Removing the list option pauses list retries and
+restores ordinary baseline behavior. Review `baseline_emits` before restarting.
