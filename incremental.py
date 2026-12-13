@@ -160,7 +160,7 @@ class ChangeRunner(Runner):
     batch = BATCH
     cost_per_item = None
     adapter_budget = None
-    _waiting_since = None
+    _waiting_since = {}
     _min_cost: dict = {}      # rebound, never mutated, so the class default stays empty
     _measured_cost: dict = {}  # rebound, never mutated, so the class default stays empty
     not_admitted: dict = {}   # rebound, never mutated, so the class default stays empty
@@ -195,7 +195,7 @@ class ChangeRunner(Runner):
         # aegis-exe6.1: refusals were silent, so "0 crashes" read as healthy while no
         # emitter ran. Count them by reason, and remember when the current wait began.
         self.not_admitted = {}
-        self._waiting_since = None
+        self._waiting_since = {}
         self._started_at = time.time()
         conn.executescript(SCHEMA)
         for kind, minimum, measured in conn.execute(
@@ -265,12 +265,12 @@ class ChangeRunner(Runner):
             return self.call_requests
         return max(1, min(self.call_requests, rb.attainable(now)))
 
-    def _starved(self, now):
+    def _starved(self, kind, now):
         """Not admitted for STARVATION_S: the next call is one minimal batch that
         skips the priority wait (as the reconcile class's guard does)."""
         from reconcile import STARVATION_S
-        return (self.request_budget is not None and self._waiting_since is not None
-                and now - self._waiting_since >= STARVATION_S)
+        return (self.request_budget is not None and kind in self._waiting_since
+                and now - self._waiting_since[kind] >= STARVATION_S)
 
     def _limit(self, kind, base, now):
         """Size a batch to the cap the way _adapt_batch does: a measured per-item
@@ -278,7 +278,7 @@ class ChangeRunner(Runner):
         batch down by the cap's share of call_requests. A starved call sends one."""
         if self.request_budget is None:
             return base
-        if self._starved(now):
+        if self._starved(kind, now):
             return 1
         cap = self._cap(now)
         if self._min_cost.get(kind, 0) >= cap:
@@ -376,28 +376,28 @@ class ChangeRunner(Runner):
         from reconcile import RECONCILE
         retry = cls == RECONCILE and self._reconcile_retry_limit is not None
         reserve = self._reservation(kind, units, now, reconcile_retry=retry)
-        starved = self._starved(now)
+        starved = self._starved(kind, now)
         c = self._min_cost.get(kind)
         # A typed refusal can prove that one item exceeds the whole burst.
         # Retain its work and report admission failure without spending again.
         reason = ("cost_exceeds_cap" if c is not None and c > rb.burst else
-                  rb.reserve(cls, reserve, now, starved=starved))
+                  rb.reserve(cls, reserve, now, starved=starved, caller=(self.emitter.label, kind)))
         if reason == "tokens" and c is not None and c > self._cap(now):
             reason = "cost_exceeds_cap"   # waiting for tokens >= c, not calling and failing
         if reason is not None:
             self.not_admitted = {**self.not_admitted, reason: self.not_admitted.get(reason, 0) + 1}
-            if self._waiting_since is None:
-                self._waiting_since = now
+            if kind not in self._waiting_since:
+                self._waiting_since = {**self._waiting_since, kind: now}
                 LOG.info("incremental emitter %s not admitted (%s): %s call needs %d of %.1f tokens",
                          self.emitter.label, reason, kind, reserve, rb.tokens)
             else:
                 LOG.debug("incremental emitter %s not admitted (%s), waiting %.0fs",
-                          self.emitter.label, reason, now - self._waiting_since)
+                          self.emitter.label, reason, now - self._waiting_since[kind])
             raise NotAdmitted(reason)
         if starved:
             LOG.warning("incremental emitter %s starved %.0fs; one minimal %s call admitted (%d requests)",
-                        self.emitter.label, now - self._waiting_since, kind, reserve)
-        self._waiting_since = None
+                        self.emitter.label, now - self._waiting_since[kind], kind, reserve)
+        self._waiting_since.pop(kind, None)
         # A failed call keeps its whole reservation: an error storm stays bounded.
         try:
             out = call(self.emitter, dict(request, budget={"max_requests": reserve}))
@@ -631,7 +631,8 @@ class ChangeRunner(Runner):
             retry = (not pending and self._reconcile_retry_limit is not None
                      and (live_due is None or live_due > now))
             reserve = self._reservation(kind, self._limit(kind, self.batch, now), now, reconcile_retry=retry)
-            ready = self.request_budget.due(reserve, now, None if self._starved(now) else LIVE)
+            ready = self.request_budget.due(reserve, now, None if self._starved(kind, now) else LIVE,
+                                            caller=(label, kind))
             if retry and live_due is not None:
                 ready = min(ready, live_due)  # recheck live work before a larger probe
             source_due = max(source_due, self.retry_at, ready)
