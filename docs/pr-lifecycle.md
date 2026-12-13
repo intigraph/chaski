@@ -305,3 +305,22 @@ revision and task kind. Multiple dependents share that identity. The
 `dependent` field supplies one witness for the drain to recheck. Before
 admission the consumer must verify the live edge, revision, activity,
 eligibility and job ownership. Emitting a verdict alone launches no job.
+
+### Shared REST quota
+
+The GitHub adapter uses GraphQL. A deployment that also checks workflow
+paths over REST can construct one `pr_rest.TickBudget(limit, reserve, gh)`
+per observation and pass its `requires_review` callback to the projector.
+Append the resulting events before handing `budget.drain_args()` to a
+compatible consumer. Keep pending events when the budget runs out. A missing
+supplementary observation cannot waive a consumer's review or head checks.
+
+The helper charges each detail and file page, checks the core balance
+before dispatch and stops on an unreadable balance. At most half the tick
+allocation goes to workflow probes. A positive path needs a second head
+read to exclude races. Duplicate actions share one observation for the
+same repository, number and head within that tick. For cross-tick ETags,
+use a conditional GET transport in front of gh that scopes cached output
+to the credential and exact arguments and only reuses it on HTTP 304.
+The helper always makes plain single-page API requests through that
+transport. It does not persist PR data or credentials.
