@@ -269,9 +269,12 @@ def candidates(cfg: Config, repo: str, rows: list[dict], now: float) -> dict[str
     from replaying weeks of history to a phone: anything older than
     max_age_minutes is no candidate at all."""
     out = {}
-    # Oldest first, so a per-issue item keeps its FIRST activity (normally the
-    # opening) and a later comment cannot change what the item says.
-    for row in sorted(rows, key=lambda r: (r.get("ts") is None, r.get("ts") or 0)):
+    # Oldest first, so a per-issue item keeps its FIRST activity and a later
+    # comment cannot change what the item says. Ties never fall to input order:
+    # the opening wins, then the lower activity id.
+    def order(r):
+        return (r.get("ts") is None, r.get("ts") or 0, r.get("kind") != "issues.opened", str(r.get("a") or ""))
+    for row in sorted(rows, key=order):
         if row.get("ts") is None or now - row["ts"] > cfg.max_age_s:
             continue
         notice = notice_for(cfg, repo, row)
