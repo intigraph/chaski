@@ -217,6 +217,11 @@ def claim(db, path, ledger, repo, eid, ts):
     return None
 
 
+def target(cfg):
+    """The display a notice goes to."""
+    return cfg.device["name"], cfg.device["host"], cfg.device["port"]
+
+
 def deliver(event, path):
     cfg = load_config(path)
     req = json.loads(event["evidence"])
@@ -241,7 +246,7 @@ def deliver(event, path):
         if reservation is None:
             return 0
         current, count = reservation
-        base = message = f"merged: {repo} #{number} {title}".rstrip()
+        message = f"merged: {repo} #{number} {title}".rstrip()
         if count:
             message += f" and {count} more"
         def final():
@@ -259,9 +264,10 @@ def deliver(event, path):
                 fresh = load_config(path)
                 at = time.time()
                 period = fresh.period(at)
+                # The title was read under the FIRST config, so the display must still be that
+                # one: compare against both the first read and the reservation.
                 allowed = (fresh.ledger == current.ledger and repo in fresh.repos and not fresh.stopped()
-                           and (fresh.device["host"], fresh.device["port"])
-                           == (current.device["host"], current.device["port"])
+                           and target(fresh) == target(current) == target(cfg)
                            and period is not None and fresh.period(ts) == period and 0 <= at - ts <= fresh.age
                            and not db.execute("SELECT 1 FROM merges WHERE id!=? AND state IN ('sent','ambiguous') "
                                               "AND attempted > ? LIMIT 1", (eid, at - fresh.window)).fetchone())
@@ -275,7 +281,9 @@ def deliver(event, path):
                 more = db.execute("SELECT COUNT(*) FROM merges WHERE batch=? AND state='included'",
                                   (eid,)).fetchone()[0]
                 db.execute("UPDATE merges SET attempted=? WHERE id=?", (at, eid))
-            return base + (f" and {more} more" if more else "")
+            # A title read by a reader the config no longer names is not sent.
+            shown = title if fresh.first_line == cfg.first_line else ""
+            return f"merged: {repo} #{number} {shown}".rstrip() + (f" and {more} more" if more else "")
 
         try:
             publish(current, message, final)
@@ -290,7 +298,9 @@ def deliver(event, path):
         except ConnectionError as exc:
             with db:
                 db.execute("UPDATE merges SET state='retry' WHERE id=?", (eid,))
-                db.execute("UPDATE merges SET state='folded', batch=NULL WHERE batch=?", (eid,))
+                # Only merges still included go back to the fold; ones final() dropped stay dropped.
+                db.execute("UPDATE merges SET state='folded', batch=NULL WHERE batch=? AND state='included'",
+                           (eid,))
             print(f"retry: {exc}", file=sys.stderr)
             return EX_TEMPFAIL
         with db:

@@ -432,3 +432,65 @@ def test_reader_holding_the_ledger_across_quiet_hours(config, delivery, monkeypa
     holder["timer"].join()
     holder["reader"].close()
     connection.request.assert_not_called()
+
+
+def test_title_is_never_sent_to_a_display_switched_during_the_read(config, delivery, monkeypatch):
+    deliver, _ = delivery
+    cfg = mn.load_config(config())
+
+    def switch_display(*args, **kwargs):
+        config(device={**cfg.device, "name": "second-display", "port": cfg.device["port"] + 1})
+        return "private title"
+
+    monkeypatch.setattr(mn, "first_line", switch_display)
+    connection = Mock()
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(1) == 0
+    connection.request.assert_not_called()
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        assert db.execute("SELECT state FROM merges").fetchall() == [("dropped",)]
+
+
+def test_title_is_omitted_when_its_reader_changes(config, delivery, monkeypatch):
+    deliver, _ = delivery
+    config()
+
+    def change_reader(*args, **kwargs):
+        config(first_line={"argv": ["another-reader"]})
+        return "private title"
+
+    monkeypatch.setattr(mn, "first_line", change_reader)
+    bodies = []
+    connection = Mock()
+    connection.getresponse.return_value.status = 200
+    connection.request.side_effect = lambda method, url, body, headers: bodies.append(json.loads(body))
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(1) == 0
+    assert len(bodies) == 1 and "private title" not in bodies[0]["message"]
+
+
+def test_refusal_keeps_dropped_folded_merges_dropped(config, delivery, monkeypatch):
+    deliver, now = delivery
+    cfg = mn.load_config(config())
+    send = Mock()
+    monkeypatch.setattr(mn, "publish", send)
+    deliver(1)                                   # Sent; opens the window.
+    deliver(3, 60, age=cfg.age - cfg.window)     # Folded, nearly at the age limit.
+    monkeypatch.undo()
+    monkeypatch.setattr(mn.time, "time", lambda: now[0])
+    bodies = []
+    connection = Mock()
+    connection.request.side_effect = lambda method, url, body, headers: bodies.append(json.loads(body))
+    connection.getresponse.return_value.status = 429
+    connection.connect.side_effect = lambda: now.__setitem__(0, now[0] + 120)  # Merge 3 expires.
+    monkeypatch.setattr(mn.http.client, "HTTPConnection", Mock(return_value=connection))
+    assert deliver(2, cfg.window + 1) == mn.EX_TEMPFAIL
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        states = dict(db.execute("SELECT id, state FROM merges").fetchall())
+    assert sorted(states.values()) == ["dropped", "retry", "sent"]
+    connection.getresponse.return_value.status = 200
+    connection.connect.side_effect = None
+    assert deliver(2, cfg.window + 1) == 0
+    assert "more" not in bodies[-1]["message"]
+    with closing(sqlite3.connect(cfg.ledger)) as db:
+        assert sorted(s for (s,) in db.execute("SELECT state FROM merges")) == ["dropped", "sent", "sent"]
