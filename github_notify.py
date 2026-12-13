@@ -220,6 +220,8 @@ def notice_for(cfg: Config, repo: str, row: dict) -> dict | None:
     else:
         thread = "issue-or-pr"  # issue_comment fires on both; the link says which
     url = row.get("url")
+    if cfg.administrator and thread == "issue-or-pr" and not url:
+        return None  # A synthesized issue URL could misclassify a PR comment.
     if not url and number:
         path = {"discussion": "discussions", "pr": "pull"}.get(thread, "issues")
         url = f"https://github.com/{repo}/{path}/{number}"
@@ -616,8 +618,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "deliver":
             try:
                 publisher = None if cfg.administrator else NtfyPublisher(cfg.ntfy)
-                code, msg = deliver(json.load(sys.stdin), cfg, ledger, publisher,
-                                    time.time())
+                code, msg = deliver(json.load(sys.stdin), cfg, ledger, publisher, time.time())
             except (RequestError, ValueError) as exc:
                 print(f"refused request: {exc}", file=sys.stderr)
                 return 2  # stays in chaski's outbox for a person; exit 0 would checkpoint it
