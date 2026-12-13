@@ -413,7 +413,7 @@ def test_a_late_comment_after_the_opening_aged_out_is_still_one_delivery(tmp_pat
     rows, opened, later = _rows_with_later_comment_on_opened_issue()
     issue = f"github-notify:{REPO}:github.issue.{opened['num']}"
     conn = connect(tmp_path / "e.db")
-    e = Emitter("github-issue-inbox", ["unused"], 86400, "stiwi", event="activity_observed",
+    e = Emitter("github-issue-inbox", ["unused"], 86400, "example-owner", event="activity_observed",
                 from_verdict=gr.WAIT, to_verdict=gr.READY, baseline_emits=True, change_driven=True)
     sink = ams.AlertmanagerSink("http://am.example.test", {"alertname": "GitHubIssueOpened",
                                 "severity": "warning", "ttl_s": 420}, e.label, owner=e.owner,
