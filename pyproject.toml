@@ -26,6 +26,7 @@ default = true
 [project.scripts]
 chaski = "chaski:main"
 chaski-event = "external_event:main"
+chaski-github-merge-notice = "github_merge_notice:main"
 chaski-github-notify = "github_notify:main"
 chaski-github-watch = "github_watch:main"
 chaski-github-routes = "github_routes:main"
@@ -48,7 +49,7 @@ py-modules = [
     "alertmanager_sink", "async_scheduled_sink", "change_frames", "change_stream", "chaski", "command_sink",
     "consumer_lease", "deadline_heap", "demo", "emitter", "external_event", "failure_family_adapter",
     "source_epoch_migration", "source_epoch_proof", "source_epoch_pages",
-    "fixed_outcome_executor", "forgejo_main_red", "github_notify", "github_routes", "github_watch", "github_work", "graph_sink", "incremental", "main_red", "once", "pr_lifecycle", "ready_work", "stale_blocker", "quipu_reactions", "quipu_scheduled_jobs", "reconcile", "recovery_migration", "scheduled_catalogue_adapter", "scheduled_expiry", "scheduled_event_sink", "scheduled_projection", "scheduled_receiver", "scheduled_sink_factory", "shuttle_process_port", "single_occurrence_projection", "slot_receiver", "state_key_migration", "wall_clock_schedule", "weekly_projection",
+    "fixed_outcome_executor", "forgejo_main_red", "github_merge_notice", "github_notify", "github_routes", "github_watch", "github_work", "graph_sink", "incremental", "main_red", "once", "pr_lifecycle", "ready_work", "stale_blocker", "quipu_reactions", "quipu_scheduled_jobs", "reconcile", "recovery_migration", "scheduled_catalogue_adapter", "scheduled_expiry", "scheduled_event_sink", "scheduled_projection", "scheduled_receiver", "scheduled_sink_factory", "shuttle_process_port", "single_occurrence_projection", "slot_receiver", "state_key_migration", "wall_clock_schedule", "weekly_projection",
 ]
 
 [tool.pytest.ini_options]

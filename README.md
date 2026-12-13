@@ -52,6 +52,9 @@ the prior verdict. Use the [offline demo](docs/demos/terminal.md) to observe tha
 lifecycle before configuring a receiver. Adapter setup and actual event coverage
 must be verified separately.
 
+See [GitHub merge notices](docs/github-merge-notice.md) to show a short text
+notification on a PiPup-compatible display after a pull request merges.
+
 ## Wire it into your agent
 
 Run `chaski prime` (`--brief`, `--json`, `--static`, or `--section core`) before
