@@ -69,6 +69,10 @@ DEFAULT_KINDS = {
 THREAD_TYPES = {"GitHubIssue": "issue", "GitHubPullRequest": "pr", "GitHubDiscussion": "discussion"}
 ENTITY_TYPES = set(THREAD_TYPES) | {"GitHubComment", "GitHubReview"}
 ACTIVITY = re.compile(r"^github\.activity\.[0-9a-f]{8,64}$")
+# One item per issue (issue_inbox delivery: alertmanager). Every qualifying
+# activity on the issue maps to it, so the item, its event id and the alert
+# raised for it are the same however many openings, replays or comments arrive.
+ISSUE = re.compile(r"^github\.issue\.[1-9][0-9]{0,9}$")
 TOPIC = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ROUTES = ("push", "digest")
 
@@ -97,6 +101,7 @@ class Config:
     first_line: list[str] | None
     administrator: str | None
     raw: dict
+    issue_items: bool = False
 
     def route_for(self, actor: str | None) -> str:
         """Crew and bots get the digest. Anyone else, including an actor the
@@ -158,7 +163,7 @@ def parse_config(doc) -> Config:
     max_age = doc.get("max_age_minutes", 180)
     if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= 10080:
         raise ConfigError("max_age_minutes must be an integer in [1, 10080]")
-    admin = None
+    admin, issue_items = None, False
     if "issue_inbox" in doc:
         inbox = doc["issue_inbox"]
         admin = inbox.get("administrator") if isinstance(inbox, dict) else None
@@ -166,6 +171,10 @@ def parse_config(doc) -> Config:
             raise ConfigError("issue_inbox.administrator must name the administrator agent")
         if doc.get("ntfy") is not None:
             raise ConfigError("use separate configurations for issue_inbox and ntfy")
+        delivery = inbox.get("delivery", "inbox")
+        if delivery not in ("inbox", "alertmanager"):
+            raise ConfigError("issue_inbox.delivery must be inbox or alertmanager")
+        issue_items = delivery == "alertmanager"
         kinds = [k for k in kinds if k in ("issues.opened", "issue_comment.created")]
     ntfy = {} if admin else _ntfy(doc)
     first = doc.get("first_line")
@@ -179,7 +188,7 @@ def parse_config(doc) -> Config:
                   kinds={k: DEFAULT_KINDS[k] for k in kinds}, max_age_s=max_age * 60.0,
                   window_days=max(1, -(-max_age // 1440)),
                   ledger=Path(ledger).expanduser() if isinstance(ledger, str) else None,
-                  administrator=admin, ntfy=ntfy, first_line=argv, raw=doc)
+                  administrator=admin, ntfy=ntfy, first_line=argv, raw=doc, issue_items=issue_items)
 
 
 # --------------------------------------------------------------------------- items
@@ -190,9 +199,17 @@ def item_key(repo: str, activity: str) -> str:
     return f"{PREFIX}:{repo}:{activity}"
 
 
+def issue_item_key(repo: str, number: int) -> str:
+    key = f"github.issue.{number}"
+    if not gr.REPO.match(repo) or type(number) is not int or not ISSUE.match(key):
+        raise ValueError("invalid issue item")
+    return f"{PREFIX}:{repo}:{key}"
+
+
 def parse_item(item: str) -> tuple[str, str]:
     parts = str(item).split(":")
-    if len(parts) != 3 or parts[0] != PREFIX or not gr.REPO.match(parts[1]) or not ACTIVITY.match(parts[2]):
+    if (len(parts) != 3 or parts[0] != PREFIX or not gr.REPO.match(parts[1])
+            or not (ACTIVITY.match(parts[2]) or ISSUE.match(parts[2]))):
         raise ValueError(f"not a notify item: {item!r}")
     return parts[1], parts[2]
 
@@ -252,12 +269,17 @@ def candidates(cfg: Config, repo: str, rows: list[dict], now: float) -> dict[str
     from replaying weeks of history to a phone: anything older than
     max_age_minutes is no candidate at all."""
     out = {}
-    for row in rows:
+    # Oldest first, so a per-issue item keeps its FIRST activity (normally the
+    # opening) and a later comment cannot change what the item says.
+    for row in sorted(rows, key=lambda r: (r.get("ts") is None, r.get("ts") or 0)):
         if row.get("ts") is None or now - row["ts"] > cfg.max_age_s:
             continue
         notice = notice_for(cfg, repo, row)
         if notice is not None and (not cfg.administrator or issue_target(notice)):
-            out[item_key(repo, notice["activity"])] = notice
+            if cfg.issue_items:
+                out.setdefault(issue_item_key(repo, notice["number"]), notice)
+            else:
+                out[item_key(repo, notice["activity"])] = notice
     return out
 
 
@@ -320,8 +342,10 @@ class Adapter(ActivityAdapter):
                 continue  # aged out or no longer notifiable: chaski untracks it
             eid = event_id(item)
             request = {"schema": SCHEMA, "event_id": eid, "item": item, **notice}
+            # Per-issue items name the administrator as recipient; the
+            # Alertmanager sink turns that into the alert's keeper label.
             records.append({"item": item, "verdict": gr.READY, "event_id": eid, "work_kind": "notify",
-                            "assignee": None,
+                            "assignee": self.cfg.administrator if self.cfg.issue_items else None,
                             "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))})
             next_checks[item] = None
         return {"version": 1, "scope": list(items), "records": records, "next_checks": next_checks}

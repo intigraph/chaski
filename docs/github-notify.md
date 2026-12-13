@@ -137,3 +137,35 @@ After deployment, open an issue in a configured sandbox. Check that exactly
 one durable administrator pointer arrives within five minutes with the
 repository, number, author, title and link. Replay the opening and add an
 outside comment. The inbox should still contain one pointer for that issue.
+
+### Delivering the issue inbox through Alertmanager
+
+When the chaski host has no inbox tooling, set `issue_inbox.delivery:
+alertmanager` and give the emitter an `alertmanager` sink in place of the
+command sink. The deployment's existing alert route then delivers the
+pointer, so no `gh` or `st` runs on the chaski host.
+
+- Items are keyed per issue (`github-notify:<owner/name>:github.issue.<n>`).
+  The opening, a replay and any later outside comment share one item, one
+  event id and one alert. The item keeps its first activity.
+- Each record names `issue_inbox.administrator` as recipient. The sink turns
+  that into the alert's `keeper` label.
+- The sink's `summary` can use `evidence_<field>` for the request fields,
+  for example:
+
+```yaml
+    sink:
+      graph: { ... }
+      alertmanager:
+        url: http://alertmanager.example:9093
+        alertname: GitHubIssueOpened
+        severity: warning      # an info route may be silenced
+        ttl_s: 420             # resolve before the escalation timer pages a second tier
+        labels: {component: github-issue}
+        summary: "GitHub {evidence_label} on {evidence_repo}#{evidence_number} by @{evidence_actor}: {evidence_url}"
+```
+
+The title is not in the pointer: ingress does not carry it, and this path
+makes no GitHub call. The link is the payload. Route the alert on its own
+matcher with `group_by` that includes `item`, so a second issue is not held
+behind the first group's `group_interval`.
