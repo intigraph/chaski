@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/intigraph/chaski/compare/v0.19.0...v0.20.0) (2026-12-13)
+
+
+### Features
+
+* **github:** show rate-limited merge notices on a configured display ([#152](https://github.com/intigraph/chaski/issues/152)) ([07c6f97](https://github.com/intigraph/chaski/commit/07c6f976a7d509a91da5ee387149bb1c645f2231))
+
 ## [0.19.0](https://github.com/intigraph/chaski/compare/v0.18.0...v0.19.0) (2026-12-13)
 
 
