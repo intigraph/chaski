@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.17.2](https://github.com/intigraph/chaski/compare/v0.17.1...v0.17.2) (2026-12-13)
+
+
+### Bug Fixes
+
+* **reconcile:** bound retries after a multi-item request cap refusal ([b320364](https://github.com/intigraph/chaski/commit/b32036430b282129dbba043d487428f25ea4499c))
+* **reconcile:** bound the retry to the refused evaluation prefix ([afd4c89](https://github.com/intigraph/chaski/commit/afd4c89439c85c1db541fd5236ccaf9e3852337e))
+* **reconcile:** limit growth after an unusually cheap probe ([d01b91d](https://github.com/intigraph/chaski/commit/d01b91de93412448a285f5d667ae8cbd19c645f8))
+
 ## [0.17.1](https://github.com/intigraph/chaski/compare/v0.17.0...v0.17.1) (2026-12-12)
 
 
