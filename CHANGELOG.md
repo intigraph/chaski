@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/intigraph/chaski/compare/v0.18.0...v0.19.0) (2026-12-13)
+
+
+### Features
+
+* **emitter:** separate daily directive backlog from observed lapses ([#150](https://github.com/intigraph/chaski/issues/150)) ([2b372a9](https://github.com/intigraph/chaski/commit/2b372a94c6f2410bf5c600a84c7a9627df304bdb))
+
 ## [0.18.0](https://github.com/intigraph/chaski/compare/v0.17.2...v0.18.0) (2026-12-13)
 
 
