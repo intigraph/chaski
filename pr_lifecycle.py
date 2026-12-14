@@ -637,10 +637,10 @@ _DETAIL = """
 def _context(c: dict) -> dict:
     if c.get("__typename") == "CheckRun":
         state = c.get("conclusion") if c.get("status") == "COMPLETED" else "PENDING"
-        return {"kind": "CheckRun", "name": c.get("name"), "state": state or "PENDING", "required": bool(c.get("isRequired")),
-                "at": c.get("startedAt")}
-    return {"kind": "StatusContext", "name": c.get("context"), "state": c.get("state") or "PENDING", "required": bool(c.get("isRequired")),
-            "at": c.get("createdAt")}
+        return {"kind": "CheckRun", "name": c.get("name"), "state": state or "PENDING",
+                "required": bool(c.get("isRequired")), "at": c.get("startedAt")}
+    return {"kind": "StatusContext", "name": c.get("context"), "state": c.get("state") or "PENDING",
+            "required": bool(c.get("isRequired")), "at": c.get("createdAt")}
 
 
 def latest_per_name(contexts: list[dict]) -> list[dict]:
