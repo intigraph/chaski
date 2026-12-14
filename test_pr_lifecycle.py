@@ -132,6 +132,18 @@ def test_unknown_never_emits():
     assert jobs(truncated) == [("auto-merge", "review-satisfied")]
 
 
+@pytest.mark.parametrize("required_status", [True, False])
+def test_same_name_status_and_check_run_are_independent(required_status):
+    status = {"__typename": "StatusContext", "context": "build", "state": "ERROR",
+              "isRequired": required_status, "createdAt": "2026-11-27T06:00:00Z"}
+    run = {"__typename": "CheckRun", "name": "build", "status": "COMPLETED",
+           "conclusion": "SUCCESS", "isRequired": True, "startedAt": "2026-11-27T06:05:00Z"}
+    for nodes in ([status, run], [run, status]):
+        checks = pl.latest_per_name([pl._context(c) for c in nodes])
+        assert jobs(pr(checks=checks)) == ([("task", "ci-red")] if required_status
+                                           else [("review", "new-head-unreviewed")])
+
+
 def test_cancelled_superseded_runs_do_not_turn_a_green_head_red():
     contexts = pl.latest_per_name([
         {"name": "Release correctness", "state": "CANCELLED", "required": True, "at": "2026-11-27T06:00:00Z"},

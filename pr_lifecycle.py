@@ -637,22 +637,23 @@ _DETAIL = """
 def _context(c: dict) -> dict:
     if c.get("__typename") == "CheckRun":
         state = c.get("conclusion") if c.get("status") == "COMPLETED" else "PENDING"
-        return {"name": c.get("name"), "state": state or "PENDING", "required": bool(c.get("isRequired")),
+        return {"kind": "CheckRun", "name": c.get("name"), "state": state or "PENDING", "required": bool(c.get("isRequired")),
                 "at": c.get("startedAt")}
-    return {"name": c.get("context"), "state": c.get("state") or "PENDING", "required": bool(c.get("isRequired")),
+    return {"kind": "StatusContext", "name": c.get("context"), "state": c.get("state") or "PENDING", "required": bool(c.get("isRequired")),
             "at": c.get("createdAt")}
 
 
 def latest_per_name(contexts: list[dict]) -> list[dict]:
     """The newest run of each check name, as the GitHub checks view shows it: a
     re-run or superseded run must not leave an old CANCELLED or FAILURE behind.
-    A run not yet started counts as the newest. Requiredness sticks to the name."""
-    best: dict[str, dict] = {}
+    A run not yet started counts as the newest. A status and a
+    check run with the same name are independent required checks."""
+    best: dict[tuple[str, str], dict] = {}
     for c in contexts:
-        name = c.get("name") or ""
-        prior = best.get(name)
+        key = (c.get("kind") or "", c.get("name") or "")
+        prior = best.get(key)
         if prior is None or (c.get("at") or "9999") >= (prior.get("at") or "9999"):
-            best[name] = {**c, "required": c.get("required") or bool(prior and prior.get("required"))}
+            best[key] = {**c, "required": c.get("required") or bool(prior and prior.get("required"))}
         elif c.get("required"):
             prior["required"] = True
     return list(best.values())
