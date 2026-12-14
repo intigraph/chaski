@@ -324,3 +324,56 @@ use a conditional GET transport in front of gh that scopes cached output
 to the credential and exact arguments and only reuses it on HTTP 304.
 The helper always makes plain single-page API requests through that
 transport. It does not persist PR data or credentials.
+
+### Investigate alerts (opt-in)
+
+Keep this rule disabled until the protected poller export and the alert-aware
+drain have been verified together. Use the ready-work connection settings
+with the ordinary work board. A sample emitter for a one-minute poll is
+
+```yaml
+  - label: investigate-alert
+    schedule: PT1M
+    owner: example
+    command: [chaski-investigate-alert, --config, /etc/chaski/pr-lifecycle.yaml,
+              --generation, /run/chaski/alerts.json, --max-age-s, "60", --emitter]
+    key: item
+    event: investigate_alert
+    from: WAIT
+    to: READY
+    baseline_emits: true
+    timeout_s: 60
+    sink:
+      jsonl:
+        path: /var/lib/chaski/investigate-alert.jsonl
+        project: action
+```
+
+The input file must be atomically replaced by the trusted poller and
+protected against worker writes. Set the age limit to one poll interval.
+The JSON object contains the exact board `graph`, integer Unix nanoseconds
+`observed_ns`, a boolean `complete` and up to 512 `alerts`. Only mark a
+generation complete after matching bridge and Alertmanager observations
+by exact fingerprint and onset. Each row follows this example
+
+```json
+{"kind":"bridge","fingerprint":"abc","startsAt":"2026-01-01T00:00:00.12Z",
+ "ack_window_s":60,"sre_action":"investigate","active":true,"suppressed":false,
+ "firing":true,"ack_state":"known","acked":false,"adopted":false,"test":false,
+ "canary":false,"item":"work-1","keeper":"db"}
+```
+
+The poller supplies the existing tracked item or null for unbound
+episodes. The adapter checks that the open item is assigned to the
+keeper. It emits only when the observation is strictly past the window
+from onset. The event ID hashes the condition and compact JSON tuple
+of kind, fingerprint and canonical UTC onset. Board edits and repeat
+polls preserve the ID. Omit `--emitter` for action JSONL.
+
+Treat the action as a hint. The shared lifecycle drain must revalidate
+the protected observation and owner at admission and dequeue, deduplicate
+by event ID across queued, live and completed jobs, and retain Chaski
+requester provenance. The triage job reads the runbook, measures and
+reports the cause on the bound item. It must never acknowledge, silence
+or edit alert rules. Disable the rule and hold pending admissions and
+dequeues on rollback. Preserve the event ledger.
