@@ -21,7 +21,7 @@ TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 def onset(value):
     """Keep Alertmanager precision even for episodes less than a microsecond apart."""
-    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z", value)
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z", value, flags=re.ASCII)
     if not match:
         raise ValueError("expected UTC onset")
     base, fraction = match.groups()

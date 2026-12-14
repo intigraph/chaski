@@ -1,9 +1,12 @@
 import hashlib
 import json
+import sys
 import time
+from contextlib import closing
 
 import pytest
 
+import emitter as em
 import investigate_alert as alert
 from ready_work import Config
 
@@ -22,6 +25,11 @@ def snapshot(**changes):
 
 def emit(generation):
     return alert.records(CFG, generation, 60, lambda: NOW)
+
+
+def test_onset_rejects_non_ascii_fraction():
+    with pytest.raises(ValueError, match="expected UTC onset"):
+        alert.onset("2026-01-01T00:00:00.١٢Z")
 
 
 def test_episode_key(monkeypatch):
@@ -82,3 +90,32 @@ def test_emitter(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(alert, "read", lambda *args: [])
     assert alert.main(args) == 1
     assert not capsys.readouterr().out
+
+
+def test_two_polls_write_one_triage_action(tmp_path):
+    board = tmp_path / "board.json"
+    config = tmp_path / "config"
+    config.write_text(json.dumps(dict(
+        quipu=CFG.quipu, graph=CFG.graph, focus_epics=[],
+        sd=[sys.executable, "-c", "import sys; print(open(sys.argv[1]).read())", str(board)],
+    )))
+    generation = tmp_path / "generation"
+    command = [sys.executable, "-m", "investigate_alert", "--config", str(config),
+               "--generation", str(generation), "--max-age-s", "60", "--emitter"]
+    rule = em.Emitter(label="investigate-alert", command=command, interval_s=60, owner="example",
+                      event="investigate_alert", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    sink = em.JsonlSink(tmp_path / "actions.jsonl", project="action")
+    with closing(em.connect(tmp_path / "state.db")) as conn:
+        for revision, fraction in enumerate(("120000000", "12"), 1):
+            board.write_text(json.dumps(dict(ok=True, graph=CFG.graph, data=[OWNER | dict(revision=revision)])))
+            poll = snapshot(startsAt=f"2020-01-01T00:00:00.{fraction}Z")
+            generation.write_text(json.dumps(poll | dict(observed_ns=time.time_ns())))
+            record, = em.run_adapter(rule)
+            if revision == 1:
+                first = record["action"]
+            assert record["action"]["revision"] == revision
+            events = em.observe(conn, rule, [record], revision * 60)
+            assert len(events) == (1 if revision == 1 else 0)
+            em.deliver_pending(conn, sink, now=revision * 60, emitter=rule.label)
+    assert first["job"] == "triage"
+    assert [json.loads(line) for line in sink.path.read_text().splitlines()] == [first]
