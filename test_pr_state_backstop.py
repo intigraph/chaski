@@ -1,0 +1,308 @@
+"""PR state backstop: one class and one action per open PR, capped and deduplicated."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+
+import pytest
+
+import pr_lifecycle as pl
+import pr_state_backstop as bs
+
+H1, H2 = "a" * 40, "b" * 40
+NOW = dt.datetime(2026, 12, 16, 18, 0, tzinfo=dt.UTC)
+RECENT, OLD = "2026-12-16T12:00:00Z", "2026-12-10T12:00:00Z"
+CFG = pl.Config(repos=("intigraph/quipu",), verdict_logins=frozenset({"scbrown"}), item_prefixes=("demo",))
+FJ = pl.Config(repos=("stiwi/infra",), forge="forgejo", forgejo_url="https://forge.example",
+               trusted_logins=frozenset({"author"}), verdict_logins=frozenset({"crew"}),
+               item_prefixes=("demo",))
+ON = bs.Settings(enabled=True)
+GREEN = [{"name": "Build", "state": "SUCCESS", "required": True}]
+RED = [{"name": "Build", "state": "FAILURE", "required": True}]
+PENDING = [{"name": "Build", "state": "PENDING", "required": True}]
+
+
+def pr(**kw):
+    base = {"repo": "intigraph/quipu", "number": 7, "draft": False, "author": "scbrown",
+            "author_association": "OWNER", "author_is_bot": False, "head_ref": "wt/feature",
+            "head_ref_oid": H1, "head": H1, "title": "fix(x): y", "body": "Bead: demo-ab1\n",
+            "labels": [], "labels_complete": True, "checks": GREEN, "checks_complete": True,
+            "reviews": [], "reviews_complete": True, "comments": [], "comments_complete": True,
+            "workflow_change": False, "mergeable": "MERGEABLE", "merge_state": "CLEAN",
+            "auto_merge": False, "last_commit_at": RECENT}
+    base.update(kw)
+    return base
+
+
+def approve(head=H1):
+    return [{"author": "scbrown", "at": RECENT, "body": f"APPROVE at head {head}"}]
+
+
+def cls(p, cfg=CFG, settings=ON):
+    row = bs.classify(cfg, settings, p, NOW)
+    return row["class"], row["action"]
+
+
+@pytest.mark.parametrize("p,expected", [
+    (pr(checks=RED), ("ci-red", "fix")),
+    (pr(mergeable="CONFLICTING", merge_state="DIRTY"), ("conflict-or-behind", "rebase")),
+    (pr(merge_state="BEHIND"), ("conflict-or-behind", "rebase")),
+    (pr(comments=approve()), ("unarmed", "arm")),
+    (pr(review_mode="none"), ("unarmed", "arm")),
+    (pr(), ("unreviewed", "review")),
+    (pr(draft=True, checks=RED), ("draft-or-stale", "finish-or-close")),
+    (pr(checks=PENDING, last_commit_at=OLD), ("draft-or-stale", "finish-or-close")),
+])
+def test_one_class_per_state(p, expected):
+    assert cls(p) == expected
+
+
+@pytest.mark.parametrize("p,expected", [
+    (pr(comments=approve(), auto_merge=True), "armed"),
+    (pr(checks=PENDING), "pending"),
+    (pr(checks=None), "unknown"),
+    (pr(reviews_complete=False), "unknown"),
+    (pr(head="nothex"), "unknown"),
+    (pr(head_ref_oid=H2), "unknown"),
+    (pr(comments=[{"author": "scbrown", "at": RECENT, "body": f"REQUEST CHANGES at head {H1}"}]),
+     "changes-requested"),
+    (pr(author="drive-by", author_association="NONE"), "not-judged"),
+    (pr(author="renovate[bot]"), "not-judged"),
+    (pr(merge_queue="QUEUED"), "queued"),
+    # Unreadable mergeability is not a conflict.
+    (pr(mergeable="UNKNOWN", merge_state="UNKNOWN"), "unreviewed"),
+])
+def test_no_action_states(p, expected):
+    assert cls(p)[0] == expected
+    assert bs.classify(CFG, ON, p, NOW)["job"] is None or expected == "unreviewed"
+
+
+@pytest.mark.parametrize("p,settings,holder", [
+    (pr(labels=["hold"], checks=RED), ON, "label:hold"),
+    (pr(labels=["needs-stiwi"]), ON, "label:needs-stiwi"),
+    (pr(labels_complete=False), ON, "labels-unreadable"),
+    (pr(), bs.Settings(enabled=True, held_prs={"intigraph/quipu#7": "stiwi"}), "stiwi"),
+    (pr(draft=True), bs.Settings(enabled=True, held_items={"demo-ab1": "lead"}), "lead"),
+])
+def test_held_prs_name_their_holder(p, settings, holder):
+    row = bs.classify(CFG, settings, p, NOW)
+    assert (row["class"], row["action"], row["held_by"], row["job"]) == ("held", "none", holder, None)
+
+
+def test_item_prefers_bead_line_then_branch():
+    assert bs.item_of(CFG, pr()) == "demo-ab1"
+    assert bs.item_of(CFG, pr(body="", head_ref="wt/demo-cd2.3-x")) == "demo-cd2.3"
+    assert bs.item_of(CFG, pr(body="", title="t")) is None
+
+
+def test_arm_lane_per_forge_and_diff_bound():
+    settings = bs.Settings(enabled=True, diff_bound_repos=frozenset({"intigraph/quipu"}))
+    gh = bs.action_of(settings, bs.classify(CFG, settings, pr(comments=approve()), NOW), NOW, "tick")
+    assert (gh["job"], gh["lane"], gh["diff_bound"]) == ("arm", "pr-risk-arm", True)
+    fj = bs.classify(FJ, settings, pr(repo="stiwi/infra", forge="forgejo", author="author",
+                                     author_association=None, review_mode="none", mergeable=True), NOW)
+    action = bs.action_of(settings, fj, NOW, "tick")
+    assert (action["lane"], action["diff_bound"], action["forge"]) == ("pr-risk-merge", False, "forgejo")
+    assert action["event_id"] != bs.event_id({**fj, "forge": "github"})
+
+
+def test_forgejo_unmergeable_is_conflict():
+    p = pr(repo="stiwi/infra", forge="forgejo", author="author", author_association=None, mergeable=False)
+    assert cls(p, FJ) == ("conflict-or-behind", "rebase")
+
+
+def rows(*prs):
+    return [bs.classify(CFG, ON, p, NOW) for p in prs]
+
+
+def test_caps_and_dedupe():
+    many = rows(*(pr(number=n, checks=RED, body=f"Bead: demo-x{n}") for n in range(1, 6)))
+    verdicts = bs.admit(ON, many, (set(), set()), [], NOW, one_shot=False)
+    assert list(verdicts.values()) == ["admit", "admit", "capped", "capped", "capped"]
+    # Hourly cap counts earlier tick dispatches, not the one-shot backlog.
+    ledger = [{"event_id": f"e{i}", "observed_at": "2026-12-16T17:30:00Z", "mode": "tick"} for i in range(5)]
+    ledger.append({"event_id": "b", "observed_at": "2026-12-16T17:30:00Z", "mode": "backlog"})
+    ledger.append({"event_id": "old", "observed_at": "2026-12-16T16:30:00Z", "mode": "tick"})
+    assert list(bs.admit(ON, many, (set(), set()), ledger, NOW, one_shot=False).values()).count("admit") == 1
+    assert set(bs.admit(ON, many, (set(), set()), ledger, NOW, one_shot=True).values()) == {"admit"}
+    first = bs.event_id(many[0])
+    live = ({("intigraph/quipu", 2)}, {"demo-x3"})
+    out = bs.admit(ON, many, live, [{"event_id": first, "observed_at": RECENT}], NOW, one_shot=True)
+    assert list(out.values()) == ["deduped-ledger", "deduped-live", "deduped-live", "admit", "admit"]
+
+
+def test_new_head_is_a_new_event():
+    a, b = rows(pr(checks=RED), pr(checks=RED, head=H2, head_ref_oid=H2))
+    assert bs.event_id(a) != bs.event_id(b)
+    assert bs.event_id(a) == bs.event_id(rows(pr(checks=RED))[0])
+
+
+@pytest.mark.parametrize("text", ["{", '{"a": 1}', '[1]', '[{"repo": 3}]', '[{"pr": "7"}]'])
+def test_unreadable_job_list_fails_closed(tmp_path, text):
+    path = tmp_path / "jobs.json"
+    path.write_text(text)
+    with pytest.raises(bs.Unreadable):
+        bs.read_jobs(path)
+    with pytest.raises(bs.Unreadable):
+        bs.read_jobs(tmp_path / "missing.json")
+
+
+@pytest.mark.parametrize("text", ["not json\n", '{"event_id": 1, "observed_at": "x"}\n', "[]\n"])
+def test_unreadable_ledger_fails_closed(text):
+    with pytest.raises(bs.Unreadable):
+        bs.read_ledger(io.StringIO(text))
+    with pytest.raises(bs.Unreadable):
+        bs.admit(ON, rows(pr(checks=RED)), (set(), set()),
+                 [{"event_id": "x", "observed_at": "yesterday"}], NOW, one_shot=False)
+
+
+def args(**kw):
+    base = dict(backlog=False, execute=False, emitter=True, jobs=None, ledger=None)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def judged(*prs):
+    return [(CFG, p) for p in prs]
+
+
+def test_tick_disabled_emits_nothing_and_needs_no_inputs():
+    out = io.StringIO()
+    assert bs.run(bs.Settings(), judged(pr(checks=RED)), args(), NOW, out) == 0
+    assert json.loads(out.getvalue()) == []
+
+
+def test_tick_without_jobs_or_ledger_fails_closed(tmp_path):
+    with pytest.raises(bs.Unreadable):
+        bs.run(ON, judged(pr(checks=RED)), args(ledger=str(tmp_path / "l")), NOW, io.StringIO())
+
+
+def test_tick_emits_capped_records(tmp_path):
+    (tmp_path / "jobs.json").write_text("[]")
+    out = io.StringIO()
+    prs = [pr(number=n, checks=RED, body=f"Bead: demo-x{n}") for n in range(1, 4)] + [pr(number=9, checks=PENDING)]
+    assert bs.run(ON, judged(*prs), args(jobs=str(tmp_path / "jobs.json"), ledger=str(tmp_path / "l")),
+                  NOW, out) == 0
+    records = json.loads(out.getvalue())
+    assert [r["action"]["pr"] for r in records] == [1, 2]
+    a = records[0]["action"]
+    assert (a["condition"], a["class"], a["job"], a["action"], a["item"], a["mode"]) == \
+        ("pr_state_backstop", "ci-red", "task", "fix", "demo-x1", "tick")
+    assert records[0]["item"] == f"github:intigraph/quipu#1@{H1}:ci-red"
+
+
+def census(out):
+    lines = out.getvalue().splitlines()
+    assert lines[0].split("\t") == list(bs.CENSUS)
+    return [line.split("\t") for line in lines[1:]]
+
+
+BACKLOG = [pr(number=1, checks=RED), pr(number=2, labels=["hold"]), pr(number=3, draft=True, body=""),
+           pr(number=4, checks=PENDING),
+           pr(repo="stiwi/infra", forge="forgejo", number=5, author="author", author_association=None,
+              mergeable=False, body="Bead: demo-fj1")]
+
+
+def backlog_judged():
+    return [(FJ if p.get("forge") == "forgejo" else CFG, p) for p in BACKLOG]
+
+
+def test_backlog_dry_run_writes_nothing(tmp_path):
+    out = io.StringIO()
+    assert bs.run(bs.Settings(), backlog_judged(), args(backlog=True, emitter=False), NOW, out) == 0
+    assert census(out) == [
+        ["forgejo:stiwi/infra", "5", "conflict-or-behind", "rebase", "demo-fj1", "-", "dry-run"],
+        ["intigraph/quipu", "1", "ci-red", "fix", "demo-ab1", "-", "dry-run"],
+        ["intigraph/quipu", "2", "held", "none", "demo-ab1", "label:hold", "none"],
+        ["intigraph/quipu", "3", "draft-or-stale", "finish-or-close", "-", "-", "dry-run"],
+        ["intigraph/quipu", "4", "pending", "none", "demo-ab1", "-", "none"],
+    ]
+    assert not list(tmp_path.iterdir())
+
+
+def test_backlog_execute_appends_once_and_lifts_caps(tmp_path):
+    jobs, ledger = tmp_path / "jobs.json", tmp_path / "ledger.jsonl"
+    jobs.write_text(json.dumps([{"repo": "intigraph/quipu", "pr": 3, "item": None}]))
+    a = args(backlog=True, execute=True, emitter=False, jobs=str(jobs), ledger=str(ledger))
+    settings = bs.Settings(enabled=True, per_tick=1, per_hour=1)
+    out = io.StringIO()
+    assert bs.run(settings, backlog_judged(), a, NOW, out) == 0
+    dispatch = {(r[0], r[1]): r[6] for r in census(out)}
+    assert dispatch[("intigraph/quipu", "1")] == "queued"
+    assert dispatch[("forgejo:stiwi/infra", "5")] == "queued"
+    assert dispatch[("intigraph/quipu", "3")] == "deduped-live"
+    lines = [json.loads(line) for line in ledger.read_text().splitlines()]
+    assert sorted(line["pr"] for line in lines) == [1, 5]
+    assert {line["mode"] for line in lines} == {"backlog"}
+    out = io.StringIO()
+    assert bs.run(settings, backlog_judged(), a, NOW, out) == 0
+    assert {r[6] for r in census(out) if r[1] in ("1", "5")} == {"deduped-ledger"}
+    assert len(ledger.read_text().splitlines()) == 2
+
+
+def test_backlog_execute_refuses_when_disabled(tmp_path):
+    a = args(backlog=True, execute=True, emitter=False, jobs=str(tmp_path / "j"), ledger=str(tmp_path / "l"))
+    assert bs.run(bs.Settings(), backlog_judged(), a, NOW, io.StringIO()) == 2
+    assert not (tmp_path / "l").exists()
+
+
+def test_cli_fixture_and_fail_closed(tmp_path, capsys):
+    settings = tmp_path / "s.yaml"
+    settings.write_text("enabled: true\nper_tick: 2\nheld_labels: [hold]\n")
+    gh = tmp_path / "gh.yaml"
+    gh.write_text("repos: [intigraph/quipu]\nverdict_logins: [scbrown]\nitem_prefixes: [demo]\n")
+    fixture = tmp_path / "prs.json"
+    fixture.write_text(json.dumps([pr(checks=RED)]))
+    base = ["--settings", str(settings), "--config", str(gh), "--fixture", str(fixture)]
+    assert bs.main(base + ["--backlog"]) == 0
+    assert "\tci-red\tfix\t" in capsys.readouterr().out
+    assert bs.main(base + ["--emitter", "--jobs", str(tmp_path / "missing"), "--ledger", str(tmp_path / "l")]) == 1
+    assert capsys.readouterr().out == ""
+    settings.write_text("enabled: yes please\n")
+    assert bs.main(base + ["--backlog"]) == 1
+    settings.write_text("surprise: 1\n")
+    assert bs.main(base + ["--backlog"]) == 1
+    with pytest.raises(SystemExit):
+        bs.main(base + ["--execute"])
+
+
+def forgejo_get(draft=False, mergeable=True, date=OLD):
+    detail = {"number": 5, "state": "open", "merged": False, "draft": draft, "mergeable": mergeable,
+              "head": {"sha": H1, "ref": "wt/demo-fj1"}, "title": "t", "body": "",
+              "user": {"login": "author"}}
+    calls = []
+
+    def get(cfg, path):
+        calls.append(path)
+        if "page=" in path:
+            if "page=1" not in path:
+                return []
+            if path.split("?")[0].endswith("/pulls"):
+                return [dict(detail)]
+            if "/statuses/" in path:
+                return [{"id": 1, "context": "ci", "status": "success"}]
+            return []
+        if "/git/commits/" in path:
+            return {"sha": H1, "commit": {"committer": {"date": date}}}
+        return dict(detail)
+    return get, calls
+
+
+def test_forgejo_reader_keeps_drafts_without_details():
+    get, calls = forgejo_get(draft=True)
+    p, = bs.forgejo_prs(FJ, get)
+    assert (p["forge"], p["draft"]) == ("forgejo", True)
+    assert not any("/reviews" in c or "/git/commits/" in c for c in calls)
+    assert cls(p, FJ) == ("draft-or-stale", "finish-or-close")
+    # The lifecycle reader still skips drafts.
+    assert pl.forgejo_prs(FJ, forgejo_get(draft=True)[0]) == []
+
+
+def test_forgejo_reader_reads_mergeable_and_commit_date():
+    p, = bs.forgejo_prs(FJ, forgejo_get(mergeable=False)[0])
+    assert (p["mergeable"], p["last_commit_at"]) == (False, OLD)
+    assert cls(p, FJ) == ("conflict-or-behind", "rebase")
+    p, = bs.forgejo_prs(FJ, forgejo_get()[0])
+    assert cls({**p, "review_mode": None}, FJ) == ("unreviewed", "review")
