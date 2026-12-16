@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 import json
 from types import SimpleNamespace
 
@@ -17,7 +18,8 @@ def fake(monkeypatch, quota, *answers):
     def run(args, **kwargs):
         assert args[:2] == ["gh", "api"] and len(args) == 3
         if args[2] == "rate_limit":
-            data = {"resources": {"core": {"remaining": quota}}}
+            remaining = next(quota) if isinstance(quota, Iterator) else quota
+            data = {"resources": {"core": {"remaining": remaining}}}
         else:
             calls.append(args[2])
             data = next(replies)
@@ -64,3 +66,20 @@ def test_supplemental_limit_keeps_drain_share(monkeypatch):
     assert not tick.requires_review(ACTION)
     assert not tick.requires_review(dict(ACTION, forge="forgejo"))
     assert calls == [ENDPOINT] and tick.remaining == 1
+
+
+def test_shared_quota_reaches_floor_mid_probe_then_recovers_next_tick(monkeypatch):
+    head = {"head": {"sha": ACTION["head"]}}
+    files = [{"filename": ".github/workflows/test.yml"}]
+    balances = iter([1200, 1000, 5000, 4999, 4998])
+    calls = fake(monkeypatch, balances, head, head, files, head)
+
+    tick = pr_rest.TickBudget(200, 1000)
+    assert not tick.requires_review(ACTION)
+    assert not tick.requires_review(dict(ACTION, pr=2))
+    assert calls == [ENDPOINT]
+    assert tick.drain_args() == ["--github-rest-budget", "0", "1000"]
+
+    retry = pr_rest.TickBudget(200, 1000)
+    assert retry.requires_review(ACTION)
+    assert calls == [ENDPOINT, ENDPOINT, ENDPOINT + "/files?per_page=100&page=1", ENDPOINT]
