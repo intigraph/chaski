@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import sqlite3
 import time
 import urllib.parse
 
@@ -724,6 +725,66 @@ def bind_stream_source(conn, identity, expected_cursor):
         conn.execute('COMMIT')
     except BaseException:
         conn.execute('ROLLBACK')
+        raise
+
+
+def observe_change_head(quipu, identity=None):
+    """The committed head watermark, read as the reconcile pin reads it.
+
+    The tail request returns no history at or before the head, so nothing is
+    replayed. A response that names a different source is refused.
+    """
+    out = quipu._request("GET", "/changes?since=9223372036854775807"
+                                "&capture=old_and_new_values&limit=1")
+    if not isinstance(out, dict):
+        raise ProtocolError("invalid change head response")
+    watermark = out.get("watermark_tx")
+    if type(watermark) is not int or not 0 <= watermark <= 9223372036854775807:
+        raise ProtocolError("change head watermark missing")
+    if identity is not None and out.get("source") is not None:
+        if _source_identity(out["source"]) != _source_identity(identity):
+            raise ProtocolError("change store or epoch differs from the supplied identity")
+    return watermark
+
+
+def _statements(script):
+    pending = ''
+    for line in script.splitlines(keepends=True):
+        pending += line
+        if sqlite3.complete_statement(pending):
+            yield pending
+            pending = ''
+    if pending.strip():
+        raise ProtocolError('incomplete schema statement')
+
+
+def init_stream_inbox(conn, cursor, identity=None):
+    """Create a new inbox at ``cursor`` in ONE transaction; caller holds the leases.
+
+    Refuses any database that already has a table: there is no re-init and no
+    reset. No inbox, outbox or delivery row is written.
+    """
+    from emitter import SCHEMA as EMITTER_SCHEMA, upgrade_columns
+
+    source = _source_identity(identity) if identity is not None else None
+    if type(cursor) is not int or not 0 <= cursor <= 9223372036854775807:
+        raise ProtocolError('exact change cursor required')
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            raise ProtocolError('inbox already initialized; no re-init or reset')
+        # executescript would COMMIT first; run each statement in this transaction.
+        for statement in _statements(EMITTER_SCHEMA + SCHEMA + INBOX_PROJECTION):
+            conn.execute(statement)
+        upgrade_columns(conn)
+        conn.execute('INSERT INTO change_cursor VALUES (1,?)', (cursor,))
+        if source is not None:
+            conn.execute('CREATE TABLE change_source(store_id TEXT NOT NULL,log_epoch TEXT NOT NULL)')
+            conn.execute('INSERT INTO change_source VALUES (?,?)', source)
+        conn.execute('COMMIT')
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute('ROLLBACK')
         raise
 
 

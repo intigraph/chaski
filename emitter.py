@@ -246,6 +246,19 @@ def connect(path: Path | str) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), isolation_level=None)  # explicit transactions below
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    upgrade_columns(conn)
+    try:
+        verify_dispositions(conn)
+        verify_recovery_dispositions(conn)
+        verify_scheduled_dispositions(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def upgrade_columns(conn: sqlite3.Connection) -> None:
+    """Add later columns and indexes; safe inside the caller's transaction."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(verdicts)")}
     if "last_event" not in cols:  # a state file from before last_event existed
         conn.execute("ALTER TABLE verdicts ADD COLUMN last_event TEXT")
@@ -258,14 +271,6 @@ def connect(path: Path | str) -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS outbox_recovery_candidates ON outbox(emitter,item,created,event_id)"
                  " WHERE recovery_queued=0 AND delivered_at IS NOT NULL")
     conn.execute("CREATE INDEX IF NOT EXISTS verdict_recovery_candidates ON verdicts(emitter,recovery_at)")
-    try:
-        verify_dispositions(conn)
-        verify_recovery_dispositions(conn)
-        verify_scheduled_dispositions(conn)
-    except BaseException:
-        conn.close()
-        raise
-    return conn
 
 
 class _ScopedRecords(list):
