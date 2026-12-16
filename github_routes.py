@@ -132,7 +132,7 @@ DEFAULTS = {
     "required_checks": [],
     "approval_sources": ["verdict"],
     "merge": {"enabled": True, "spacing_minutes": 10, "lease_minutes": 75},
-    "triage": {"enabled": True},
+    "triage": {"enabled": True, "forgejo_url": None},
     "stale_prs": {"enabled": False, "approved_after_minutes": 120},
     "release": {"jobs": list(RELEASE_JOBS), "include_prereleases": False, "window_hours": 24},
     "release_assets": {"trigger_check_run": None, "backstop_minutes": 180},
@@ -158,6 +158,7 @@ class RepoConfig:
     approved_after_s: int = 7200
     asset_trigger: str | None = None
     asset_backstop_s: int = 10800
+    forgejo_url: str | None = None
 
 
 @dataclass
@@ -323,7 +324,12 @@ def _repo_config(name: str, d: dict) -> RepoConfig:
         raise ConfigError(f"{key}.release_assets.backstop_minutes must be shorter than release.window_hours")
     spacing = _int(d["merge"]["spacing_minutes"], f"{key}.merge.spacing_minutes", 0, 1440)
     lease = _int(d["merge"]["lease_minutes"], f"{key}.merge.lease_minutes", 1, 1440)
+    origin = d["triage"]["forgejo_url"]
+    if origin is not None and (not isinstance(origin, str) or not re.fullmatch(
+            r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", origin)):
+        raise ConfigError(f"{key}.triage.forgejo_url must be an HTTPS origin without credentials")
     return RepoConfig(
+        forgejo_url=origin,
         name=name, default_branch=branch, enabled_kinds=tuple(kinds),
         review_after_s=60 * _int(d["review_after_minutes"], f"{key}.review_after_minutes", 0, 10080),
         required_checks=tuple(checks), approval_sources=tuple(sources),
@@ -987,7 +993,8 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
                 per_name[k] = r
         red: dict[str, list[dict]] = {}
         for r in per_name.values():
-            if (r["etype"] == "GitHubWorkflowRun" and r["name"] in repo_cfg.required_checks
+            if (r["etype"] == "GitHubWorkflowRun" and r["kind"] == "workflow_run.completed"
+                    and r["name"] in repo_cfg.required_checks
                     and r["status"] == TERMINAL_RUN and r["conclusion"] in {"failure", "timed_out"}
                     and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])):
                 red.setdefault(r["sha"], []).append(r)

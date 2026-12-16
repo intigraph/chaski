@@ -98,8 +98,17 @@ def test_explicit_timeout_and_branch_prefix(tmp_path):
     assert json.loads(rec["evidence"])["facts"]["failed"][0]["conclusion"] == "timed_out"
 
 
-def test_replays_and_second_workflow_produce_one_pinned_task(tmp_path):
-    cfg = config(tmp_path)
+def test_replays_and_second_workflow_produce_one_pinned_task(tmp_path, monkeypatch):
+    cfg = config(tmp_path, triage={"forgejo_url": ORIGIN})
+    reads = []
+
+    def read(reader, path):
+        reads.append((reader.forgejo_url, path))
+        return {"number": 19, "merged": True, "merge_commit_sha": SHA, "state": "closed",
+                "title": "Release", "merged_at": "2026-12-01T11:59:00Z",
+                "base": {"ref": "main", "repo": {"full_name": REPO}}}
+
+    monkeypatch.setattr(gw.pl, "_forgejo_get", read)
     ledger = gw.Ledger(cfg.ledger)
     items, spawner = gw.make_ports(cfg)
     second = completion()
@@ -112,6 +121,8 @@ def test_replays_and_second_workflow_produce_one_pinned_task(tmp_path):
         calls = lines(tmp_path / "spawns.jsonl")
         assert len(calls) == 1 and calls[0]["argv"][-2:] == ["--head", SHA]
         req = lines(tmp_path / "items.jsonl")[0]["request"]
+        assert reads == [(ORIGIN, f"repos/{REPO}/commits/{SHA}/pull")]
+        assert req["facts"]["merge"]["url"] == f"{ORIGIN}/{REPO}/pulls/19"
         assert "Never automatically revert a revert" in gw.item_body(req)
         assert "Forgejo routing rules" in gw.item_body(req)
         assert "forgejo routing" in gw.item_title(req)
