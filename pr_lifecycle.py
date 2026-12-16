@@ -786,12 +786,14 @@ def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
     raise RuntimeError("Forgejo pagination bound reached; no events")
 
 
-def forgejo_prs(cfg: Config, get=_forgejo_get) -> list[dict]:
+def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> list[dict]:
     """Normalize Forgejo REST PRs to the shared judge's input contract.
 
     Forgejo has no GitHub authorAssociation: only explicit trusted/verdict
     logins count. No commit-chain proof is attempted, so approvals never carry
     across a changed head. Any failed detail read aborts the run before output.
+    keep_drafts returns trusted drafts too, without detail reads; the judge
+    still skips them.
     """
     out = []
     for repo in cfg.repos:
@@ -816,8 +818,11 @@ def forgejo_prs(cfg: Config, get=_forgejo_get) -> list[dict]:
                           "body": p.get("body") or "", "author": p["user"]["login"],
                           "author_is_bot": p["user"].get("type") == "bot",
                           "labels": [lb.get("name") for lb in p.get("labels") or []],
-                          "labels_complete": isinstance(p.get("labels", []), list)}
+                          "labels_complete": isinstance(p.get("labels", []), list),
+                          "mergeable": p.get("mergeable")}
             if skipped(cfg, normalized):
+                if keep_drafts and normalized["draft"] and not skipped(cfg, {**normalized, "draft": False}):
+                    out.append(normalized)
                 continue
             reviews = _forgejo_pages(cfg, path + "/reviews", get)
             comments = _forgejo_pages(cfg, f"{root}/issues/{number}/comments", get)

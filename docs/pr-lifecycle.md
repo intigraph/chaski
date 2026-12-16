@@ -377,3 +377,90 @@ requester provenance. The triage job reads the runbook, measures and
 reports the cause on the bound item. It must never acknowledge, silence
 or edit alert rules. Disable the rule and hold pending admissions and
 dequeues on rollback. Preserve the event ledger.
+
+### PR state backstop (opt-in)
+
+`chaski-pr-state-backstop` gives every open PR exactly one next action, so a
+red, conflicted, unarmed, unreviewed or abandoned PR does not wait for a person
+to notice it. It reads GitHub and Forgejo through the same readers as
+`chaski-pr-lifecycle`: pass one `--config` per forge (at most one each). Each
+PR gets one class. The first that applies wins:
+
+| class | state | job | action |
+|---|---|---|---|
+| `held` | a hold label (`hold_labels` or settings `held_labels`), unreadable labels, or a listed operator hold, desk item or lead ruling | none | report the holder |
+| `draft-or-stale` | draft | `task` | `finish-or-close` |
+| `ci-red` | a required check on the head failed | `task` | `fix` on that head |
+| `conflict-or-behind` | conflicted, or behind a base that must be current | `task` | `rebase` |
+| `unarmed` | green, approved (or review mode none), auto-merge off | `arm` | `arm` through pr-risk |
+| `unreviewed` | green, no verdict on the head | `review` | `review` |
+| `draft-or-stale` | no commit on the head for `stale_days` | `task` | `finish-or-close` |
+
+Everything else gets no action: `armed`, `pending`, `queued`,
+`changes-requested` (the lifecycle adapter recruits that fix), `not-judged`
+(bot, untrusted or release branches) and `unknown` (any unreadable fact).
+Unknown never acts. Unreadable mergeability is not a conflict.
+
+The item comes from a `Bead:` line in the PR body, then the title, branch and
+body. Arm actions carry `lane`: `pr-risk-arm` on GitHub (with `diff_bound`
+for the repositories in `diff_bound_repos`) and `pr-risk-merge` on Forgejo,
+which merges at complete green and never sets `merge_when_checks_succeed`.
+Forgejo reports no "behind base" state; only an unmergeable PR is
+`conflict-or-behind` there. A rebase job takes a branch checkpoint first and
+never force-pushes over another author's unpublished work.
+
+Settings live in their own file (`--settings`):
+
+```yaml
+enabled: false            # default; nothing is dispatched until true
+per_tick: 2               # actions admitted per tick
+per_hour: 6               # tick actions admitted per rolling hour
+stale_days: 3
+held_labels: [hold, needs-stiwi, desk]
+holds:
+  prs: {"intigraph/quipu#1654": operator}   # forgejo PRs: "forgejo:owner/name#N"
+  items: {example-1: lead}
+diff_bound_repos: [intigraph/quipu]
+```
+
+Admission: `--jobs` is a JSON list of live or queued jobs (`repo`, `pr`,
+`item`), and `--ledger` is the JSONL the drain reads. An action is skipped
+when its PR or item already has a job, or its event id is already in the
+ledger. The event id hashes the forge, repository, PR, head and class, so a
+new head re-arms. A missing or malformed job list or ledger admits nothing
+and exits non-zero.
+
+Tick mode (the default) is run by the emitter on the same schedule as the
+lifecycle adapter, so it adds no poller. With `--emitter` it prints READY
+records keyed by `forge:repo#pr@head:class`, and a JSONL sink projecting
+`action` appends them to the ledger.
+
+```yaml
+  - label: pr-state-backstop
+    schedule: PT2M
+    owner: example
+    command: [chaski-pr-state-backstop, --settings, /etc/chaski/pr-state-backstop.yaml,
+              --config, /etc/chaski/pr-lifecycle.yaml, --config, /etc/chaski/pr-lifecycle-forgejo.yaml,
+              --jobs, /run/chaski/live-jobs.json, --ledger, /var/lib/chaski/pr-state-backstop.jsonl,
+              --emitter]
+    key: item
+    event: pr_state_backstop
+    from: WAIT
+    to: READY
+    baseline_emits: true
+    timeout_s: 120
+    sink:
+      jsonl:
+        path: /var/lib/chaski/pr-state-backstop.jsonl
+        project: action
+```
+
+Backlog mode (`--backlog`) classifies every open PR once and prints a TSV
+census: `repo pr class action item held_by dispatch`. It is a dry run unless
+`--execute`, which needs `enabled: true`, takes an exclusive lock on the
+ledger and appends each admitted action with `mode: backlog`. This explicit
+one-shot lifts the per-tick and per-hour caps; the drain's pool cap still
+paces the jobs, and the rest wait in its queue. Backlog actions do not count
+against the hourly tick cap. Raise `max_prs_per_repo` in the forge configs
+for a backlog run so the census covers every open PR; a truncated list is
+reported on stderr.

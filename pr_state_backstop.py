@@ -1,0 +1,489 @@
+"""PR state backstop: give every open PR exactly one next action (docs/pr-lifecycle.md).
+
+Reads the open PRs of GitHub and Forgejo repositories through the same
+readers as chaski-pr-lifecycle, and puts each one in one class:
+
+    ci-red              red required CI on the head      -> task: fix on that head
+    conflict-or-behind  conflicted, or behind its base   -> task: rebase
+    unarmed             green, approved, not armed       -> arm through pr-risk
+    unreviewed          green, no verdict                -> review
+    draft-or-stale      draft, or no commit for N days   -> task: finish-or-close
+
+A PR that is held (hold label, operator hold, desk item, active lead ruling)
+gets no action and names its holder. Anything else (pending, armed, queued,
+change requested, unreadable) also gets none. Unknown never acts.
+
+Two modes:
+
+    tick     (default) prints the admitted actions for one emitter tick.
+    backlog  (--backlog) prints a TSV census of every open PR. Dry run unless
+             --execute, which appends the admitted actions to the ledger, the
+             JSONL the drain reads.
+
+Admission follows the other opt-in conditions: an explicit `enabled` flag
+(default false), a per-tick and a per-hour cap, no action for a PR or item
+that already has a live or queued job, and no action twice for one event id.
+An unreadable job list or ledger admits nothing and exits non-zero. Only the
+explicit one-shot backlog lifts the caps; the drain's pool cap still paces it.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import io
+import json
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+import pr_lifecycle as pl
+from chaski_version import add_version_argument
+
+CONDITION = "pr_state_backstop"
+# class -> (job, action)
+CLASSES = {
+    "ci-red": ("task", "fix"),
+    "conflict-or-behind": ("task", "rebase"),
+    "unarmed": ("arm", "arm"),
+    "unreviewed": ("review", "review"),
+    "draft-or-stale": ("task", "finish-or-close"),
+}
+CENSUS = ("repo", "pr", "class", "action", "item", "held_by", "dispatch")
+BEAD_LINE = re.compile(r"^\s*Bead:\s*(\S+)", re.I | re.M)
+
+
+class Unreadable(ValueError):
+    """A job list, ledger or settings file that cannot be trusted. Admit nothing."""
+
+
+@dataclass(frozen=True)
+class Settings:
+    enabled: bool = False
+    per_tick: int = 2
+    per_hour: int = 6
+    stale_days: int = 3
+    held_labels: frozenset[str] = frozenset({"hold", "needs-stiwi", "desk"})
+    held_items: dict = field(default_factory=dict)
+    held_prs: dict = field(default_factory=dict)
+    diff_bound_repos: frozenset[str] = frozenset()
+
+
+def load_settings(path: Path | str) -> Settings:
+    doc = yaml.safe_load(Path(path).read_text()) or {}
+    if not isinstance(doc, dict):
+        raise pl.ConfigError("settings must be a mapping")
+    known = {"enabled", "per_tick", "per_hour", "stale_days", "held_labels", "holds", "diff_bound_repos"}
+    if set(doc) - known:
+        raise pl.ConfigError(f"unknown settings: {sorted(set(doc) - known)}")
+    enabled = doc.get("enabled", False)
+    if type(enabled) is not bool:
+        raise pl.ConfigError("enabled must be true or false")
+
+    def bounded(key, default, hi):
+        v = doc.get(key, default)
+        if type(v) is not int or not 1 <= v <= hi:
+            raise pl.ConfigError(f"{key} must be an integer 1..{hi}")
+        return v
+
+    def names(key, default=()):
+        v = doc.get(key, list(default))
+        if not isinstance(v, list) or not all(isinstance(s, str) and s.strip() for s in v):
+            raise pl.ConfigError(f"{key} must be a list of non-empty strings")
+        return frozenset(v)
+
+    holds = doc.get("holds") or {}
+    if not isinstance(holds, dict) or set(holds) - {"items", "prs"}:
+        raise pl.ConfigError("holds takes items and prs mappings")
+    tables = {}
+    for key in ("items", "prs"):
+        table = holds.get(key) or {}
+        if not isinstance(table, dict) or not all(
+                isinstance(k, str) and k and isinstance(v, str) and v.strip() for k, v in table.items()):
+            raise pl.ConfigError(f"holds.{key} must map names to a non-empty holder")
+        tables[key] = dict(table)
+    repos = names("diff_bound_repos")
+    if not all(pl.REPO_RE.fullmatch(r) for r in repos):
+        raise pl.ConfigError("diff_bound_repos must be owner/name")
+    return Settings(enabled=enabled, per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
+                    stale_days=bounded("stale_days", 3, 90),
+                    held_labels=names("held_labels", ("hold", "needs-stiwi", "desk")),
+                    held_items=tables["items"], held_prs=tables["prs"], diff_bound_repos=repos)
+
+
+# ---------------------------------------------------------------- judgement
+
+def item_of(cfg: pl.Config, pr: dict) -> str | None:
+    """The PR's item: an explicit `Bead:` body line, then title, branch, body."""
+    m = BEAD_LINE.search((pr.get("body") or "")[:20000])
+    if m:
+        named = cfg.item_re.fullmatch(m.group(1).strip(".,;"))
+        if named:
+            return named.group(1)
+    return pl.seed_item(cfg, pr)
+
+
+def identity(pr: dict) -> str:
+    forge = pr.get("forge", "github")
+    return pr["repo"] if forge == "github" else f"{forge}:{pr['repo']}"
+
+
+def holder(cfg: pl.Config, settings: Settings, pr: dict, item: str | None) -> str | None:
+    if pr.get("labels_complete") is False:
+        return "labels-unreadable"
+    for name in sorted(pr.get("labels") or ()):
+        if name in cfg.hold_labels or name in settings.held_labels:
+            return f"label:{name}"
+    key = f"{identity(pr)}#{pr['number']}"
+    if key in settings.held_prs:
+        return settings.held_prs[key]
+    if item and item in settings.held_items:
+        return settings.held_items[item]
+    return None
+
+
+def _stale(settings: Settings, pr: dict, now: dt.datetime) -> bool:
+    stamp = pr.get("last_commit_at")
+    if not isinstance(stamp, str):
+        return False
+    try:
+        at = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return at.tzinfo is not None and now - at > dt.timedelta(days=settings.stale_days)
+
+
+def _conflicted(pr: dict) -> bool:
+    return (pr.get("mergeable") in (False, "CONFLICTING")
+            or pr.get("merge_state") in ("BEHIND", "DIRTY"))
+
+
+def _approved(cfg: pl.Config, pr: dict, verdicts: list[str]) -> bool:
+    if verdicts and verdicts[-1] == "approve":
+        return True
+    return (not verdicts and pr.get("review_mode") == "none"
+            and (pr.get("forge", "github") != "github" or pr.get("workflow_change") is False))
+
+
+def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> dict:
+    """One census row: class, job, action, item and holder for this PR."""
+    item = item_of(cfg, pr)
+    row = {"forge": pr.get("forge", "github"), "repo": pr["repo"], "pr": pr["number"],
+           "head": pr.get("head"), "item": item, "held_by": None, "class": "unknown", "job": None,
+           "action": "none"}
+
+    def done(cls):
+        row["class"] = cls
+        if cls in CLASSES:
+            row["job"], row["action"] = CLASSES[cls]
+        return row
+
+    if pl.skipped(cfg, {**pr, "draft": False}):
+        return done("not-judged")
+    if not isinstance(row["head"], str) or not pl.SHA_RE.fullmatch(row["head"]):
+        return done("unknown")
+    row["held_by"] = holder(cfg, settings, pr, item)
+    if row["held_by"]:
+        return done("held")
+    if pl.queued(pr):
+        return done("queued")
+    if pr.get("draft"):
+        return done("draft-or-stale")
+    if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
+        return done("unknown")  # head moved between reads
+    checks = pl.check_state(pr)
+    if checks == "red":
+        return done("ci-red")
+    if _conflicted(pr):
+        return done("conflict-or-behind")
+    verdicts = pl.head_verdicts(cfg, pr)
+    if checks == "green" and verdicts is not None:
+        if verdicts and verdicts[-1] == "changes":
+            pass  # chaski-pr-lifecycle recruits the fix for a change request
+        elif _approved(cfg, pr, verdicts):
+            return done("armed" if pr.get("auto_merge") else "unarmed")
+        elif not verdicts:
+            return done("unreviewed")
+    if _stale(settings, pr, now):
+        return done("draft-or-stale")
+    if checks == "green" and verdicts:
+        return done("changes-requested")
+    return done("pending" if checks == "pending" else "unknown")
+
+
+def event_id(row: dict) -> str:
+    key = f"{row['forge']}:{row['repo']}|{row['pr']}|{row['head']}|{row['class']}"
+    return hashlib.sha256(f"chaski.pr-state-backstop/v1\n{key}".encode()).hexdigest()
+
+
+def action_of(settings: Settings, row: dict, now: dt.datetime, mode: str) -> dict:
+    action = {"event_id": event_id(row), "condition": CONDITION, "forge": row["forge"], "repo": row["repo"],
+              "pr": row["pr"], "head": row["head"], "class": row["class"], "job": row["job"],
+              "action": row["action"], "item": row["item"], "reason": f"pr-state-{row['class']}",
+              "mode": mode, "observed_at": now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if row["job"] == "arm":
+        # Forgejo never uses merge_when_checks_succeed: pr-risk merges at complete green.
+        action["lane"] = "pr-risk-arm" if row["forge"] == "github" else "pr-risk-merge"
+        action["diff_bound"] = row["forge"] == "github" and row["repo"] in settings.diff_bound_repos
+    return action
+
+
+# ---------------------------------------------------------------- admission
+
+def read_jobs(path: Path) -> tuple[set, set]:
+    """Live or queued jobs: a JSON list of {repo, pr, item}. Unreadable admits nothing."""
+    try:
+        doc = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise Unreadable("job list unreadable") from exc
+    if not isinstance(doc, list):
+        raise Unreadable("job list is not a list")
+    prs, items = set(), set()
+    for job in doc:
+        if not isinstance(job, dict):
+            raise Unreadable("job entry is not an object")
+        repo, number, item = job.get("repo"), job.get("pr"), job.get("item")
+        if (repo is not None and not isinstance(repo, str)) or (number is not None and type(number) is not int) \
+                or (item is not None and not isinstance(item, str)):
+            raise Unreadable("job entry malformed")
+        if repo and number:
+            prs.add((repo, number))
+        if item:
+            items.add(item)
+    return prs, items
+
+
+def read_ledger(stream) -> list[dict]:
+    rows = []
+    for line in stream.read().splitlines():
+        if not line.strip():
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError as exc:
+            raise Unreadable("ledger line unreadable") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("event_id"), str) \
+                or not isinstance(doc.get("observed_at"), str):
+            raise Unreadable("ledger line malformed")
+        rows.append(doc)
+    return rows
+
+
+def admit(settings: Settings, rows: list[dict], live: tuple[set, set], ledger: list[dict],
+          now: dt.datetime, *, one_shot: bool) -> dict:
+    """{event_id: verdict} for every actionable row; verdict 'admit' or why not."""
+    seen = {r["event_id"] for r in ledger}
+    hour_ago = now - dt.timedelta(hours=1)
+    recent = 0
+    for r in ledger:
+        if r.get("condition", CONDITION) != CONDITION or r.get("mode") == "backlog":
+            continue
+        try:
+            at = dt.datetime.fromisoformat(r["observed_at"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise Unreadable("ledger time unreadable") from exc
+        if at.tzinfo is None:
+            raise Unreadable("ledger time has no zone")
+        recent += at > hour_ago
+    budget = None if one_shot else max(0, min(settings.per_tick, settings.per_hour - recent))
+    live_prs, live_items = live
+    out = {}
+    for row in rows:
+        if row["job"] is None:
+            continue
+        eid = event_id(row)
+        if eid in seen or eid in out:
+            out[eid] = "deduped-ledger"
+        elif (identity(row), row["pr"]) in live_prs or (row["repo"], row["pr"]) in live_prs \
+                or (row["item"] and row["item"] in live_items):
+            out[eid] = "deduped-live"
+        elif budget is not None and budget <= 0:
+            out[eid] = "capped"
+        else:
+            out[eid] = "admit"
+            if budget is not None:
+                budget -= 1
+    return out
+
+
+# ---------------------------------------------------------------- read
+
+_EXTRA = ("mergeable mergeStateStatus autoMergeRequest { enabledAt } "
+          "commits(last: 1) { nodes { commit { oid committedDate } } }")
+
+
+def github_prs(cfg: pl.Config) -> list[dict]:
+    listed = pl.list_open(cfg)
+    detailed = {(p["repo"], p["number"]): p for p in pl.add_details(cfg, listed)}
+    judged = list(detailed.values())
+    for start in range(0, len(judged), pl.MAX_BATCH):
+        batch = judged[start:start + pl.MAX_BATCH]
+        parts = []
+        for i, p in enumerate(batch):
+            owner, name = pl._split(p["repo"])
+            parts.append(f"p{i}: repository(owner: {owner}, name: {name}) "
+                         f"{{ pullRequest(number: {int(p['number'])}) {{ {_EXTRA} }} }}")
+        data = pl._graphql(cfg, "query { " + " ".join(parts) + " }")
+        for i, p in enumerate(batch):
+            node = (data.get(f"p{i}") or {}).get("pullRequest") or {}
+            commits = (node.get("commits") or {}).get("nodes") or []
+            commit = commits[0]["commit"] if commits else {}
+            if commit.get("oid") != p.get("head"):
+                p["head"] = None  # moved between reads: unknown
+                continue
+            p.update(mergeable=node.get("mergeable"), merge_state=node.get("mergeStateStatus"),
+                     auto_merge=node.get("autoMergeRequest") is not None,
+                     last_commit_at=commit.get("committedDate"))
+    out = []
+    for p in listed:
+        if (p["repo"], p["number"]) in detailed:
+            out.append(detailed[(p["repo"], p["number"])])
+        elif p["draft"] or pl.skipped(cfg, p):
+            out.append({**p, "head": p.get("head_ref_oid")})
+        else:
+            out.append({**p, "head": None})  # detail unreadable: unknown
+    return out
+
+
+def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get) -> list[dict]:
+    prs = pl.forgejo_prs(cfg, get, keep_drafts=True)
+    for p in prs:
+        p["forge"] = "forgejo"
+        if p["draft"]:
+            continue
+        commit = get(cfg, f"repos/{p['repo']}/git/commits/{p['head']}")
+        p["last_commit_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date") \
+            if isinstance(commit, dict) else None
+    return prs
+
+
+def read_all(configs: list[pl.Config]) -> list[dict]:
+    prs = []
+    for cfg in configs:
+        batch = forgejo_prs(cfg) if cfg.forge == "forgejo" else github_prs(cfg)
+        batch = pl.add_review_modes(cfg, batch)
+        if cfg.forge == "github":
+            batch = pl.add_merge_proofs(cfg, batch)
+        prs.extend((cfg, p) for p in batch)
+    return prs
+
+
+# ---------------------------------------------------------------- run
+
+@contextlib.contextmanager
+def _locked_ledger(path: Path):
+    with path.open("a+", encoding="utf-8") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            stream.seek(0)
+            yield stream
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.datetime, out=None) -> int:
+    out = out or sys.stdout
+    rows = [classify(cfg, settings, pr, now) for cfg, pr in judged]
+    mode = "backlog" if args.backlog else "tick"
+    dispatching = not args.backlog or args.execute
+    if dispatching and not settings.enabled:
+        print(f"pr-state-backstop: disabled; no {mode} dispatch", file=sys.stderr)
+        if args.backlog:
+            return 2
+        if args.emitter:
+            print("[]", file=out)
+        return 0
+    verdicts: dict = {}
+    if dispatching or (args.jobs and args.ledger):
+        if not args.jobs or not args.ledger:
+            raise Unreadable("--jobs and --ledger are required to dispatch")
+        live = read_jobs(Path(args.jobs))
+        if args.backlog and args.execute:
+            with _locked_ledger(Path(args.ledger)) as stream:
+                verdicts = admit(settings, rows, live, read_ledger(stream), now, one_shot=True)
+                stream.seek(0, 2)
+                for row in rows:
+                    if row["job"] and verdicts.get(event_id(row)) == "admit":
+                        stream.write(json.dumps(action_of(settings, row, now, mode), sort_keys=True) + "\n")
+                stream.flush()
+        else:
+            path = Path(args.ledger)
+            try:
+                text = path.read_text(encoding="utf-8") if path.exists() else ""
+            except OSError as exc:
+                raise Unreadable("ledger unreadable") from exc
+            verdicts = admit(settings, rows, live, read_ledger(io.StringIO(text)), now,
+                             one_shot=bool(args.backlog))
+    if args.backlog:
+        print("\t".join(CENSUS), file=out)
+        for row in sorted(rows, key=lambda r: (r["forge"], r["repo"], r["pr"])):
+            if row["job"] is None:
+                dispatch = "none"
+            elif not args.execute:
+                dispatch = f"dry-run:{verdicts[event_id(row)]}" if verdicts else "dry-run"
+            else:
+                dispatch = {"admit": "queued"}.get(verdicts[event_id(row)], verdicts[event_id(row)])
+            repo = row["repo"] if row["forge"] == "github" else f"{row['forge']}:{row['repo']}"
+            print("\t".join([repo, str(row["pr"]), row["class"], row["action"], row["item"] or "-",
+                             row["held_by"] or "-", dispatch]), file=out)
+        counts: dict[str, int] = {}
+        for row in rows:
+            counts[row["class"]] = counts.get(row["class"], 0) + 1
+        print("pr-state-backstop: " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())), file=sys.stderr)
+        return 0
+    actions = [action_of(settings, row, now, mode) for row in rows
+               if row["job"] and verdicts.get(event_id(row)) == "admit"]
+    if args.emitter:
+        records = [{"item": f"{a['forge']}:{a['repo']}#{a['pr']}@{a['head']}:{a['class']}", "verdict": "READY",
+                    "event_id": a["event_id"], "work_kind": a["job"], "evidence": a["reason"], "action": a}
+                   for a in actions]
+        print(json.dumps(records, sort_keys=True), file=out)
+    else:
+        for action in actions:
+            print(json.dumps(action, sort_keys=True), file=out)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="chaski-pr-state-backstop", description=__doc__.splitlines()[0])
+    add_version_argument(ap, "chaski-pr-state-backstop")
+    ap.add_argument("--settings", required=True, help="backstop settings YAML (enabled, caps, holds)")
+    ap.add_argument("--config", action="append", required=True,
+                    help="a chaski-pr-lifecycle config; repeat for GitHub and Forgejo")
+    ap.add_argument("--fixture", help="JSON list of normalized PRs (with forge); no network")
+    ap.add_argument("--jobs", help="JSON list of live or queued jobs {repo, pr, item}")
+    ap.add_argument("--ledger", help="the JSONL the drain reads; dedupe and hourly cap")
+    ap.add_argument("--emitter", action="store_true", help="tick mode: print emitter records")
+    ap.add_argument("--backlog", action="store_true", help="one-shot TSV census of all open PRs")
+    ap.add_argument("--execute", action="store_true", help="with --backlog: append admitted actions")
+    args = ap.parse_args(argv)
+    if args.execute and not args.backlog:
+        ap.error("--execute applies only to --backlog")
+    now = dt.datetime.now(dt.UTC)
+    try:
+        settings = load_settings(args.settings)
+        configs = [pl.load_config(c) for c in args.config]
+        if len({c.forge for c in configs}) != len(configs):
+            raise pl.ConfigError("one config per forge")
+        if args.fixture:
+            by_forge = {c.forge: c for c in configs}
+            judged = []
+            for pr in json.loads(Path(args.fixture).read_text()):
+                judged.append((by_forge[pr.get("forge", "github")], pr))
+        else:
+            judged = read_all(configs)
+        return run(settings, judged, args, now)
+    except (pl.ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError, yaml.YAMLError) as exc:
+        print(f"pr-state-backstop: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
