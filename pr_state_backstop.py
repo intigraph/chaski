@@ -193,28 +193,27 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         return done("held")
     if pl.queued(pr):
         return done("queued")
-    if pr.get("draft"):
-        return done("draft-or-stale")
     if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
         return done("unknown")  # head moved between reads
     checks = pl.check_state(pr)
+    verdicts = pl.head_verdicts(cfg, pr)
+    if not pr.get("checks_complete") or checks == "unknown" or verdicts is None:
+        return done("unknown")
+    if verdicts and verdicts[-1] == "changes":
+        return done("changes-requested")
+    if pr.get("draft"):
+        return done("draft-or-stale")
     if checks == "red":
         return done("ci-red")
     if _conflicted(pr):
         return done("conflict-or-behind")
-    verdicts = pl.head_verdicts(cfg, pr)
-    if checks == "green" and verdicts is not None:
-        if verdicts and verdicts[-1] == "changes":
-            pass  # chaski-pr-lifecycle recruits the fix for a change request
-        elif _approved(cfg, pr, verdicts):
+    if checks == "green":
+        if _approved(cfg, pr, verdicts):
             return done("armed" if pr.get("auto_merge") else "unarmed")
-        elif not verdicts:
-            return done("unreviewed")
+        return done("unreviewed")
     if _stale(settings, pr, now):
         return done("draft-or-stale")
-    if checks == "green" and verdicts:
-        return done("changes-requested")
-    return done("pending" if checks == "pending" else "unknown")
+    return done("pending")
 
 
 def event_id(row: dict) -> str:
@@ -252,9 +251,14 @@ def read_jobs(path: Path) -> tuple[set, set]:
         if (repo is not None and not isinstance(repo, str)) or (number is not None and type(number) is not int) \
                 or (item is not None and not isinstance(item, str)):
             raise Unreadable("job entry malformed")
-        if repo and number:
+        valid_pr = (repo and pl.REPO_RE.fullmatch(repo.removeprefix("forgejo:"))
+                    and number is not None and number > 0)
+        valid_item = item and not re.search(r"\s", item)
+        if not (valid_pr or valid_item):
+            raise Unreadable("job entry lacks an item or repository and PR number")
+        if valid_pr:
             prs.add((repo, number))
-        if item:
+        if valid_item:
             items.add(item)
     return prs, items
 
@@ -320,7 +324,7 @@ _EXTRA = ("mergeable mergeStateStatus autoMergeRequest { enabledAt } "
 
 def github_prs(cfg: pl.Config) -> list[dict]:
     listed = pl.list_open(cfg)
-    detailed = {(p["repo"], p["number"]): p for p in pl.add_details(cfg, listed)}
+    detailed = {(p["repo"], p["number"]): p for p in pl.add_details(cfg, listed, keep_drafts=True)}
     judged = list(detailed.values())
     for start in range(0, len(judged), pl.MAX_BATCH):
         batch = judged[start:start + pl.MAX_BATCH]
@@ -378,7 +382,11 @@ def read_all(configs: list[pl.Config]) -> list[dict]:
 
 @contextlib.contextmanager
 def _locked_ledger(path: Path):
-    with path.open("a+", encoding="utf-8") as stream:
+    try:
+        stream = path.open("r+", encoding="utf-8")
+    except OSError as exc:
+        raise Unreadable("ledger unreadable") from exc
+    with stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         try:
             stream.seek(0)
@@ -415,7 +423,7 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
         else:
             path = Path(args.ledger)
             try:
-                text = path.read_text(encoding="utf-8") if path.exists() else ""
+                text = path.read_text(encoding="utf-8")
             except OSError as exc:
                 raise Unreadable("ledger unreadable") from exc
             verdicts = admit(settings, rows, live, read_ledger(io.StringIO(text)), now,

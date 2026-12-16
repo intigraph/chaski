@@ -181,6 +181,7 @@ def test_tick_without_jobs_or_ledger_fails_closed(tmp_path):
 
 def test_tick_emits_capped_records(tmp_path):
     (tmp_path / "jobs.json").write_text("[]")
+    (tmp_path / "l").touch()
     out = io.StringIO()
     prs = [pr(number=n, checks=RED, body=f"Bead: demo-x{n}") for n in range(1, 4)] + [pr(number=9, checks=PENDING)]
     assert bs.run(ON, judged(*prs), args(jobs=str(tmp_path / "jobs.json"), ledger=str(tmp_path / "l")),
@@ -224,6 +225,7 @@ def test_backlog_dry_run_writes_nothing(tmp_path):
 
 def test_backlog_execute_appends_once_and_lifts_caps(tmp_path):
     jobs, ledger = tmp_path / "jobs.json", tmp_path / "ledger.jsonl"
+    ledger.touch()
     jobs.write_text(json.dumps([{"repo": "intigraph/quipu", "pr": 3, "item": None}]))
     a = args(backlog=True, execute=True, emitter=False, jobs=str(jobs), ledger=str(ledger))
     settings = bs.Settings(enabled=True, per_tick=1, per_hour=1)
@@ -271,7 +273,7 @@ def test_cli_fixture_and_fail_closed(tmp_path, capsys):
 def forgejo_get(draft=False, mergeable=True, date=OLD):
     detail = {"number": 5, "state": "open", "merged": False, "draft": draft, "mergeable": mergeable,
               "head": {"sha": H1, "ref": "wt/demo-fj1"}, "title": "t", "body": "",
-              "user": {"login": "author"}}
+              "user": {"login": "author"}, "labels": []}
     calls = []
 
     def get(cfg, path):
@@ -290,11 +292,12 @@ def forgejo_get(draft=False, mergeable=True, date=OLD):
     return get, calls
 
 
-def test_forgejo_reader_keeps_drafts_without_details():
+def test_forgejo_reader_checks_draft_verdicts():
     get, calls = forgejo_get(draft=True)
     p, = bs.forgejo_prs(FJ, get)
     assert (p["forge"], p["draft"]) == ("forgejo", True)
-    assert not any("/reviews" in c or "/git/commits/" in c for c in calls)
+    assert any("/reviews" in c for c in calls)
+    assert not any("/git/commits/" in c for c in calls)
     assert cls(p, FJ) == ("draft-or-stale", "finish-or-close")
     # The lifecycle reader still skips drafts.
     assert pl.forgejo_prs(FJ, forgejo_get(draft=True)[0]) == []
@@ -306,3 +309,52 @@ def test_forgejo_reader_reads_mergeable_and_commit_date():
     assert cls(p, FJ) == ("conflict-or-behind", "rebase")
     p, = bs.forgejo_prs(FJ, forgejo_get()[0])
     assert cls({**p, "review_mode": None}, FJ) == ("unreviewed", "review")
+
+
+@pytest.mark.parametrize("draft", [False, True])
+@pytest.mark.parametrize("facts,expected", [
+    (dict(checks=None), "unknown"),
+    (dict(checks=RED, checks_complete=False), "unknown"),
+    (dict(reviews_complete=False), "unknown"),
+    (dict(comments_complete=False), "unknown"),
+    (dict(comments=[{"author": "scbrown", "at": RECENT, "body": f"REQUEST CHANGES at head {H1}"}]),
+     "changes-requested"),
+])
+def test_stale_or_draft_cannot_override_missing_evidence_or_changes(draft, facts, expected):
+    assert cls(pr(last_commit_at=OLD, draft=draft, **facts)) == (expected, "none")
+
+
+@pytest.mark.parametrize("backlog", [False, True])
+@pytest.mark.parametrize("snapshot", [None, [{}], [{"item": " "}], [{"repo": "a/b"}],
+                                      [{"repo": "a/b", "pr": -1}], [{"item": "demo-ok"}, {}]])
+def test_dispatch_requires_existing_ledger_and_usable_jobs(tmp_path, backlog, snapshot):
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    jobs.write_text(json.dumps(snapshot or []))
+    if snapshot is not None:
+        ledger.touch()
+    options = args(backlog=backlog, execute=backlog, emitter=not backlog, jobs=jobs, ledger=ledger)
+    out = io.StringIO()
+    with pytest.raises(bs.Unreadable, match="ledger" if snapshot is None else "job entry"):
+        bs.run(ON, judged(pr(checks=RED)), options, NOW, out)
+    assert out.getvalue() == ""
+    if snapshot is None:
+        assert not ledger.exists()
+    else:
+        assert ledger.read_bytes() == b""
+
+
+@pytest.mark.parametrize("fields", [{}, {"labels": None}, {"labels": {}}, {"labels": [{}]},
+                                    {"labels": [None]}, {"labels": [{"name": " "}]}])
+def test_forgejo_requires_readable_labels(fields):
+    get, _ = forgejo_get()
+
+    def unreadable(cfg, path):
+        data = get(cfg, path)
+        if path.endswith("/pulls/5"):
+            data.pop("labels")
+            data.update(fields)
+        return data
+
+    p, = bs.forgejo_prs(FJ, unreadable)
+    assert cls(p, FJ) == ("held", "none")
+    assert bs.classify(FJ, ON, p, NOW)["held_by"] == "labels-unreadable"

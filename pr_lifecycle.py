@@ -706,8 +706,8 @@ def workflow_change(files: dict | None) -> bool | None:
     return False
 
 
-def add_details(cfg: Config, prs: list[dict]) -> list[dict]:
-    todo = [p for p in prs if not skipped(cfg, p)]
+def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> list[dict]:
+    todo = [p for p in prs if not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
     out = []
     for start in range(0, len(todo), MAX_BATCH):
         batch = todo[start:start + MAX_BATCH]
@@ -786,13 +786,22 @@ def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
     raise RuntimeError("Forgejo pagination bound reached; no events")
 
 
+def _forgejo_labels(p: dict) -> list[str] | None:
+    labels = p.get("labels")
+    if not isinstance(labels, list) or not all(
+            isinstance(lb, dict) and isinstance(lb.get("name"), str) and lb["name"].strip()
+            for lb in labels):
+        return None
+    return [lb["name"] for lb in labels]
+
+
 def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> list[dict]:
     """Normalize Forgejo REST PRs to the shared judge's input contract.
 
     Forgejo has no GitHub authorAssociation: only explicit trusted/verdict
     logins count. No commit-chain proof is attempted, so approvals never carry
     across a changed head. Any failed detail read aborts the run before output.
-    keep_drafts returns trusted drafts too, without detail reads; the judge
+    keep_drafts returns trusted drafts too, with checks and verdicts; the judge
     still skips them.
     """
     out = []
@@ -812,17 +821,15 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
                 raise ValueError("invalid Forgejo head")
             if p.get("state") != "open" or p.get("merged") is not False:
                 continue
+            labels = _forgejo_labels(p)
             normalized = {"repo": repo, "number": number, "head": head,
                           "head_ref_oid": head, "head_ref": p["head"]["ref"],
                           "draft": p.get("draft", False), "title": p.get("title") or "",
                           "body": p.get("body") or "", "author": p["user"]["login"],
                           "author_is_bot": p["user"].get("type") == "bot",
-                          "labels": [lb.get("name") for lb in p.get("labels") or []],
-                          "labels_complete": isinstance(p.get("labels", []), list),
+                          "labels": labels or [], "labels_complete": labels is not None,
                           "mergeable": p.get("mergeable")}
-            if skipped(cfg, normalized):
-                if keep_drafts and normalized["draft"] and not skipped(cfg, {**normalized, "draft": False}):
-                    out.append(normalized)
+            if skipped(cfg, {**normalized, "draft": False} if keep_drafts else normalized):
                 continue
             reviews = _forgejo_pages(cfg, path + "/reviews", get)
             comments = _forgejo_pages(cfg, f"{root}/issues/{number}/comments", get)
@@ -843,6 +850,8 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
             if (final["head"]["sha"] != head or final.get("state") != "open"
                     or final.get("merged") is not False or final.get("draft", False) != normalized["draft"]):
                 continue
+            if _forgejo_labels(final) != labels:
+                normalized["labels_complete"] = False
             out.append(normalized)
     return out
 
