@@ -390,7 +390,8 @@ def merged_pull(sha):
             "base": {"ref": "main", "repo": {"full_name": REPO}}}
 
 
-def mock_pull_read(monkeypatch, pulls):
+def mock_pull_read(monkeypatch, pulls, *, parent_count=1, moved=False):
+    from test_github_routes import MAIN_SHA
     from types import SimpleNamespace
 
     native = gw._run
@@ -399,14 +400,20 @@ def mock_pull_read(monkeypatch, pulls):
     def run(argv, *args, **kwargs):
         if argv[:2] == ['gh', 'api']:
             calls.append(argv)
-            return SimpleNamespace(returncode=0, stdout=json.dumps(pulls))
+            data = pulls
+            if "/git/commits/" in argv[-1]:
+                data = {"sha": MAIN_SHA, "parents": [{"sha": c * 40} for c in "abc"[:parent_count]]}
+            elif "/branches/" in argv[-1]:
+                data = {"name": "main", "commit": {"sha": "f" * 40 if moved else MAIN_SHA}}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(data))
         return native(argv, *args, **kwargs)
 
     monkeypatch.setattr(gw, '_run', run)
     return calls
 
 
-def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monkeypatch):
+@pytest.mark.parametrize("parent_count", [1, 2], ids=["squash", "merge"])
+def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monkeypatch, parent_count):
     from test_github_routes import MAIN_SHA, variant
 
     doc = cfg_doc(tmp_path)
@@ -418,7 +425,7 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monke
     second = variant('workflow_run.completed', 'second', {'githubConclusion': 'timed_out'},
                      subject='github.WFR_second', subject_props={'githubName': 'other'})
     now = ts(GREEN_AT) + 3600
-    reads = mock_pull_read(monkeypatch, [merged_pull(MAIN_SHA)])
+    reads = mock_pull_read(monkeypatch, [merged_pull(MAIN_SHA)], parent_count=parent_count)
     try:
         for episodes in ([red], [red, second], [red]):
             event = events_for(cfg, episodes, now)['triage']
@@ -426,11 +433,14 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monke
         assert len(lines(tmp_path / 'items.jsonl')) == 1
         calls = lines(tmp_path / 'spawns.jsonl')
         assert len(calls) == 1
-        assert reads == [['gh', 'api', '--hostname', 'github.com',
-                          f'repos/{REPO}/commits/{MAIN_SHA}/pulls?per_page=100']]
+        assert [argv[-1] for argv in reads] == [
+            f'repos/{REPO}/commits/{MAIN_SHA}/pulls?per_page=100',
+            f'repos/{REPO}/git/commits/{MAIN_SHA}', f'repos/{REPO}/branches/main']
         assert calls[0]['argv'][4:6] == ['--job', 'task']
         assert calls[0]['argv'][-2:] == ['--head', MAIN_SHA]
         req = lines(tmp_path / 'items.jsonl')[0]['request']
+        assert req['facts']['merge']['first_parent'] == 'a' * 40
+        assert req['facts']['merge']['parent_count'] == parent_count
         assert req['facts']['merge']['pr'] == 177
         assert req['facts']['merge']['merge_sha'] == MAIN_SHA
         body = gw.item_body(req)
@@ -451,7 +461,8 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monke
         ledger.close()
 
 
-@pytest.mark.parametrize('case', ['missing', 'ambiguous', 'wrong-sha', 'wrong-base', 'wrong-repo',
+@pytest.mark.parametrize('case', ['direct-push', 'moved', 'root', 'octopus',
+                                  'ambiguous', 'wrong-sha', 'wrong-base', 'wrong-repo',
                                   'unmerged', 'predates-merge', 'missing-time', 'truncated', 'malformed'])
 def test_triage_unknown_merge_never_files_or_spawns(tmp_path, monkeypatch, case):
     from test_github_routes import MAIN_SHA, variant
@@ -464,7 +475,7 @@ def test_triage_unknown_merge_never_files_or_spawns(tmp_path, monkeypatch, case)
     event = events_for(cfg, [red], now)['triage']
     pull = merged_pull(MAIN_SHA)
     pulls = [pull]
-    if case == 'missing':
+    if case == 'direct-push':
         pulls = []
     elif case == 'ambiguous':
         pulls = [pull, {**pull, 'number': 178}]
@@ -486,7 +497,7 @@ def test_triage_unknown_merge_never_files_or_spawns(tmp_path, monkeypatch, case)
         pulls = [pull] * 100
     elif case == 'malformed':
         pulls = {'message': 'unknown'}
-    mock_pull_read(monkeypatch, pulls)
+    mock_pull_read(monkeypatch, pulls, moved=case == 'moved', parent_count={'root': 0, 'octopus': 3}.get(case, 1))
     ledger = gw.Ledger(cfg.ledger)
     try:
         items, spawner = gw.make_ports(cfg)

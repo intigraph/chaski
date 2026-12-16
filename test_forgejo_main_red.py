@@ -103,7 +103,12 @@ def test_replays_and_second_workflow_produce_one_pinned_task(tmp_path, monkeypat
     reads = []
 
     def read(reader, path):
-        reads.append((reader.forgejo_url, path))
+        assert reader.forgejo_url == ORIGIN
+        reads.append(path)
+        if "/git/commits/" in path:
+            return {"sha": SHA, "parents": [{"sha": "b" * 40}]}
+        if "/branches/" in path:
+            return {"name": "main", "commit": {"id": SHA}}
         return {"number": 19, "merged": True, "merge_commit_sha": SHA, "state": "closed",
                 "title": "Release", "merged_at": "2026-12-01T11:59:00Z",
                 "base": {"ref": "main", "repo": {"full_name": REPO}}}
@@ -121,7 +126,9 @@ def test_replays_and_second_workflow_produce_one_pinned_task(tmp_path, monkeypat
         calls = lines(tmp_path / "spawns.jsonl")
         assert len(calls) == 1 and calls[0]["argv"][-2:] == ["--head", SHA]
         req = lines(tmp_path / "items.jsonl")[0]["request"]
-        assert reads == [(ORIGIN, f"repos/{REPO}/commits/{SHA}/pull")]
+        assert reads == [f"repos/{REPO}/commits/{SHA}/pull", f"repos/{REPO}/git/commits/{SHA}",
+                         f"repos/{REPO}/branches/main"]
+        assert req["facts"]["merge"]["first_parent"] == "b" * 40
         assert req["facts"]["merge"]["url"] == f"{ORIGIN}/{REPO}/pulls/19"
         assert "Never automatically revert a revert" in gw.item_body(req)
         assert "Forgejo routing rules" in gw.item_body(req)
@@ -149,3 +156,37 @@ def test_cli_is_bounded_offline_event_input(tmp_path, capsys):
     assert fj.main(argv) == 2
     result = capsys.readouterr()
     assert result.out == "" and "UNKNOWN" in result.err
+
+
+def test_triage_requires_configured_forge_run_and_spawn_route(tmp_path):
+    cfg = config(tmp_path, triage={"forgejo_url": ORIGIN})
+    event, = records(cfg)
+    with pytest.raises(gw.RequestError, match="forge differs"):
+        gw.parse_request(event, config(tmp_path))
+    with pytest.raises(gw.RequestError, match="disabled"):
+        gw.parse_request(event, config(tmp_path, triage={"enabled": False, "forgejo_url": ORIGIN}))
+    req = json.loads(event["evidence"])
+    with pytest.raises(gw.RequestError, match="ephemeral task"):
+        gw.parse_request({**event, "evidence": json.dumps({**req, "route": "administrator"})}, cfg)
+    req["facts"]["failed"][0]["url"] = f"{ORIGIN}/other/repo/actions/runs/42"
+    with pytest.raises(gw.RequestError, match="run URL"):
+        gw.parse_request({**event, "evidence": json.dumps(req)}, cfg)
+
+
+def test_forgejo_unknown_merge_read_is_retryable(tmp_path, monkeypatch):
+    cfg = config(tmp_path, triage={"forgejo_url": ORIGIN})
+
+    def unavailable(reader, path):
+        raise RuntimeError("unavailable")
+
+    monkeypatch.setattr(gw.pl, "_forgejo_get", unavailable)
+    event, = records(cfg)
+    ledger = gw.Ledger(cfg.ledger)
+    try:
+        code, _ = gw.deliver(event, cfg, ledger, *gw.make_ports(cfg), gr.epoch(STOPPED) + 60)
+        assert code == gw.EX_TEMPFAIL
+        assert ledger.get(event["event_id"])["state"] == "retry"
+        assert not lines(tmp_path / "items.jsonl")
+        assert not lines(tmp_path / "spawns.jsonl")
+    finally:
+        ledger.close()

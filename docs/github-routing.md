@@ -39,7 +39,10 @@ Exactly one closed, merged PR must have that exact merge commit and target the
 configured repository and default branch. Every failed run must have a known
 completion time at or after the merge. Missing, ambiguous, malformed or truncated
 evidence leaves the request retryable without filing an item or spawning a job.
-The verified PR number, title, URL, merge SHA and merge time are included under
+Two further reads verify the commit parents and the current default-branch tip.
+A squash must still match a merged PR. Direct pushes, superseded commits, root
+commits and merges with more than two parents cannot recruit a job.
+The first parent, parent count, PR number, title, URL, merge SHA and merge time go under
 `facts.merge` in the private work item. Replayed dispatched requests do not read
 the forge again. This check proves merge identity; it does not classify a flake
 or establish that the parent was green. The task still performs those checks

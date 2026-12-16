@@ -37,6 +37,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import github_routes as gr
 import pr_lifecycle as pl
@@ -141,6 +142,8 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
         if not isinstance(cfg.raw.get("release_assets"), dict):
             raise RequestError("release asset checker is not configured")
     if kind == "triage":
+        if req.get("route") != "spawn":
+            raise RequestError("triage requires the ephemeral task route")
         rules = cfg.repos[repo]
         if not rules.triage_enabled or (forge == "forgejo") != bool(rules.forgejo_url):
             raise RequestError("triage disabled or forge differs from configured repository")
@@ -384,13 +387,16 @@ failure/timed_out on the default branch, and its workflow is required. Resolve
 the merged PR and verify its merge commit equals revision. Missing or ambiguous
 evidence is UNKNOWN: report blocked without guessing or reverting.
 Never automatically revert a revert: page the owner through the item instead.
-Read the parent commit's results on the SAME failed jobs. A red parent is
+Read the first parent commit's results on the SAME failed jobs. A red parent is
 pre-existing: page the owner and stop. Missing parent results remain UNKNOWN.
 Re-run failed jobs exactly once (GitHub), or re-trigger once (Forgejo).
 Continue from the completion event; never poll, watch, or sleep-loop for CI.
 Green on rerun is FLAKE: record the original run, rerun and verdict, then stop.
-Only a repeated failure with a green parent is REAL. Revert exactly the merge
-commit, preserving unrelated changes, and open a PR titled "revert: <original
+Only a repeated failure with a green parent is REAL. Before opening a revert,
+recheck the default-branch tip, PR and first parent against facts.merge.
+Stop if any moved or cannot be proven. Record that evidence on the verdict.
+Revert exactly revision relative to its first parent (mainline 1 only for
+a two-parent merge), preserving unrelated changes, and open a PR titled "revert: <original
 title>". Keep private tracker IDs and operational details out of public metadata.
 The PR body names the original PR and red run URL. Use the normal repository
 lane: pinned auto-merge / merge queue on GitHub, the reviewed risk merge path on
@@ -415,23 +421,53 @@ def item_body(req: dict) -> str:
             "```json\n" + json.dumps(req, indent=1, sort_keys=True) + "\n```\n")
 
 
+def _triage_read(rules: gr.RepoConfig, endpoint: str):
+    path = f"repos/{rules.name}/{endpoint}"
+    if rules.forgejo_url:
+        reader = pl.Config(repos=(rules.name,), forge="forgejo", forgejo_url=rules.forgejo_url)
+        try:
+            return pl._forgejo_get(reader, path)
+        except RuntimeError as exc:
+            raise Refused("Forgejo triage merge identity read failed") from exc
+    response = _run(["gh", "api", "--hostname", "github.com", path], timeout=60)
+    if response.returncode:
+        raise Refused("triage merge identity read failed")
+    return json.loads(response.stdout)
+
+
+def _merge_parents(rules: gr.RepoConfig, sha: str) -> list[str]:
+    commit = _triage_read(rules, f"git/commits/{sha}")
+    if not isinstance(commit, dict) or commit.get("sha") != sha:
+        raise Refused("triage commit identity is unknown")
+    parents = commit.get("parents")
+    if not isinstance(parents, list) or len(parents) not in (1, 2):
+        raise Refused("triage requires a single-parent commit or two-parent merge")
+    ids = []
+    for parent in parents:
+        oid = parent.get("sha") if isinstance(parent, dict) else None
+        if not isinstance(oid, str) or not gr.SHA.fullmatch(oid) or oid == sha or oid in ids:
+            raise Refused("triage parent identity is unknown")
+        ids.append(oid)
+
+    # Read the moving ref last. This observation cannot authorize a later write.
+    branch = _triage_read(rules, "branches/" + quote(rules.default_branch, safe=""))
+    tip = branch.get("commit") if isinstance(branch, dict) else None
+    key = "id" if rules.forgejo_url else "sha"
+    if (not isinstance(tip, dict) or branch.get("name") != rules.default_branch
+            or tip.get(key) != sha):
+        raise Refused("triage revision is not the verified default-branch tip")
+    return ids
+
+
 def triage_merge(req: dict, cfg: gr.Config) -> dict:
-    """Resolve one exact merged PR with one bounded read; never infer from titles."""
+    """Resolve the exact merged PR and its first parent before recruitment."""
     repo, sha = req["repo"], req["revision"]
     rules = cfg.repos[repo]
     origin = rules.forgejo_url or "https://github.com"
     if rules.forgejo_url:
-        reader = pl.Config(repos=(repo,), forge="forgejo", forgejo_url=origin)
-        try:
-            pulls = [pl._forgejo_get(reader, f"repos/{repo}/commits/{sha}/pull")]
-        except RuntimeError as exc:
-            raise Refused("Forgejo triage merge identity read failed") from exc
+        pulls = [_triage_read(rules, f"commits/{sha}/pull")]
     else:
-        response = _run(["gh", "api", "--hostname", "github.com",
-                         f"repos/{repo}/commits/{sha}/pulls?per_page=100"], timeout=60)
-        if response.returncode:
-            raise Refused("triage merge identity read failed")
-        pulls = json.loads(response.stdout)
+        pulls = _triage_read(rules, f"commits/{sha}/pulls?per_page=100")
     if not isinstance(pulls, list) or len(pulls) >= 100 or any(not isinstance(p, dict) for p in pulls):
         raise Refused("triage merge identity is malformed or truncated")
     matches = []
@@ -452,8 +488,10 @@ def triage_merge(req: dict, cfg: gr.Config) -> dict:
             or type(pull.get("number")) is not int or pull["number"] <= 0
             or not isinstance(pull.get("title"), str) or not pull["title"]):
         raise Refused("triage merge identity or failure chronology is unknown")
+    parents = _merge_parents(rules, sha)
     path = "pulls" if rules.forgejo_url else "pull"
-    return {"pr": pull["number"], "merge_sha": sha, "merged_at": pull["merged_at"],
+    return {"first_parent": parents[0], "parent_count": len(parents),
+            "pr": pull["number"], "merge_sha": sha, "merged_at": pull["merged_at"],
             "title": pull["title"], "url": f"{origin}/{repo}/{path}/{pull['number']}"}
 
 
