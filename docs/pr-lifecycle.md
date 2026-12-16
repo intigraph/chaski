@@ -389,6 +389,8 @@ PR gets one class. The first that applies wins:
 | class | state | job | action |
 |---|---|---|---|
 | `held` | a hold label (`hold_labels` or settings `held_labels`), unreadable labels, or a listed operator hold, desk item or lead ruling | none | report the holder |
+| `unknown` | incomplete checks, unreadable reviews or comments, or a moved head | none | none |
+| `changes-requested` | latest verdict on the head requests changes | none | handled by the lifecycle adapter |
 | `draft-or-stale` | draft | `task` | `finish-or-close` |
 | `ci-red` | a required check on the head failed | `task` | `fix` on that head |
 | `conflict-or-behind` | conflicted, or behind a base that must be current | `task` | `rebase` |
@@ -427,7 +429,10 @@ Admission: `--jobs` is a JSON list of live or queued jobs (`repo`, `pr`,
 `item`), and `--ledger` is the JSONL the drain reads. An action is skipped
 when its PR or item already has a job, or its event id is already in the
 ledger. The event id hashes the forge, repository, PR, head and class, so a
-new head re-arms. A missing or malformed job list or ledger admits nothing
+new head re-arms. Initialize an empty ledger once before first use. Restore
+a lost ledger from backup to preserve deduplication and hourly counts.
+Each live job needs an item or a repository and positive PR number.
+A missing or malformed job list or ledger admits nothing
 and exits non-zero.
 
 Tick mode (the default) is run by the emitter on the same schedule as the

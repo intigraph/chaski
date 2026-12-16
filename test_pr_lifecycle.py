@@ -701,7 +701,7 @@ def forgejo_api(*, reviews=(), comments=(), statuses=(), final=None, author="aut
     calls = []
     detail = {"number": 7, "state": "open", "merged": False, "draft": draft,
               "head": {"sha": H1, "ref": "feature"}, "title": "feature", "body": "",
-              "user": {"login": author}}
+              "user": {"login": author}, "labels": []}
     seen = {}
 
     def get(cfg, path):
