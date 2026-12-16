@@ -61,3 +61,20 @@ def test_mixed_edges(monkeypatch):
 
     monkeypatch.setattr(sb, "read", read)
     assert sb.snapshot(None) == ({"a": {"b"}}, {"b": blocker()})
+
+
+@pytest.mark.parametrize(("updated_at", "fires"), [
+    ("2026-01-02T00:00:00Z", False),  # exactly 24 h idle is not stale
+    ("2026-01-01T23:59:59Z", True),
+])
+def test_strict_day_boundary(updated_at, fires):
+    assert bool(sb.records(EDGES, {"b": blocker(updated_at=updated_at)}, NOW)) is fires
+
+
+@pytest.mark.parametrize("changes", [dict(lane="later"), dict(defer_until="2026-02-01T00:00:00Z")])
+def test_parked_blocker_no_fire(changes):
+    assert not sb.records(EDGES, {"b": blocker(**changes)}, NOW)
+
+
+def test_self_edge_only_no_fire():
+    assert not sb.records({"b": {"b"}}, {"b": blocker()}, NOW)
