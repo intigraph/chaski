@@ -702,9 +702,21 @@ def main(argv: list[str] | None = None) -> int:
                              help="explicit local transition: protected store_id/log_epoch JSON")
     source_mode.add_argument("--check-change-source", type=Path,
                              help="read-only preflight against protected store_id/log_epoch JSON")
+    source_mode.add_argument("--init-change-inbox", action="store_true",
+                             help="create an ABSENT change-driven inbox at the current Quipu head;"
+                                  " delivers nothing and evaluates no rules")
+    ap.add_argument("--change-source", type=Path,
+                    help="with --init-change-inbox: bind this store_id/log_epoch JSON in the"
+                         " same transaction")
     ap.add_argument("--expected-change-cursor", type=int,
                     help="exact existing cursor for the reviewed source-binding transition")
     args = ap.parse_args(argv)
+    if args.change_source is not None and not args.init_change_inbox:
+        ap.error('--change-source requires --init-change-inbox')
+    if args.init_change_inbox:
+        if args.expected_change_cursor is not None or args.once:
+            ap.error('inbox initialization observes the head cursor and cannot evaluate rules')
+        return _init_change_inbox(args, args.emitter_db or args.state.with_name("emitter.db"))
     if args.check_change_source is not None:
         if args.expected_change_cursor is not None or args.once:
             ap.error('source preflight cannot bind a cursor or evaluate rules')
@@ -786,6 +798,76 @@ def _check_consumer_source(inbox, identity_file):
             conn.close()
     except (OSError, sqlite3.Error):
         return refuse('inbox_unreadable')
+
+
+def _init_change_inbox(args, inbox):
+    """Create an absent inbox at the observed head under both consumer leases.
+
+    Reads no rules and no history, and writes no inbox, outbox or delivery row.
+    A zero-length file holds no state (the lease itself creates one), so it
+    counts as absent; any other existing path is refused, never reset.
+    """
+    import sqlite3
+    import stat
+    from consumer_lease import ConsumerLease, ConsumerLeaseError
+    from emitter import ProtocolError
+    from incremental import _source_identity, init_stream_inbox, observe_change_head
+
+    def refuse(reason):
+        print(json.dumps({'status': 'REFUSED', 'reason': reason}))
+        return 2
+
+    def absent():
+        if any(Path(str(inbox) + suffix).exists() for suffix in ('-wal', '-journal', '-shm')):
+            return False
+        try:
+            info = inbox.lstat()
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+    identity = None
+    if args.change_source is not None:
+        try:
+            with args.change_source.open('rb') as file:
+                raw = file.read(4097)
+        except OSError:
+            return refuse('identity_unreadable')
+        if len(raw) > 4096:
+            return refuse('identity_exceeds_budget')
+        try:
+            identity = json.loads(raw)
+            _source_identity(identity)
+        except (ValueError, UnicodeError, ProtocolError):
+            return refuse('identity_invalid')
+    if not absent():
+        return refuse('inbox_exists')
+    try:
+        with ConsumerLease(args.state, inbox):
+            # Recheck under custody: another initializer may have finished first.
+            if not absent():
+                return refuse('inbox_exists')
+            try:
+                cursor = observe_change_head(Quipu(args.quipu), identity)
+            except ProtocolError as exc:
+                LOG.error("change head refused: %s", exc)
+                return refuse('head_invalid')
+            except (OSError, ValueError) as exc:
+                LOG.error("change head UNKNOWN: %s", exc)
+                return refuse('head_unavailable')
+            conn = sqlite3.connect(inbox, isolation_level=None)
+            try:
+                init_stream_inbox(conn, cursor, identity)
+            except (ProtocolError, sqlite3.Error) as exc:
+                LOG.error("inbox initialization rolled back: %s", exc)
+                return refuse('init_failed')
+            finally:
+                conn.close()
+    except ConsumerLeaseError as exc:
+        LOG.error("%s", exc)
+        return refuse('lease_unavailable')
+    print(json.dumps({'status': 'INITIALIZED', 'cursor': cursor}))
+    return 0
 
 
 def _bind_consumer_source(args, inbox):
