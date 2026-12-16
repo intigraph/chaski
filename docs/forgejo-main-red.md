@@ -50,8 +50,14 @@ GitHub keys stay unchanged. The existing receiver verifies the forge/key/type
 agreement and shares its work-item/job ledger. Replays and multiple failed
 required workflows at one repository/branch/SHA recruit one pinned task.
 
-This does not prove that the SHA is a merge commit, that a parent is green, or
-that a failure is real. The existing recruited task's revert guards still apply.
+Configure the receiver with the same HTTPS origin under the repository's
+`triage` rule, for example `triage: {enabled: true, forgejo_url: https://forge.example}`.
+Without this setting the receiver accepts only GitHub triage for that repository.
+The receiver checks the run URL against that origin and reads
+`GET /api/v1/repos/{owner}/{repo}/commits/{sha}/pull` using the existing
+Forgejo reader (`FORGEJO_TOKEN` when set, redirects refused). An unsupported
+endpoint, mismatched merge or unknown chronology leaves delivery retryable.
+The task still checks the parent and classifies the failure.
 There is no automatic revert here and no live job is created by the mapper.
 The current Forgejo PR-lifecycle API reader remains a separate scoped polling
 path; it must never be described as authenticated completion ingress.
