@@ -73,6 +73,7 @@ synthetic offline query outcomes and sends no notifications.
 ## What's next
 
 - [Documentation](docs/installation-reference.md): receiver and adapter setup.
+- [Configuration inventory and proposed shapes](docs/configuration/README.md) for review.
 - [Agent primer](docs/agent-primer.md): bounded orientation.
 - [Offline demo](docs/demos/terminal.md): reproduce the lifecycle without a graph or sink.
 
