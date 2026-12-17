@@ -42,7 +42,7 @@ title, then the branch, then the body.
 
 ## Rules, per open PR and its current head
 
-Drafts, bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
+Drafts (unless enabled below), bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
 `release-please--` branches and PRs by untrusted authors (see **Trust**) are
 skipped. In order, the first that applies:
 
@@ -52,6 +52,39 @@ skipped. In order, the first that applies:
 | a required check failed | `task` | `ci-red` |
 | no verdict | `review` | `new-head-unreviewed` |
 | latest verdict is APPROVE and required checks green | `merge` | `green-and-approved` |
+
+### Optional stale draft tasks
+
+Leave `stale_drafts: false` until the role supplies a fresh, per-forge
+`draft_jobs` JSON file and the drain supports the action below. Example snapshot
+with no current work or previous offers:
+
+```json
+{"complete":true,"observed_at":"2026-12-17T12:00:00Z","jobs":[],
+ "recruits_last_hour":0,"offered":[]}
+```
+
+Publish atomically before each tick. Include every live or queued job with
+`state` equal to `live` or `queued`, its `repo` and numeric `pr` and/or its
+`item`. Include ended author jobs as `state: author-ended` with `repo`, `pr`
+and full `head`. Absence alone does not establish an ended job. Incomplete,
+future, unreadable or older than five minutes disables draft offers for that tick.
+
+Use `pr_lifecycle.stale_draft` for expiry alerts too. A trusted, unheld draft
+without a busy PR or item qualifies on an ended author job at this head or
+strictly more than 48 hours since the head commit. Comments do not reset age.
+The action has `job: task`, `reason: stale-draft` and a fixed `task` instruction
+to finish and mark ready for normal review and auto-merge or close a superseded
+draft with a one-line reason. Use `stale-draft` as the job component of the
+key and event ID so later fixes at that head remain possible.
+
+Supply prior draft event IDs in `offered` from the durable outbox and the
+shared rolling recruitment count in `recruits_last_hour`. Repeated offers
+keep their IDs and consume no new slots. New offers respect `max_per_tick`
+(default 2) and remaining `max_per_hour` (default 6). The drain must recheck
+current draft, head, ownership, deduplication and shared caps atomically.
+Keep the independent backstop from recruiting the same drafts. Enable only
+in a reviewed rollout and watch offers, queue and duplicates for one hour.
 
 **Hold label.** A red head on a PR carrying a `hold_labels` label (default
 `hold`) recruits no `ci-red` fix task: a hold gate fails its own check by
