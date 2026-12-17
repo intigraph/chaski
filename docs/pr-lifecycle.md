@@ -256,8 +256,22 @@ read exits nonzero with no events. At most `max_prs_per_repo` open PRs per
 repository are judged; larger lists produce a truncation diagnostic. A final
 PR read rejects closed, merged, changed-head or changed-draft PRs.
 
-Forgejo actions use the same fields and job/reason values as the current
-handoff above, plus `"forge": "forgejo"`. Their event IDs hash
+Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
+Instead, a head whose every reported status context is terminal success (none
+pending, none unknown) emits `job: merge`, `reason: ci-green`, once per head,
+unless a REQUEST CHANGES verdict stands on that head, a hold label (or an
+unreadable label list) parks the PR, the verdict lists could not be read, or
+the head is queued. A red head still recruits the `ci-red` fix task; pending
+or unknown checks emit no merge. An unreviewed head in a review-required repo
+still recruits its `review` beside the merge. The `merge` action is for the
+deterministic pr-risk lane (`pr-risk.py classify --forge forgejo`, then
+`merge --execute` only when the dry run reports ready at the same head), not
+an agent: pr-risk decides the tier and refuses anything it does not admit.
+The consumer must accept `merge` + `ci-green` only for `"forge": "forgejo"`.
+GitHub records are unchanged.
+
+Forgejo actions otherwise use the same fields and job/reason values as the
+current handoff above, plus `"forge": "forgejo"`. Their event IDs hash
 `forgejo:repo|pr|head|job`, and emitter item keys start with `forgejo:` to avoid
 colliding with GitHub. GitHub IDs and records are unchanged. Configure a
 separate JSONL sink and a consumer that recognizes the Forgejo discriminator

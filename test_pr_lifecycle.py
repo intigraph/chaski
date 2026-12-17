@@ -744,11 +744,13 @@ def test_forgejo_reads_both_repos_and_emits_same_contract_with_forge():
     assert any("page=2" in path for path in calls)
 
 
-@pytest.mark.parametrize("state,expected", [("APPROVED", "auto-merge"), ("REQUEST_CHANGES", "task")])
+@pytest.mark.parametrize("state,expected", [
+    ("APPROVED", [("merge", "ci-green")]), ("REQUEST_CHANGES", [("task", "changes-requested")])])
 def test_forgejo_native_head_reviews(state, expected):
     review = {"user": {"login": "reviewer"}, "state": state, "commit_id": H1,
               "submitted_at": "2026-12-01T00:00:00Z", "dismissed": False}
-    assert all(j[0][0] == expected for j in fj_jobs(reviews=[review]))
+    green = {"id": 1, "context": "ci", "status": "success"}
+    assert all(j == expected for j in fj_jobs(reviews=[review], statuses=[green]))
     for altered in ({"commit_id": H2}, {"user": {"login": "outsider"}},
                     {"user": {"login": "author"}}, {"dismissed": True}):
         assert all(j == [("review", "new-head-unreviewed")]
@@ -762,7 +764,8 @@ def test_forgejo_comments_red_checks_and_reruns():
     red = {"id": 1, "context": "ci", "status": "failure"}
     assert all(j == [("task", "ci-red")] for j in fj_jobs(statuses=[red]))
     green = {**red, "id": 2, "status": "success"}
-    assert all(j == [("review", "new-head-unreviewed")] for j in fj_jobs(statuses=[green, red]))
+    assert all(j == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
+               for j in fj_jobs(statuses=[green, red]))
 
 
 def test_forgejo_skips_untrusted_draft_closed_and_moved_heads():
@@ -1030,3 +1033,88 @@ def test_list_open_reads_the_merge_queue_entry(monkeypatch, flag, entry, want):
     [p] = pl.list_open(CFG)
     assert p["merge_queue"] == want
     assert "isInMergeQueue mergeQueueEntry { state }" in seen[0]
+
+
+# Forgejo has no auto-merge: a completely green head recruits the pr-risk merge lane.
+FJ_GREEN = {"id": 1, "context": "ci", "status": "success"}
+FJ_APPROVE = {"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": H1,
+              "submitted_at": "2026-12-01T00:00:00Z", "dismissed": False}
+
+
+def fj_modes(mode, **kw):
+    get, _, _ = forgejo_api(**kw)
+    prs = pl.forgejo_prs(FJ, get)
+    return [{**p, "review_mode": mode} for p in prs]
+
+
+def test_forgejo_green_internal_head_emits_one_merge_event_per_head():
+    prs = fj_modes("none", statuses=[FJ_GREEN, {**FJ_GREEN, "id": 2, "context": "lint"}])
+    events = pl.records(FJ, prs, NOW)
+    assert [(e["work_kind"], e["evidence"]) for e in events] == [("merge", "ci-green")] * 2
+    a = events[0]["action"]
+    assert a == {"event_id": pl.event_id("forgejo:owner/infra", 7, H1, "merge"),
+                 "forge": "forgejo", "repo": "owner/infra", "pr": 7, "head": H1,
+                 "job": "merge", "item": None, "reason": "ci-green",
+                 "observed_at": "2026-11-27T08:00:00Z"}
+    assert events[0]["item"] == f"forgejo:owner/infra#7@{H1}:merge"
+    assert pl.records(FJ, prs, NOW) == events  # one head-bound event id per head
+    moved = [{**p, "head": H2, "head_ref_oid": H2} for p in prs]
+    assert pl.records(FJ, moved, NOW)[0]["event_id"] == pl.event_id("forgejo:owner/infra", 7, H2, "merge")
+    assert all(job in pl.FORGEJO_JOBS for e in events for job in [e["work_kind"]])
+
+
+def test_forgejo_red_head_recruits_the_fixer_not_a_merge():
+    red = {**FJ_GREEN, "id": 2, "context": "lint", "status": "failure"}
+    for mode in ("none", None):
+        prs = fj_modes(mode, statuses=[FJ_GREEN, red], reviews=[FJ_APPROVE])
+        assert [pl.judge(FJ, p) for p in prs] == [[("task", "ci-red")]] * 2
+
+
+@pytest.mark.parametrize("statuses", [
+    [], [{"id": 1, "context": "ci", "status": "pending"}],
+    [FJ_GREEN, {"id": 2, "context": "lint", "status": "pending"}],
+    [FJ_GREEN, {"id": 2, "context": "lint", "status": "warning"}],
+    [{"id": 1, "context": "ci", "status": "success"}, {"id": 2, "context": "ci", "status": "pending"}],
+])
+def test_forgejo_pending_or_unknown_checks_emit_nothing(statuses):
+    assert [pl.judge(FJ, p) for p in fj_modes("none", statuses=statuses)] == [[], []]
+    assert [pl.judge(FJ, p) for p in fj_modes(None, statuses=statuses, reviews=[FJ_APPROVE])] == [[], []]
+
+
+def test_forgejo_changes_requested_on_a_green_head_recruits_a_task_not_a_merge():
+    changes = {**FJ_APPROVE, "state": "REQUEST_CHANGES"}
+    later = {**FJ_APPROVE, "submitted_at": "2026-12-02T00:00:00Z"}
+    prs = fj_modes("none", statuses=[FJ_GREEN], reviews=[changes])
+    assert [pl.judge(FJ, p) for p in prs] == [[("task", "changes-requested")]] * 2
+    crew = {"user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
+            "created_at": "2026-12-01T00:00:00Z"}
+    assert [pl.judge(FJ, p) for p in fj_modes("none", statuses=[FJ_GREEN], comments=[crew])] == [
+        [("task", "changes-requested")]] * 2
+    # A later approval on the same head supersedes the change request.
+    assert [pl.judge(FJ, p) for p in fj_modes(None, statuses=[FJ_GREEN], reviews=[changes, later])] == [
+        [("merge", "ci-green")]] * 2
+
+
+def test_forgejo_held_unreadable_or_untrusted_green_heads_recruit_no_merge():
+    prs = fj_modes("none", statuses=[FJ_GREEN])
+    assert [pl.judge(FJ, {**p, "labels": ["hold"]}) for p in prs] == [[], []]
+    assert [pl.judge(FJ, {**p, "labels_complete": False}) for p in prs] == [[], []]
+    assert [pl.judge(FJ, {**p, "reviews_complete": False}) for p in prs] == [[], []]
+    assert [pl.judge(FJ, {**p, "merge_queue": "QUEUED"}) for p in prs] == [[], []]
+    assert fj_jobs(author="outsider", statuses=[FJ_GREEN]) == []
+
+
+def test_forgejo_never_emits_auto_merge():
+    for mode, reviews in (("none", []), (None, [FJ_APPROVE])):
+        for statuses in ([], [{"id": 1, "context": "ci", "status": "pending"}], [FJ_GREEN]):
+            for p in fj_modes(mode, statuses=statuses, reviews=reviews):
+                assert all(job != "auto-merge" for job, _ in pl.judge(FJ, p))
+
+
+def test_github_green_heads_are_unchanged_by_the_forgejo_merge_lane():
+    green = [{"name": "Build", "state": "SUCCESS", "required": True}]
+    assert jobs(pr(checks=green, comments=[verdict("APPROVE", H1)])) == [("auto-merge", "review-satisfied")]
+    assert jobs(pr(checks=green, review_mode="none")) == [("auto-merge", "review-satisfied")]
+    assert jobs(pr(checks=green)) == [("review", "new-head-unreviewed")]
+    [record] = pl.records(CFG, [pr(checks=green, review_mode="none")], NOW)
+    assert "forge" not in record["action"] and record["action"]["job"] == "auto-merge"
