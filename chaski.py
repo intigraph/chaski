@@ -171,6 +171,7 @@ class Reactor:
         self.runners: list = []  # stage 2 emitters, attached by main()
         self.request_budget = None  # aegis-ssvr C1: one process-wide quipu request budget
         self.reconciler = None
+        self.suspended_emitters = {}  # label -> reason its startup --describe failed
         self.scheduled = None  # Quipu ScheduledJobs runner; only with an enabled config block
         from deadline_heap import DeadlineHeap
         self.deadlines = DeadlineHeap()
@@ -443,6 +444,13 @@ class Reactor:
             lines += getattr(self, "_reconcile_lines", [])
             if self.scheduled is not None:
                 lines += _scheduled_metrics(self.scheduled)
+            if self.suspended_emitters:
+                lines += ["# HELP chaski_emitter_describe_suspended 1 while an emitter is suspended "
+                          "because its startup --describe probe failed.",
+                          "# TYPE chaski_emitter_describe_suspended gauge"]
+                for label, reason in sorted(self.suspended_emitters.items()):
+                    lines.append(f'chaski_emitter_describe_suspended{{emitter="{_esc(label)}",'
+                                 f'reason="{_esc(reason)}"}} 1')
             if self.runners:
                 lines += ["# HELP chaski_emitter_outbox_pending Events queued and not yet received.",
                           "# TYPE chaski_emitter_outbox_pending gauge"]
@@ -961,7 +969,7 @@ def run_consumer(args) -> int:
 
             conn = emitter.connect(args.emitter_db or args.state.with_name("emitter.db"))
             budget = emitter.WriteBudget(args.emitter_write_interval)  # ONE, shared by all
-            from incremental import AdapterBudget, ChangeFeed, ChangeRunner
+            from incremental import AdapterBudget, ChangeFeed, ChangeRunner, DescribeFailed
 
             drain = AdapterBudget(args.adapter_drain_interval)  # ONE, shared by change emitters
             rate = getattr(args, "request_budget_rate", 0.0) or 0.0
@@ -980,11 +988,18 @@ def run_consumer(args) -> int:
                                     " change-driven emitters with budget-capped adapters")
                 sink = make_sink(e, definition, args.quipu)
                 sinks.append(sink)  # retain custody even if runner construction fails
-                reactor.runners.append(
-                    ChangeRunner(e, conn, sink, budget, drain, request_budget=requests,
-                                 call_requests=args.adapter_call_requests) if e.change_driven and requests
-                    else ChangeRunner(e, conn, sink, budget, drain) if e.change_driven
-                    else emitter.Runner(e, conn, sink, budget))
+                try:
+                    reactor.runners.append(
+                        ChangeRunner(e, conn, sink, budget, drain, request_budget=requests,
+                                     call_requests=args.adapter_call_requests) if e.change_driven and requests
+                        else ChangeRunner(e, conn, sink, budget, drain) if e.change_driven
+                        else emitter.Runner(e, conn, sink, budget))
+                except DescribeFailed as exc:
+                    # One adapter's failed probe suspends that emitter only; the
+                    # process and every other emitter keep running. The gauge
+                    # below alerts until a restart describes it successfully.
+                    reactor.suspended_emitters[e.label] = exc.reason
+                    LOG.error("emitter %s SUSPENDED: %s", e.label, exc)
             changing = [r for r in reactor.runners if r.emitter.change_driven]
             if changing:
                 reactor.change_feed = ChangeFeed(reactor.quipu, changing)

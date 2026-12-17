@@ -21,3 +21,18 @@ tests:
             exp_annotations:
               summary: 'Emitter stuck cannot fit one item in the request burst'
               description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'
+  - interval: 1m
+    input_series:
+      - series: 'chaski_emitter_describe_suspended{emitter="bad",reason="exit"}'
+        values: '1x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ChaskiEmitterDescribeSuspended
+        exp_alerts:
+          - exp_labels:
+              emitter: bad
+              reason: exit
+              severity: warning
+            exp_annotations:
+              summary: 'Emitter bad is suspended: --describe failed (exit)'
+              description: 'The adapter failed its startup --describe probe, so chaski runs without this emitter while every other emitter continues. Fix the adapter and restart chaski to resume it.'

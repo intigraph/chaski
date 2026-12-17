@@ -9,3 +9,10 @@ groups:
         annotations:
           summary: 'Emitter {{ $labels.emitter }} cannot fit one item in the request burst'
           description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'
+      - alert: ChaskiEmitterDescribeSuspended
+        expr: chaski_emitter_describe_suspended == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Emitter {{ $labels.emitter }} is suspended: --describe failed ({{ $labels.reason }})'
+          description: 'The adapter failed its startup --describe probe, so chaski runs without this emitter while every other emitter continues. Fix the adapter and restart chaski to resume it.'
