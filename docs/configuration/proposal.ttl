@@ -1,0 +1,87 @@
+@prefix p: <urn:example:reaction-profile:> .
+@prefix q: <https://w3id.org/intigraph/quipu/ns#> .
+@prefix core: <https://w3id.org/intigraph/camayoc/core/ns#> .
+@prefix jobs: <http://aegis.gastown.local/ontology/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+p:ReactionRule a rdfs:Class ; rdfs:subClassOf q:Reaction .
+p:Emitter a rdfs:Class .
+p:RoutingPolicy a rdfs:Class .
+p:Sink a rdfs:Class .
+
+p:Declaration a sh:NodeShape ;
+    sh:nodeKind sh:IRI ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path q:owner ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:string ; sh:minLength 1 ] .
+
+p:Interval a sh:PropertyShape ;
+    sh:path q:schedule ; sh:minCount 1 ; sh:maxCount 1 ;
+    sh:datatype xsd:string ; sh:minLength 1 .
+
+p:ReactionRuleShape a sh:NodeShape ;
+    sh:targetClass p:ReactionRule ; sh:node p:Declaration ;
+    sh:class q:Reaction ;
+    sh:property [ sh:path core:enabled ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
+    sh:property [ sh:path core:condition ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path q:severity ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:in ( "info" "warning" "critical" "page" ) ] ;
+    sh:property [ sh:path core:action ; sh:minCount 1 ; sh:in ( "alert" "page" "bead" "webhook" ) ] ;
+    sh:property [ sh:path core:triggerKind ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:xone (
+        [ sh:property [ sh:path core:triggerKind ; sh:hasValue "schedule" ],
+                      p:Interval, [ sh:path core:eventTypes ; sh:maxCount 0 ] ]
+        [ sh:property [ sh:path core:triggerKind ; sh:hasValue "event" ],
+                      [ sh:path core:eventTypes ; sh:minCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ],
+                      [ sh:path q:schedule ; sh:maxCount 0 ] ]
+    ) ;
+    sh:property [ sh:path p:recruitsAgentType ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+                  sh:class jobs:AgentType ; sh:node jobs:AgentTypeShape ] .
+
+p:EmitterShape a sh:NodeShape ;
+    sh:targetClass p:Emitter ; sh:node p:Declaration ; sh:property p:Interval ;
+    sh:property [ sh:path p:trigger ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:in ( "schedule" "changes" "external" ) ] ;
+    sh:property [ sh:path p:event ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path p:key ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path p:from ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+    sh:property [ sh:path p:to ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+    sh:property [ sh:path p:baselineEmits ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
+    sh:or (
+        [ sh:property [ sh:path p:trigger ; sh:hasValue "external" ],
+                      [ sh:path p:baselineEmits ; sh:hasValue true ],
+                      [ sh:path p:adapter ; sh:maxCount 0 ] ]
+        [ sh:property [ sh:path p:trigger ; sh:in ( "schedule" "changes" ) ],
+                      [ sh:path p:adapter ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ]
+    ) ;
+    sh:property [ sh:path p:sink ; sh:minCount 1 ; sh:nodeKind sh:IRI ; sh:class p:Sink ] ;
+    sh:property [ sh:path p:policy ; sh:nodeKind sh:IRI ; sh:class p:RoutingPolicy ] .
+
+p:RoutingPolicyShape a sh:NodeShape ;
+    sh:targetClass p:RoutingPolicy ; sh:node p:Declaration ;
+    sh:property [ sh:path p:graph ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path p:repository ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:string ; sh:pattern "^[^/ ]+/[^/ ]+$" ] ;
+    sh:property [ sh:path p:administrator ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path p:requiredCheck ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+    sh:property [ sh:path p:windowDays ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:integer ; sh:minInclusive 1 ; sh:maxInclusive 365 ] .
+
+p:SinkShape a sh:NodeShape ;
+    sh:targetClass p:Sink ; sh:node p:Declaration ;
+    sh:property [ sh:path p:kind ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:in ( "jsonl" "graph" "command" "camayoc-command" "alertmanager" "scheduled" ) ] ;
+    sh:property [ sh:path p:binding ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:datatype xsd:string ; sh:pattern "^[A-Za-z][A-Za-z0-9_-]*$" ] ;
+    sh:or (
+        [ sh:property [ sh:path p:kind ; sh:hasValue "graph" ],
+                      [ sh:path p:reaction ; sh:minCount 1 ; sh:maxCount 1 ;
+                        sh:nodeKind sh:IRI ; sh:class q:Reaction ] ]
+        [ sh:not [ sh:property [ sh:path p:kind ; sh:hasValue "graph" ] ] ;
+          sh:property [ sh:path p:reaction ; sh:maxCount 0 ] ]
+    ) .
