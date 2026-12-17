@@ -10,6 +10,9 @@ action the current head needs:
             required checks are red (fix and push to the PR branch)
     auto-merge  review gate satisfied (including review_mode=none); st enables
                 GitHub auto-merge at that head while required checks may run
+    merge   Forgejo only (no native auto-merge): every reported check on the
+            head is green and no REQUEST CHANGES stands; reason `ci-green`
+            recruits the deterministic pr-risk merge lane, never an agent
 
 Each record carries the fixed event-contract line as `action`; an emitter
 with `sink: {jsonl: {path: ..., project: action}}` writes exactly that line:
@@ -88,6 +91,8 @@ PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 # a fix job and never counts as green.
 FAIL = {"FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 JOBS = ("review", "task", "auto-merge")
+# Forgejo has no auto-merge: a completely green head recruits the pr-risk merge lane.
+FORGEJO_JOBS = ("review", "task", "merge")
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR",
                 "FIRST_TIMER", "MANNEQUIN", "NONE"}
@@ -382,6 +387,23 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
         out.append(("review", "new-head-unreviewed"))
     elif verdicts and verdicts[-1] == "approve":
         out.append(("auto-merge", "review-satisfied"))
+    if cfg.forge == "forgejo":
+        out = forgejo_landing(cfg, pr, verdicts, checks, out)
+    return out
+
+
+def forgejo_landing(cfg: Config, pr: dict, verdicts: list[str] | None, checks: str,
+                    out: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Forgejo has no auto-merge to hand a head to, so `auto-merge` is never
+    emitted there. A completely green head instead recruits `merge` with
+    reason `ci-green`: the deterministic pr-risk lane, which decides the tier
+    and refuses anything not ready at that exact head. Red, a standing
+    REQUEST CHANGES, a hold label, pending, unknown checks or unreadable
+    verdicts recruit no merge. An unreviewed head still recruits its review."""
+    out = [j for j in out if j[0] != "auto-merge"]
+    if (checks == "green" and verdicts is not None and not (verdicts and verdicts[-1] == "changes")
+            and not held(cfg, pr)):
+        out.append(("merge", "ci-green"))
     return out
 
 
