@@ -278,6 +278,8 @@ def forgejo_get(draft=False, mergeable=True, date=OLD):
 
     def get(cfg, path):
         calls.append(path)
+        if path.endswith("/comments"):
+            return []
         if "page=" in path:
             if "page=1" not in path:
                 return []
@@ -296,6 +298,7 @@ def test_forgejo_reader_checks_draft_verdicts():
     get, calls = forgejo_get(draft=True)
     p, = bs.forgejo_prs(FJ, get)
     assert (p["forge"], p["draft"]) == ("forgejo", True)
+    assert any(c.endswith("/comments") for c in calls)
     assert any("/reviews" in c for c in calls)
     assert not any("/git/commits/" in c for c in calls)
     assert cls(p, FJ) == ("draft-or-stale", "finish-or-close")
