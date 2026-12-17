@@ -4,7 +4,10 @@
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix ex: <https://example.org/config/> .
 
-ex:rule a p:ReactionRule, q:Reaction ;
+ex:performer a p:AgentType .
+
+ex:rule p:recruitsAgentType ex:performer ;
+    a p:ReactionRule, q:Reaction ;
     rdfs:label "review" ; q:owner "operator" ; core:enabled false ;
     core:condition "SELECT ?focus WHERE { ?focus a <https://example.org/Review> }" ;
     q:severity "info" ; core:action "alert" ;

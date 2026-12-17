@@ -1,7 +1,6 @@
 @prefix p: <urn:example:reaction-profile:> .
 @prefix q: <https://w3id.org/intigraph/quipu/ns#> .
 @prefix core: <https://w3id.org/intigraph/camayoc/core/ns#> .
-@prefix jobs: <http://aegis.gastown.local/ontology/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix sh: <http://www.w3.org/ns/shacl#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
@@ -40,7 +39,7 @@ p:ReactionRuleShape a sh:NodeShape ;
                       [ sh:path q:schedule ; sh:maxCount 0 ] ]
     ) ;
     sh:property [ sh:path p:recruitsAgentType ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
-                  sh:class jobs:AgentType ; sh:node jobs:AgentTypeShape ] .
+                  sh:class p:AgentType ] .
 
 p:EmitterShape a sh:NodeShape ;
     sh:targetClass p:Emitter ; sh:node p:Declaration ; sh:property p:Interval ;

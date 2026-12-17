@@ -25,6 +25,8 @@ jobs:
         with:
           version: "0.12.0"
       - run: uv sync --locked
+      - name: Validate configuration shapes and invocation register
+        run: uv run --no-project --with pyshacl==0.40.2 python docs/configuration/check.py
       # A run that collects nothing must not pass: -p no:cacheprovider keeps
       # it hermetic, and the count check fails an empty suite.
       - run: uv run --locked python -m pytest -q -p no:cacheprovider
