@@ -854,7 +854,11 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
             if skipped(cfg, {**normalized, "draft": False} if keep_drafts else normalized):
                 continue
             reviews = _forgejo_pages(cfg, path + "/reviews", get)
-            comments = _forgejo_pages(cfg, f"{root}/issues/{number}/comments", get)
+            # Issue comments support since/before only. Page parameters repeat
+            # the entire thread, so read it once under the response size cap.
+            comments = get(cfg, f"{root}/issues/{number}/comments")
+            if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
+                raise ValueError("Forgejo comments unreadable")
             statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
             # API status IDs are monotonic. Collapse reruns before judging.
             statuses.sort(key=lambda c: c["id"])

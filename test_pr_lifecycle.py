@@ -706,6 +706,8 @@ def forgejo_api(*, reviews=(), comments=(), statuses=(), final=None, author="aut
 
     def get(cfg, path):
         calls.append(path)
+        if path.split("?", 1)[0].endswith("/comments"):
+            return list(comments)
         if "page=" in path:
             base, query = path.split("?", 1)
             if "page=1" not in query:
@@ -714,13 +716,27 @@ def forgejo_api(*, reviews=(), comments=(), statuses=(), final=None, author="aut
                 return [copy.deepcopy(detail)]
             if base.endswith("/reviews"):
                 return list(reviews)
-            if base.endswith("/comments"):
-                return list(comments)
             if "/statuses/" in base:
                 return list(statuses)
         seen[path] = seen.get(path, 0) + 1
         return copy.deepcopy(final if final is not None and seen[path] > 1 else detail)
     return get, calls, detail
+
+
+def test_forgejo_reads_unpaginated_issue_comments_once_per_pr():
+    get, calls, _ = forgejo_api(comments=[{"user": {"login": "crew"}, "body": "note",
+                                          "created_at": "2026-01-01T00:00:00Z"}])
+    prs = pl.forgejo_prs(FJ, get)
+    assert [path for path in calls if "/comments" in path] == [
+        f"repos/{repo}/issues/7/comments" for repo in FJ.repos]
+    assert [p["comments"][0]["body"] for p in prs] == ["note", "note"]
+
+
+@pytest.mark.parametrize("invalid", [{}, [None]])
+def test_forgejo_rejects_invalid_comment_response(invalid):
+    get, _, _ = forgejo_api()
+    with pytest.raises(ValueError, match="comments unreadable"):
+        pl.forgejo_prs(FJ, lambda cfg, path: invalid if "/comments" in path else get(cfg, path))
 
 
 def fj_jobs(**kw):
