@@ -15,12 +15,12 @@ this checkout. Keep these distinctions when comparing the two hosts.
 
 | Host or role | Authority to check for effective values | Inputs and custody |
 |---|---|---|
-| Vati user services | Workstation operator via the deployment repository's `ansible/host_vars/localhost.yml` overriding `roles/pr_lifecycle/defaults/main.yml`. The role's tasks and templates render the files. | Under `~/.config/chaski/`, timer adapters use `pr-lifecycle.yaml` and `forgejo-pr-lifecycle.yaml`. Graph service uses `github-routing-rules.yaml`, `github-routing-emitters.yaml`, `github-change-source.json` and `github-routing.yaml`. The latter feeds both route selection and delivery. Optional check-failure helper owns `pr-check-failure-trigger.yaml` and its spool. |
-| Vati routing | Portfolio owner supplies required workflows by repository, administrator and verdict logins. Template selects triage, disables merge and clears release jobs. Only repositories with selections enter the map. | The role supplies executable prefixes for the work-item client and spawner, graph credential path and metrics port. User service owns `~/.local/state/chaski/` including `github-cursor.json`, `github-emitter.db`, `github-work.db`, git cache and PR, main-red and ready-work JSONL files. Effective flags, overrides and enablement require unit read-back. |
+| Crew host user services | The workstation operator sets overrides in the deployment's configuration. Service templates render the files. | Under `~/.config/chaski/`, timer adapters use `pr-lifecycle.yaml` and `forgejo-pr-lifecycle.yaml`. Graph service uses `github-routing-rules.yaml`, `github-routing-emitters.yaml`, `github-change-source.json` and `github-routing.yaml`. The latter feeds both route selection and delivery. Optional check-failure helper owns `pr-check-failure-trigger.yaml` and its spool. |
+| Crew host routing | Portfolio owner supplies required workflows by repository, administrator and verdict logins. Template selects triage, disables merge and clears release jobs. Only repositories with selections enter the map. | The deployment supplies executable prefixes for the work-item client and spawner, graph credential path and metrics port. User service owns `~/.local/state/chaski/` including `github-cursor.json`, `github-emitter.db`, `github-work.db`, git cache and PR, main-red and ready-work JSONL files. Effective flags, overrides and enablement require unit read-back. |
 | Mac | Local installation operator controls service arguments, environment, credential references and state root. Actual writer, enrollment, overrides and enabled readers **unknown**. | Earlier enrollment evidence concerns package selection only. No confirmed Mac plist or rendered configuration. Apply every reader row below to the Mac as well. Neither a Linux path nor a sample notification file is evidence of a Mac installation. |
-| Separate automation service | Deployment operator via `roles/automation_server/{defaults,tasks,templates}`, especially `chaski.service.j2`, `chaski-rules.yaml.j2` and `chaski-emitters.yaml.j2`. Ingress portfolio supplies activity repos. | System unit uses `/etc/chaski/rules.yaml` (canary), optional `emitters.yaml`, credential files and activity config, `/var/lib/chaski/{cursor.json,emitter.db,github-notify.db}`. Unit sets endpoint, metrics and poll flags, optional budgets, write interval and explicit stream choice. Do not attribute these to either workstation without evidence. |
+| Automation host | The deployment operator manages the service, rule and emitter templates. Ingress portfolio supplies activity repos. | System unit uses `/etc/chaski/rules.yaml` (canary), optional `emitters.yaml`, credential files and activity config, `/var/lib/chaski/{cursor.json,emitter.db,github-notify.db}`. Unit sets endpoint, metrics and poll flags, optional budgets, write interval and explicit stream choice. Do not attribute these to either workstation without evidence. |
 
-The Vati graph unit template checks the source identity with
+The crew host's graph unit template checks the source identity with
 `--check-change-source` before starting the stream. It sets `--quipu`, `--rules`,
 `--state`, `--emitters`, `--emitter-db`, `--metrics-port`, `--changes-stream`
 and optionally `--adapter-drain-interval`. The optional trigger helper's graph,
@@ -80,26 +80,35 @@ Every option below is **H** unless marked **G**. The service operator sets
 persistent arguments, the invoking operator owns diagnostic, migration and
 offline inputs. Output paths are included to distinguish them from sources.
 All parsers have local help (`-h`, `--help`), with `--version` where registered.
-Names below use Python module stems. See the script table for installed aliases.
+Names below use module paths without the .py suffix, with command aliases for prime, demo and disposition. See the script table for installed aliases.
 
 | Entry | Flags and actions |
 |---|---|
+| chaski_version | Shared --version option |
 | chaski | --quipu --rules --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
 | Resource and stream controls | --request-budget-rate --request-budget-burst --request-budget-max-window-rate --adapter-call-requests --reconcile --no-reconcile --reconcile-max-lag-tx --reconcile-max-backlog --reconcile-cooldown --changes-stream --no-changes-stream |
 | Source custody | --bind-change-source --check-change-source --init-change-inbox --change-source --expected-change-cursor. Identity JSON contains store_id and log_epoch. Never infer either from the last cursor. |
 | chaski prime | --brief --json --static --section --rules --emitters --state --emitter-db (alias --inbox) --metrics-url. Reads package metadata or pyproject.toml and selected local metadata. |
 | chaski demo | run/status --state --focus. Synthetic demo.json under XDG_STATE_HOME or ~/.local/state, in chaski/. |
-| once / external_event | Both --emitters --label --state (emitter database). once adds --quipu --metrics --write-interval and a sibling .lock. External event JSON comes from stdin. |
+| once | --emitters --label --state (emitter database) --quipu --metrics --write-interval and a sibling .lock. |
+| external_event | --emitters --label --state (emitter database). Event JSON comes from stdin. |
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
-| github_routes / github_watch / github_notify / github_merge_notice | All --config --quipu --fixture (episode JSON) --describe --changes. Routes adds --brief --brief-output. Notify takes deliver/digest/status and --send. Merge notice takes deliver. |
+| github_routes | --config --quipu --fixture (episode JSON) --describe --changes --brief --brief-output |
+| github_watch | --config --quipu --fixture (episode JSON) --describe --changes |
+| github_notify | --config --quipu --fixture (episode JSON) --describe --changes deliver/digest/status --send |
+| github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |
 | github_work | --config deliver or lane status --repo --json or lane release --request --outcome |
-| pr_lifecycle / main_red / ready_work | --config --fixture (PR, head or ready rows respectively). ready_work also --emitter. |
+| pr_lifecycle / main_red | --config --fixture (PR or head rows respectively) |
+| ready_work | --config --fixture (ready rows) --emitter |
 | stale_blocker | --config --emitter |
 | forgejo_main_red | --config (routing) --origin --input (run JSON), **G** --repo allowlist |
 | pr_state_backstop | --settings --config (repeatable) --fixture --jobs --ledger --emitter --backlog --execute |
 | investigate_alert | --config --generation (JSON) --emitter, **G** --max-age-s (freshness policy) |
-| failure_family_adapter / scheduled_catalogue_adapter | Former --quipu-server --policy-iri --dp --db. Latter --config --config-sha256 --describe --changes. |
-| emitter disposition / scheduled_expiry / recovery_migration | All plan/apply/verify --db --cursor --plan --expected-plan-sha256 --reason --ruling-ref. Disposition adds list, --emitter --created-before --expected-count. Expiry adds --slots --emitter --created-before --expect-never-claimed --expect-claimed-unknown. Recovery adds --log --expect-refreeze --expect-null-scope --expect-missing-prior. |
+| failure_family_adapter | --quipu-server --policy-iri --dp --db |
+| scheduled_catalogue_adapter | --config --config-sha256 --describe --changes |
+| emitter disposition | list/plan/apply/verify --db --cursor --plan --expected-plan-sha256 --reason --ruling-ref --emitter --created-before --expected-count |
+| scheduled_expiry | plan/apply/verify --db --cursor --plan --expected-plan-sha256 --reason --ruling-ref --slots --emitter --created-before --expect-never-claimed --expect-claimed-unknown |
+| recovery_migration | plan/apply/verify --db --cursor --plan --expected-plan-sha256 --reason --ruling-ref --log --expect-refreeze --expect-null-scope --expect-missing-prior |
 | state_key_migration | --db --plan --plan-json --apply --dry-run --backup |
 | source_epoch_migration | plan/apply/promote --db --before --after (protected source backups) --plan --operation --expected-cursor --state --expected-plan-sha256 --origin-db --origin-inode --staged --expected-staged-sha256 |
 
@@ -154,9 +163,12 @@ validation. An unresolved sh:node reference can otherwise impose no constraints.
 * **JobDefinition** uses the jobs pack's accepted recruitment contract.
   The historical WorkflowDefinition-only design was superseded. Keep workflow
   assignment distinct from performer selection. Resolve the proposed
-  p:recruitsAgentType to a jobs-pack AgentType, with the original
-  `AgentTypeShape` from `vendor/recruitment-shapes.ttl` loaded alongside
-  `profile-shapes.ttl`. The reference grants no capabilities. Keep workflow,
+  p:recruitsAgentType to a jobs-pack AgentType. **UNVERIFIED** — the served
+  jobs namespace and recruitment shape could not be confirmed against Quipu's
+  `/shapes` vocabulary. The offline example uses `p:AgentType` solely as a
+  placeholder for the class check. Before adoption, verify the published class
+  IRI, replace the placeholder and validate with the pinned upstream shapes.
+  The reference grants no capabilities. Keep workflow,
   version and pin checks in the existing resolver. The new link needs human
   acceptance before translating any recruitsJob, watch.job or spawner choice.
   Do not silently alias legacy recruitment and published writer terms.
@@ -168,6 +180,6 @@ An incomplete read, incompatible vocabulary, ambiguous reference or failed pin
 must inhibit dispatch. Keep the previous approved snapshot for deliberate
 rollback. Preserve outbox, leases and deduplication state across transitions.
 
-Run `uv run --no-project --with pyshacl python docs/configuration/check.py`
+Run `uv run --no-project --with pyshacl==0.40.2 python docs/configuration/check.py`
 from the repository root for offline structure and CLI inventory checks. Full recruitment
 validation requires the upstream pack and served-profile review.
