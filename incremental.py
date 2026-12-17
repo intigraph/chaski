@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import sqlite3
+import subprocess
 import time
 import urllib.parse
 
@@ -116,6 +117,37 @@ def call(emitter, request=None):
     return out
 
 
+class DescribeFailed(ProtocolError):
+    """One emitter's --describe probe failed at startup.
+
+    The caller suspends that emitter and keeps the process and every other
+    emitter running. `reason` is a bounded metric label: exit, timeout,
+    unparseable or unavailable. The message never carries raw adapter output.
+    """
+
+    def __init__(self, label, reason, detail):
+        super().__init__(f"emitter {label}: --describe failed ({reason}): {detail}")
+        self.label, self.reason, self.detail = label, reason, detail
+
+
+def describe(emitter):
+    """Run and validate one emitter's --describe probe, or raise DescribeFailed."""
+    try:
+        subscription = call(emitter)
+        attributes = strings(subscription.get("attributes"))
+        graphs = strings(subscription.get("graphs"))
+        types = strings(subscription.get("types", []))
+    except subprocess.TimeoutExpired:
+        raise DescribeFailed(emitter.label, "timeout", f"no answer within {emitter.timeout_s}s") from None
+    except ValueError as exc:  # JSON decode and protocol violations
+        raise DescribeFailed(emitter.label, "unparseable", str(exc)) from None
+    except OSError as exc:
+        raise DescribeFailed(emitter.label, "unavailable", str(exc)) from None
+    except RuntimeError as exc:  # nonzero exit or capture overflow; already redacted
+        raise DescribeFailed(emitter.label, "exit", str(exc)) from None
+    return subscription, attributes, graphs, types
+
+
 def strings(value):
     if not isinstance(value, list) or any(not isinstance(v, str) or not v for v in value):
         raise ProtocolError("expected a list of nonempty strings")
@@ -209,10 +241,7 @@ class ChangeRunner(Runner):
             if measured is not None:
                 self._measured_cost[kind] = measured
         prepare_inbox_projection(conn)
-        self.subscription = call(emitter)
-        self.attributes = strings(self.subscription.get("attributes"))
-        self.graphs = strings(self.subscription.get("graphs"))
-        self.types = strings(self.subscription.get("types", []))
+        self.subscription, self.attributes, self.graphs, self.types = describe(emitter)
         if request_budget is not None:
             if self.subscription.get("budget_cap") != 1:
                 raise ProtocolError(f"emitter {emitter.label}: the global request budget needs an"
