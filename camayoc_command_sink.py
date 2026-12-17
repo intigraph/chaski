@@ -35,8 +35,9 @@ adapter's `evidence`) descends into its decoded object.
 Delivery identity is (reaction, event id), kept in a sqlite call ledger:
 
 - `done`: the command returned an asserted receipt. A replay of the same event
-  is acknowledged without a second call. A different event of the same
-  reaction with identical bound arguments is also a duplicate.
+  is acknowledged without a second call. Only declarations with dedup: args
+  also suppress different events with identical completed arguments.
+- `rejected`: invalid arguments or a CLI validation failure. Logged and settled.
 - `pending`: the command returned a refusal or a not-yet-landed outcome. The
   sink raises, the emitter keeps the event and retries it with the SAME event
   id; nothing new is minted.
@@ -48,7 +49,9 @@ Delivery identity is (reaction, event id), kept in a sqlite call ledger:
 from __future__ import annotations
 
 import json
+import logging
 import re
+import shutil
 import sqlite3
 import subprocess
 import threading
@@ -57,6 +60,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+LOG = logging.getLogger(__name__)
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\.[a-z][a-z0-9-]{0,47}")
 PARAM = re.compile(r"[a-z][a-z0-9_]{0,47}")
 SEGMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
@@ -84,7 +88,9 @@ class Parameter:
 class Declaration:
     name: str
     parameters: tuple[Parameter, ...]
+    cy: str | None
     idempotent: bool = False
+    dedup_args: bool = False
 
     @property
     def verb(self) -> list[str]:
@@ -98,7 +104,6 @@ class Binding:
     bind: tuple[tuple[str, str, object], ...]   # (parameter, "path"|"const", value)
     match: tuple[tuple[str, object], ...]       # (dotted path, constant)
     ledger: str
-    cy: str = "cy"
     timeout_s: float = 180.0
 
 
@@ -108,13 +113,17 @@ def parse_declarations(doc) -> dict[str, Declaration]:
         return {}
     if not isinstance(doc, dict):
         raise ValueError("commands must map a declared command name to its parameters")
+    executable = shutil.which("cy")
+    cy = str(Path(executable).absolute()) if executable else None
     out = {}
     for name, spec in doc.items():
         if not isinstance(name, str) or not NAME.fullmatch(name):
             raise ValueError(f"command name {name!r} must be <interface>.<verb>")
         spec = {} if spec is None else spec
-        if not isinstance(spec, dict) or set(spec) - {"parameters", "idempotent"}:
-            raise ValueError(f"command {name}: only parameters and idempotent are declared here")
+        if not isinstance(spec, dict) or set(spec) - {"parameters", "idempotent", "dedup"}:
+            raise ValueError(f"command {name}: only parameters, idempotent and dedup are declared here")
+        if "dedup" in spec and spec["dedup"] != "args":
+            raise ValueError(f"command {name}: dedup must be args")
         if type(spec.get("idempotent", False)) is not bool:
             raise ValueError(f"command {name}: idempotent must be a boolean")
         raw = spec.get("parameters") or {}
@@ -136,7 +145,8 @@ def parse_declarations(doc) -> dict[str, Declaration]:
                 raise ValueError(f"command {name}.{key}: a boolean is a flag, not positional")
             params.append(Parameter(key, bool(p.get("positional")), boolean,
                                     bool(p.get("optional")) or boolean))
-        out[name] = Declaration(name, tuple(params), spec.get("idempotent", False))
+        out[name] = Declaration(name, tuple(params), cy, spec.get("idempotent", False),
+                                dedup_args=spec.get("dedup") == "args")
     return out
 
 
@@ -154,8 +164,8 @@ def _constant(value, what: str):
 
 def parse_binding(spec, declarations: dict[str, Declaration]) -> Binding:
     """Validate one `camayoc-command:` sink against the declarations."""
-    if not isinstance(spec, dict) or set(spec) - {"command", "bind", "match", "ledger", "cy", "timeout_s"}:
-        raise ValueError("camayoc-command takes command, bind, match, ledger, cy and timeout_s")
+    if not isinstance(spec, dict) or set(spec) - {"command", "bind", "match", "ledger", "timeout_s"}:
+        raise ValueError("camayoc-command takes command, bind, match, ledger and timeout_s")
     name = spec.get("command")
     if name not in declarations:
         raise ValueError(f"camayoc-command names undeclared command {name!r}")
@@ -189,13 +199,10 @@ def parse_binding(spec, declarations: dict[str, Declaration]) -> Binding:
     ledger = spec.get("ledger")
     if not isinstance(ledger, str) or not ledger:
         raise ValueError("camayoc-command needs a ledger path")
-    cy = spec.get("cy", "cy")
-    if not isinstance(cy, str) or not cy or cy.startswith("-"):
-        raise ValueError("camayoc-command cy must name the Camayoc CLI")
     timeout = spec.get("timeout_s", 180)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 900:
         raise ValueError("camayoc-command timeout_s must be in (0, 900]")
-    return Binding(declaration, tuple(bind), guards, ledger, cy, float(timeout))
+    return Binding(declaration, tuple(bind), guards, ledger, float(timeout))
 
 
 _MISSING = object()
@@ -240,7 +247,9 @@ def bound_arguments(binding: Binding, event: dict) -> dict:
 
 def command_argv(binding: Binding, arguments: dict) -> list[str]:
     """`cy <interface> <verb>` with positionals in declared order, then options."""
-    argv = [binding.cy, *binding.declaration.verb]
+    if binding.declaration.cy is None:
+        raise FileNotFoundError("cy missing on PATH at config load")
+    argv = [binding.declaration.cy, *binding.declaration.verb]
     for p in binding.declaration.parameters:
         if p.name not in arguments:
             continue
@@ -267,13 +276,26 @@ class CallLedger:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         # One sink owns this connection; its runner may deliver from another thread.
         self.db = sqlite3.connect(str(path), check_same_thread=False)
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            schema = self.db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='command_calls'").fetchone()
+            if schema and "'rejected'" not in schema[0]:
+                # SQLite requires rebuilding the table to widen the state CHECK.
+                self.db.execute("ALTER TABLE command_calls RENAME TO command_calls_old")
+                self._create_table()
+                self.db.execute("INSERT INTO command_calls SELECT * FROM command_calls_old")
+                self.db.execute("DROP TABLE command_calls_old")
+            elif not schema:
+                self._create_table()
+
+    def _create_table(self):
         self.db.execute(
-            "CREATE TABLE IF NOT EXISTS command_calls (reaction TEXT NOT NULL, event_id TEXT NOT NULL,"
+            "CREATE TABLE command_calls (reaction TEXT NOT NULL, event_id TEXT NOT NULL,"
             " command TEXT NOT NULL, args_sha256 TEXT NOT NULL,"
-            " state TEXT NOT NULL CHECK(state IN ('claimed','pending','done','skipped','unknown')),"
+            " state TEXT NOT NULL CHECK(state IN ('claimed','pending','done','skipped','unknown','rejected')),"
             " attempts INTEGER NOT NULL DEFAULT 0, first_at REAL NOT NULL, last_at REAL NOT NULL,"
             " outcome TEXT, PRIMARY KEY (reaction, event_id))")
-        self.db.commit()
 
     def get(self, reaction: str, event_id: str):
         return self.db.execute("SELECT state, args_sha256, attempts, outcome FROM command_calls"
@@ -313,6 +335,11 @@ class CamayocCommandSink:
         with self._lock:
             self._deliver(event)
 
+    def _reject(self, event_id: str, digest: str, reason: str) -> None:
+        name = self.binding.declaration.name
+        self.ledger.set(self.reaction, event_id, name, digest, "rejected", self._clock(), _bounded(reason))
+        LOG.error("reaction %s event %s command %s rejected: %s", self.reaction, event_id, name, _bounded(reason))
+
     def _deliver(self, event: dict) -> None:
         event_id = event.get("event_id")
         if not isinstance(event_id, str) or not event_id:
@@ -320,24 +347,29 @@ class CamayocCommandSink:
         name = self.binding.declaration.name
         now = self._clock()
         row = self.ledger.get(self.reaction, event_id)
-        if row is not None and row[0] in ("done", "skipped"):
+        if row is not None and row[0] in ("done", "skipped", "rejected"):
             return  # this event was already settled: never a second run
+        if row is not None and row[0] in ("claimed", "unknown") and not self.binding.declaration.idempotent:
+            self.ledger.set(self.reaction, event_id, name, row[1], "unknown", now)
+            raise ExecutionUnknown(f"{name}: an earlier call for {event_id} has no observed outcome;"
+                                   " it is not run again")
         if any(lookup(event, path) != want for path, want in self.binding.match):
             self.ledger.set(self.reaction, event_id, name, "", "skipped", now, "match did not hold")
             return
-        arguments = bound_arguments(self.binding, event)
+        try:
+            arguments = bound_arguments(self.binding, event)
+        except ValueError as exc:
+            self._reject(event_id, "", str(exc))
+            return
         digest = sha256(json.dumps([name, arguments], sort_keys=True).encode()).hexdigest()
-        earlier = self.ledger.done_with(self.reaction, name, digest)
+        earlier = (self.ledger.done_with(self.reaction, name, digest)
+                   if self.binding.declaration.dedup_args else None)
         if earlier is not None:
             self.ledger.set(self.reaction, event_id, name, digest, "done", now, f"duplicate of {earlier}")
             return
-        if row is not None and row[0] in ("claimed", "unknown") and not self.binding.declaration.idempotent:
-            self.ledger.set(self.reaction, event_id, name, digest, "unknown", now)
-            raise ExecutionUnknown(f"{name}: an earlier call for {event_id} has no observed outcome;"
-                                   " it is not run again")
-        argv = command_argv(self.binding, arguments)
         self.ledger.set(self.reaction, event_id, name, digest, "claimed", now, attempt=True)
         try:
+            argv = command_argv(self.binding, arguments)
             done = self._run(argv, capture_output=True, text=True, timeout=self.binding.timeout_s,
                              check=False)
         except FileNotFoundError as exc:
@@ -354,5 +386,11 @@ class CamayocCommandSink:
                             _bounded(done.stdout))
             return
         outcome = _bounded(done.stdout + "\n" + done.stderr)
+        # Camayoc also reports an external recipe precondition failure as exit 2.
+        retryable = (self.binding.declaration.idempotent
+                     and (done.stdout + "\n" + done.stderr).strip() == "REFUSED: external command failed")
+        if done.returncode == 2 and not retryable:
+            self._reject(event_id, digest, f"cy exited 2: {outcome}")
+            return
         self.ledger.set(self.reaction, event_id, name, digest, "pending", self._clock(), outcome)
         raise Pending(f"{name} exited {done.returncode}: {outcome[:300]}")

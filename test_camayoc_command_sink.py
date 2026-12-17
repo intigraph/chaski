@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sqlite3
 import subprocess
 import sys
 from datetime import datetime
@@ -60,6 +61,11 @@ def routing(**release_cfg):
         "repos": {RIKUY: {"enabled_kinds": ["install"], "release": {"jobs": ["install"], **release_cfg}}}})
 
 
+@pytest.fixture(autouse=True)
+def cy_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+
 def fake_cy(tmp_path, answers):
     """A recording `cy`: answers are consumed in order, the last one repeats."""
     calls, plan = tmp_path / "calls.jsonl", tmp_path / "answers.json"
@@ -76,14 +82,14 @@ print(out)
 sys.exit(code)
 """)
     exe.chmod(0o755)
-    return exe, calls
+    return calls
 
 
 def recorded(calls):
     return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
 
 
-def rules(tmp_path, exe, commands=None, sink=None):
+def rules(tmp_path, commands=None, sink=None):
     path = tmp_path / "emitters.yaml"
     path.write_text(json.dumps({
         "commands": commands if commands is not None else {
@@ -93,14 +99,14 @@ def rules(tmp_path, exe, commands=None, sink=None):
             "schedule": "PT1H", "owner": "hammond", "event": "work_requested",
             "from": gr.WAIT, "to": gr.READY, "baseline_emits": True,
             "sink": {"camayoc-command": sink or {
-                "command": "brief.rikuy-pin", "cy": str(exe), "ledger": str(tmp_path / "calls.db"),
+                "command": "brief.rikuy-pin", "ledger": str(tmp_path / "calls.db"),
                 "bind": {"tag": {"path": "evidence.facts.tag"}},
                 "match": {"evidence.facts.prerelease": False}}}}]}))
     return path
 
 
-def pipeline(tmp_path, exe, episodes, cfg=None):
-    (e, sink_cfg), = chaski.load_emitters(rules(tmp_path, exe))
+def pipeline(tmp_path, episodes, cfg=None):
+    (e, sink_cfg), = chaski.load_emitters(rules(tmp_path))
     sink = chaski.make_sink(e, sink_cfg, "http://quipu.invalid")
     conn = connect(tmp_path / "emitter.db")
     cfg = cfg or routing()
@@ -113,8 +119,8 @@ def pipeline(tmp_path, exe, episodes, cfg=None):
 
 
 def test_published_and_released_pair_yields_one_pin_call_with_the_tag(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
-    conn, e, sink, now = pipeline(tmp_path, exe,
+    calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
+    conn, e, sink, now = pipeline(tmp_path,
                                   [release("release.published"), release("release.released")])
     assert deliver_pending(conn, sink, now, e.label) == (1, 0)
     assert recorded(calls) == [["brief", "rikuy-pin", TAG]]
@@ -128,9 +134,9 @@ def test_published_and_released_pair_yields_one_pin_call_with_the_tag(tmp_path):
 
 
 def test_a_pending_landing_retries_by_the_same_event_and_never_pins_twice(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[2, "REFUSED: external command failed"],
+    calls = fake_cy(tmp_path, [[2, "REFUSED: external command failed"],
                                     [0, json.dumps(PIN)]])
-    conn, e, sink, now = pipeline(tmp_path, exe, [release("release.published")])
+    conn, e, sink, now = pipeline(tmp_path, [release("release.published")])
     assert deliver_pending(conn, sink, now, e.label) == (0, 1)
     (event_id, attempts, error), = conn.execute("SELECT event_id, attempts, last_error FROM outbox").fetchall()
     assert attempts == 1 and "REFUSED" in error
@@ -145,25 +151,27 @@ def test_a_pending_landing_retries_by_the_same_event_and_never_pins_twice(tmp_pa
 
 
 def test_a_prerelease_does_nothing(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
+    calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
     pre = [release("release.published", "rikuy-v1.3.0-rc.1", prerelease=True),
            release("release.released", "rikuy-v1.3.0-rc.1", prerelease=True)]
-    conn, e, sink, now = pipeline(tmp_path, exe, pre)
+    conn, e, sink, now = pipeline(tmp_path, pre)
     assert conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 0
     # Even when the routing admits prereleases, the reaction's match holds it back.
     admit = tmp_path / "admit"
     admit.mkdir()
-    conn, e, sink, now = pipeline(admit, exe, pre, routing(include_prereleases=True))
+    conn, e, sink, now = pipeline(admit, pre, routing(include_prereleases=True))
     assert deliver_pending(conn, sink, now, e.label) == (1, 0)
     assert recorded(calls) == []
     (event_id,), = conn.execute("SELECT event_id FROM outbox").fetchall()
     assert sink.ledger.get(e.label, event_id)[0] == "skipped"
 
 
-def binding(tmp_path, exe, idempotent=True, **sink):
-    declared = ccs.parse_declarations(
-        {"brief.rikuy-pin": {"idempotent": idempotent, "parameters": {"tag": {"positional": True}}}})
-    return ccs.parse_binding({"command": "brief.rikuy-pin", "cy": str(exe), "ledger": str(tmp_path / "l.db"),
+def binding(tmp_path, idempotent=True, dedup=None, **sink):
+    spec = {"idempotent": idempotent, "parameters": {"tag": {"positional": True}}}
+    if dedup:
+        spec["dedup"] = dedup
+    declared = ccs.parse_declarations({"brief.rikuy-pin": spec})
+    return ccs.parse_binding({"command": "brief.rikuy-pin", "ledger": str(tmp_path / "l.db"),
                               "bind": {"tag": {"path": "evidence.facts.tag"}}, **sink}, declared)
 
 
@@ -171,45 +179,47 @@ def event(event_id, tag=TAG):
     return {"event_id": event_id, "evidence": json.dumps({"facts": {"tag": tag, "prerelease": False}})}
 
 
-def test_distinct_event_ids_for_one_tag_still_pin_once(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
-    sink = ccs.CamayocCommandSink("rikuy-release-pin", binding(tmp_path, exe))
+@pytest.mark.parametrize("dedup, count", [(None, 2), ("args", 1)])
+def test_distinct_events_with_identical_arguments(tmp_path, dedup, count):
+    calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
+    sink = ccs.CamayocCommandSink("rikuy-release-pin", binding(tmp_path, dedup=dedup))
     sink.deliver(event("published"))
     sink.deliver(event("released"))
-    assert recorded(calls) == [["brief", "rikuy-pin", TAG]]
+    sink.deliver(event("released"))
+    assert recorded(calls) == [["brief", "rikuy-pin", TAG]] * count
     assert sink.ledger.get("rikuy-release-pin", "released")[0] == "done"
     sink.deliver(event("next", "rikuy-v1.2.4"))
     assert recorded(calls)[-1] == ["brief", "rikuy-pin", "rikuy-v1.2.4"]
 
 
 def test_no_observed_outcome_is_never_rerun_for_a_non_idempotent_command(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
+    calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
 
     def timeout(argv, **kw):
         subprocess.run(argv, **kw)
         raise subprocess.TimeoutExpired(argv, kw["timeout"])
 
-    once = ccs.CamayocCommandSink("r", binding(tmp_path, exe, idempotent=False), run=timeout)
+    once = ccs.CamayocCommandSink("r", binding(tmp_path, idempotent=False), run=timeout)
     with pytest.raises(ccs.ExecutionUnknown):
         once.deliver(event("e1"))
-    again = ccs.CamayocCommandSink("r", binding(tmp_path, exe, idempotent=False))
+    again = ccs.CamayocCommandSink("r", binding(tmp_path, idempotent=False))
     with pytest.raises(ccs.ExecutionUnknown):
         again.deliver(event("e1"))
     assert len(recorded(calls)) == 1 and again.ledger.get("r", "e1")[0] == "unknown"
     # A declared idempotent command may be called again: Camayoc returns its no-op receipt.
-    idem = ccs.CamayocCommandSink("r", binding(tmp_path, exe, idempotent=True))
+    idem = ccs.CamayocCommandSink("r", binding(tmp_path, idempotent=True))
     idem.deliver(event("e1"))
     assert len(recorded(calls)) == 2 and idem.ledger.get("r", "e1")[0] == "done"
 
 
 def test_an_undeclared_command_is_refused_at_load_and_never_run(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
+    calls = fake_cy(tmp_path, [[0, json.dumps(PIN)]])
     with pytest.raises(chaski.RuleError, match="undeclared command 'brief.other'"):
-        chaski.load_emitters(rules(tmp_path, exe, sink={
-            "command": "brief.other", "cy": str(exe), "ledger": str(tmp_path / "x.db"),
+        chaski.load_emitters(rules(tmp_path, sink={
+            "command": "brief.other", "ledger": str(tmp_path / "x.db"),
             "bind": {"tag": {"path": "evidence.facts.tag"}}}))
     with pytest.raises(chaski.RuleError, match="undeclared command"):
-        chaski.load_emitters(rules(tmp_path, exe, commands={}))
+        chaski.load_emitters(rules(tmp_path, commands={}))
     assert recorded(calls) == []
 
 
@@ -224,15 +234,15 @@ def test_an_undeclared_command_is_refused_at_load_and_never_run(tmp_path):
 ])
 def test_the_bind_is_a_dotted_path_or_a_constant(tmp_path, bind, message):
     with pytest.raises(chaski.RuleError, match=message):
-        chaski.load_emitters(rules(tmp_path, "cy", sink={
+        chaski.load_emitters(rules(tmp_path, sink={
             "command": "brief.rikuy-pin", "ledger": str(tmp_path / "x.db"), "bind": bind}))
 
 
 def test_constants_options_and_flags_build_a_fixed_cy_argv(tmp_path):
-    exe, calls = fake_cy(tmp_path, [[0, "{}"]])
+    calls = fake_cy(tmp_path, [[0, "{}"]])
     declared = ccs.parse_declarations({"st.ephemeral-recruit": {"parameters": {
         "kind": {"positional": True}, "pr": {"optional": True}, "dry_run": {"type": "boolean"}}}})
-    b = ccs.parse_binding({"command": "st.ephemeral-recruit", "cy": str(exe), "ledger": str(tmp_path / "l.db"),
+    b = ccs.parse_binding({"command": "st.ephemeral-recruit", "ledger": str(tmp_path / "l.db"),
                            "bind": {"kind": {"const": "triage"}, "pr": {"path": "facts.pr"},
                                     "dry_run": {"const": True}}}, declared)
     sink = ccs.CamayocCommandSink("r", b)
@@ -240,8 +250,8 @@ def test_constants_options_and_flags_build_a_fixed_cy_argv(tmp_path):
     sink.deliver({"event_id": "b", "facts": {}})
     assert recorded(calls) == [["st", "ephemeral-recruit", "triage", "--pr", "17", "--dry-run"],
                                ["st", "ephemeral-recruit", "triage", "--dry-run"]]
-    with pytest.raises(ValueError, match="not a safe argument value"):
-        sink.deliver({"event_id": "c", "facts": {"pr": "--exec=/bin/sh"}})
+    sink.deliver({"event_id": "c", "facts": {"pr": "--exec=/bin/sh"}})
+    assert sink.ledger.get("r", "c")[0] == "rejected"
     assert len(recorded(calls)) == 2
 
 
@@ -258,3 +268,49 @@ def test_the_legacy_argv_sink_still_loads_beside_graph(tmp_path):
             "label": "both", "command": ["adapter"], "schedule": "PT1H", "owner": "hammond",
             "sink": {"command": {"argv": ["deliver"]}, "camayoc-command": {"command": "brief.rikuy-pin"}}}]}))
         chaski.load_emitters(path)
+
+
+def test_reaction_cannot_select_executable(tmp_path):
+    with pytest.raises(chaski.RuleError, match="camayoc-command"):
+        chaski.load_emitters(rules(tmp_path, sink={
+            "command": "brief.rikuy-pin", "cy": "/bin/sh", "ledger": str(tmp_path / "l.db"),
+            "bind": {"tag": {"const": TAG}}}))
+
+
+def test_usage_error_settles_outbox_and_surfaces_rejection(tmp_path, caplog):
+    calls = fake_cy(tmp_path, [[2, "REFUSED: invalid tag"]])
+    conn, e, sink, now = pipeline(tmp_path, [release("release.published")])
+    assert deliver_pending(conn, sink, now, e.label) == (1, 0)
+    (event_id, payload), = conn.execute("SELECT event_id, payload FROM outbox")
+    state, _, attempts, outcome = sink.ledger.get(e.label, event_id)
+    assert (state, attempts) == ("rejected", 1)
+    assert "invalid tag" in outcome and event_id in caplog.text and "rejected" in caplog.text
+    sink.deliver(json.loads(payload))
+    assert deliver_pending(conn, sink, now + 3600, e.label) == (0, 0)
+    assert len(recorded(calls)) == 1
+
+
+def test_missing_field_rejected_after_ledger_upgrade(tmp_path, caplog):
+    calls = fake_cy(tmp_path, [[0, "{}"]])
+    with sqlite3.connect(tmp_path / "l.db") as db:
+        db.execute("""CREATE TABLE command_calls (reaction TEXT, event_id TEXT, command TEXT,
+            args_sha256 TEXT, state TEXT CHECK(state IN ('claimed','pending','done','skipped','unknown')),
+            attempts INTEGER, first_at REAL, last_at REAL, outcome TEXT, PRIMARY KEY (reaction,event_id))""")
+        db.execute("INSERT INTO command_calls VALUES ('r','old','brief.rikuy-pin','','done',1,1,1,'ok')")
+    sink = ccs.CamayocCommandSink("r", binding(tmp_path))
+    sink.deliver({"event_id": "bad"})
+    assert sink.ledger.get("r", "bad")[0:3:2] == ("rejected", 0)
+    assert "bind tag" in caplog.text
+    sink.close()
+    again = ccs.CamayocCommandSink("r", binding(tmp_path))
+    again.deliver(event("bad"))
+    again.deliver(event("old"))
+    assert recorded(calls) == []
+
+
+def test_program_path_is_fixed_at_declaration_load(tmp_path, monkeypatch):
+    calls = fake_cy(tmp_path, [[0, "{}"]])
+    configured = binding(tmp_path)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    ccs.CamayocCommandSink("r", configured).deliver(event("a"))
+    assert recorded(calls) == [["brief", "rikuy-pin", TAG]]
