@@ -759,6 +759,7 @@ def list_open(cfg: Config) -> list[dict]:
 
 
 _DETAIL = """
+ state isDraft
  files(first: 100) { totalCount pageInfo { hasNextPage } nodes { path changeType } }
  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) {
    pageInfo { hasNextPage }
@@ -847,6 +848,7 @@ def workflow_change(files: dict | None) -> bool | None:
 
 
 def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> list[dict]:
+    keep_drafts = keep_drafts or cfg.stale_drafts
     todo = [p for p in prs if not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
     out = []
     for start in range(0, len(todo), MAX_BATCH):
@@ -861,6 +863,8 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
             node = ((data.get(f"p{i}") or {}).get("pullRequest")) or None
             if not node:
                 continue  # unreadable PR: unknown, no record
+            if cfg.stale_drafts and p.get("draft") and (node.get("isDraft") is not True or node.get("state") != "OPEN"):
+                continue
             commits = node["commits"]["nodes"]
             commit = commits[0]["commit"] if commits else {}
             rollup = commit.get("statusCheckRollup")
@@ -945,6 +949,7 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
     keep_drafts returns trusted drafts too, with checks and verdicts; the judge
     still skips them.
     """
+    keep_drafts = keep_drafts or cfg.stale_drafts
     out = []
     for repo in cfg.repos:
         root = f"repos/{repo}"
@@ -1015,8 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
         else:
-            prs = (forgejo_prs(cfg, keep_drafts=cfg.stale_drafts) if cfg.forge == "forgejo"
-                   else add_details(cfg, list_open(cfg), keep_drafts=cfg.stale_drafts))
+            prs = forgejo_prs(cfg) if cfg.forge == "forgejo" else add_details(cfg, list_open(cfg))
         prs = add_review_modes(cfg, prs)
         if cfg.forge == "github":
             prs = add_merge_proofs(cfg, prs)

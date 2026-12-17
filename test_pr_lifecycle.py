@@ -1197,3 +1197,23 @@ def test_draft_reoffers_without_duplicate_or_starvation(tmp_path):
     assert len(em.observe(conn, emitter, first, 1.0)) == 2
     assert len(em.observe(conn, emitter, again, 2.0)) == 1
     assert not em.observe(conn, emitter, again, 3.0)
+
+
+def test_draft_reader_rechecks_open_draft_and_uses_head_date(tmp_path, monkeypatch):
+    snapshot = draft_config(tmp_path).draft_jobs
+    cfg = pl.load_config(_write(tmp_path, f"repos: [{CFG.repos[0]}]\nstale_drafts: true\ndraft_jobs: {snapshot}\n"))
+    node = {"state": "OPEN", "isDraft": True,
+            "commits": {"nodes": [{"commit": {"oid": H1, "committedDate": draft()["last_commit_at"]}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": []}}
+
+    def graphql(cfg, query):
+        assert "committedDate" in query and "isDraft" in query
+        return {"p0": {"pullRequest": node}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    listed = [pr(draft=True)]
+    assert pl.add_details(CFG, listed) == []
+    assert len(pl.records(cfg, pl.add_details(cfg, listed), NOW)) == 1
+    node["isDraft"] = False
+    assert pl.add_details(cfg, listed) == []
