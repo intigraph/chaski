@@ -16,9 +16,16 @@ this checkout. Keep these distinctions when comparing the two hosts.
 | Host or role | Authority to check for effective values | Inputs and custody |
 |---|---|---|
 | Vati user services | Workstation operator via the deployment repository's `ansible/host_vars/localhost.yml` overriding `roles/pr_lifecycle/defaults/main.yml`. The role's tasks and templates render the files. | Under `~/.config/chaski/`, timer adapters use `pr-lifecycle.yaml` and `forgejo-pr-lifecycle.yaml`. Graph service uses `github-routing-rules.yaml`, `github-routing-emitters.yaml`, `github-change-source.json` and `github-routing.yaml`. The latter feeds both route selection and delivery. Optional check-failure helper owns `pr-check-failure-trigger.yaml` and its spool. |
-| Vati routing | Portfolio owner supplies required workflows by repository, administrator and verdict logins. Template selects triage, disables merge and clears release jobs. Only repositories with selections enter the map. | The role supplies executable prefixes for the work-item client and spawner, graph credential path and metrics port. User service owns `~/.local/state/chaski/` including `github-work.db`, git cache and PR, main-red and ready-work JSONL files. Effective flags, overrides and enablement require unit read-back. |
+| Vati routing | Portfolio owner supplies required workflows by repository, administrator and verdict logins. Template selects triage, disables merge and clears release jobs. Only repositories with selections enter the map. | The role supplies executable prefixes for the work-item client and spawner, graph credential path and metrics port. User service owns `~/.local/state/chaski/` including `github-cursor.json`, `github-emitter.db`, `github-work.db`, git cache and PR, main-red and ready-work JSONL files. Effective flags, overrides and enablement require unit read-back. |
 | Mac | Local installation operator controls service arguments, environment, credential references and state root. Actual writer, enrollment, overrides and enabled readers **unknown**. | Earlier enrollment evidence concerns package selection only. No confirmed Mac plist or rendered configuration. Apply every reader row below to the Mac as well. Neither a Linux path nor a sample notification file is evidence of a Mac installation. |
 | Separate automation service | Deployment operator via `roles/automation_server/{defaults,tasks,templates}`, especially `chaski.service.j2`, `chaski-rules.yaml.j2` and `chaski-emitters.yaml.j2`. Ingress portfolio supplies activity repos. | System unit uses `/etc/chaski/rules.yaml` (canary), optional `emitters.yaml`, credential files and activity config, `/var/lib/chaski/{cursor.json,emitter.db,github-notify.db}`. Unit sets endpoint, metrics and poll flags, optional budgets, write interval and explicit stream choice. Do not attribute these to either workstation without evidence. |
+
+The Vati graph unit template checks the source identity with
+`--check-change-source` before starting the stream. It sets `--quipu`, `--rules`,
+`--state`, `--emitters`, `--emitter-db`, `--metrics-port`, `--changes-stream`
+and optionally `--adapter-drain-interval`. The optional trigger helper's graph,
+repos, default_branch, max_age_minutes and window_days belong to routing
+policy. Its spool directory stays local.
 
 For each host, reconcile the service manager's effective argv and environment
 **names**, release and service user against the rendered files and their managing
@@ -61,7 +68,7 @@ Groups below use dotted paths relative to each record.
 | defaults and each repos override | Portfolio owner sets enabled_kinds, default_branch, review_after_minutes, required_checks, approval_sources, merge.{enabled,spacing_minutes,lease_minutes}, triage.enabled, stale_prs.{enabled,approved_after_minutes}, release.{jobs,include_prereleases,window_hours}, release_assets.{trigger_check_run,backstop_minutes}. Merge per section before validation. | triage.forgejo_url. |
 | Top-level delivery blocks | Administrator sets crew_reviews.{enabled,reviewers}, release_assets.actor, work_items.{kind,labels,priority,parent}, spawner.kind and recruitment target. | crew_reviews.{sdk_sha256,st_bin}, release_assets.{checker_argv,release_argv,timeout_s}, work_items.{argv_prefix,env,path}, spawner.{argv_prefix,env,timeout_s}. Child identity and grants stay locally bounded. |
 | [PR lifecycle](../../pr_lifecycle.py), including Forgejo variant and main_red | Forge policy owner sets repos, forge, verdict_logins, trusted_associations, trusted_logins, item_prefixes, skip_authors, skip_branch_prefixes, hold_labels, max_prs_per_repo and carry_verdicts_over_base_merges. | gh, git, git_cache, quipu_url, forgejo_url, forgejo_token_env and referenced credential, timeout_s. |
-| [ready_work](../../ready_work.py) and stale_blocker | Work queue owner sets graph and focus_epics. | sd, quipu or quipu_url, timeout_s. |
+| [ready_work](../../ready_work.py) and stale_blocker / investigate_alert | Work queue owner sets graph and focus_epics. | sd, quipu or quipu_url, timeout_s. |
 | [PR backstop settings](../../pr_state_backstop.py) | Review owner sets enabled, per_tick, per_hour, stale_days, held_labels, holds.{items,prs}, diff_bound_repos. | Jobs snapshot, lifecycle configs, ledger and locks. |
 | [Activity / notify](../../github_notify.py) and [watch](../../github_watch.py) YAML | Notification owner sets version, graph, repos, crew, bots, kinds, max_age_minutes, issue_inbox.{administrator,delivery}, ntfy.priority, watch.{item,job}. | ledger, first_line.argv, ntfy.{url,topic,token_file,timeout_s}. Treat topic as a private delivery address. |
 | [Merge notice](../../github_merge_notice.py) YAML | Display owner sets version, enabled, graph, repos, max_age_minutes, window_minutes, timezone, quiet_start, quiet_end, device.{name,denylist}, display.{duration,position,title,titleColor,titleSize,messageColor,messageSize,backgroundColor}. | ledger, sentinel kill switch, first_line.argv, device.{host,port,timeout_s}. |
@@ -86,14 +93,15 @@ Names below use Python module stems. See the script table for installed aliases.
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
 | github_routes / github_watch / github_notify / github_merge_notice | All --config --quipu --fixture (episode JSON) --describe --changes. Routes adds --brief --brief-output. Notify takes deliver/digest/status and --send. Merge notice takes deliver. |
 | github_work | --config deliver or lane status --repo --json or lane release --request --outcome |
-| pr_lifecycle / main_red / ready_work | --config --fixture (PR, head or ready rows respectively). ready_work also --emitter. stale_blocker uses --config --emitter. |
+| pr_lifecycle / main_red / ready_work | --config --fixture (PR, head or ready rows respectively). ready_work also --emitter. |
+| stale_blocker | --config --emitter |
 | forgejo_main_red | --config (routing) --origin --input (run JSON), **G** --repo allowlist |
 | pr_state_backstop | --settings --config (repeatable) --fixture --jobs --ledger --emitter --backlog --execute |
-| investigate_alert | --generation (JSON) --emitter, **G** --max-age-s (freshness policy) |
+| investigate_alert | --config --generation (JSON) --emitter, **G** --max-age-s (freshness policy) |
 | failure_family_adapter / scheduled_catalogue_adapter | Former --quipu-server --policy-iri --dp --db. Latter --config --config-sha256 --describe --changes. |
 | emitter disposition / scheduled_expiry / recovery_migration | All plan/apply/verify --db --cursor --plan --expected-plan-sha256 --reason --ruling-ref. Disposition adds list, --emitter --created-before --expected-count. Expiry adds --slots --emitter --created-before --expect-never-claimed --expect-claimed-unknown. Recovery adds --log --expect-refreeze --expect-null-scope --expect-missing-prior. |
 | state_key_migration | --db --plan --plan-json --apply --dry-run --backup |
-| source_epoch_migration | plan/apply/promote --db --before --after (evidence pages) --plan --operation --expected-cursor --state --expected-plan-sha256 --origin-db --origin-inode --staged --expected-staged-sha256 |
+| source_epoch_migration | plan/apply/promote --db --before --after (protected source backups) --plan --operation --expected-cursor --state --expected-plan-sha256 --origin-db --origin-inode --staged --expected-staged-sha256 |
 
 The host owns SQLite sidecars and lease files. [consumer_lease.py](../../consumer_lease.py)
 uses the inbox inode on Linux and separate device/inode locks under the real
@@ -122,6 +130,8 @@ continue to work as documented.
 review. Resolve ownership before minting. Existing terms keep the published
 owners in the [writer map](../../tests/fixtures/chaski-ownership.json).
 Validate a complete declaration graph plus trusted referenced records.
+See [a disabled example](example.ttl). Reject a missing upstream shape before
+validation. An unresolved sh:node reference can otherwise impose no constraints.
 
 * **ReactionRule** is a configuration profile of `q:Reaction`. Explicitly type
   it as both so old snapshots stay outside this stricter shape. Map label and
@@ -159,5 +169,5 @@ must inhibit dispatch. Keep the previous approved snapshot for deliberate
 rollback. Preserve outbox, leases and deduplication state across transitions.
 
 Run `uv run --no-project --with pyshacl python docs/configuration/check.py`
-from the repository root for offline structure checks. Full recruitment
+from the repository root for offline structure and CLI inventory checks. Full recruitment
 validation requires the upstream pack and served-profile review.
