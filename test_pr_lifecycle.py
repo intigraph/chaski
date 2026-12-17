@@ -1134,3 +1134,66 @@ def test_github_green_heads_are_unchanged_by_the_forgejo_merge_lane():
     assert jobs(pr(checks=green)) == [("review", "new-head-unreviewed")]
     [record] = pl.records(CFG, [pr(checks=green, review_mode="none")], NOW)
     assert "forge" not in record["action"] and record["action"]["job"] == "auto-merge"
+
+
+def draft_config(tmp_path, jobs=(), **overrides):
+    snapshot = tmp_path / "jobs.json"
+    snapshot.write_text(json.dumps({"complete": True, "observed_at": NOW.isoformat(), "jobs": jobs,
+                                    "recruits_last_hour": 0, "offered": [], **overrides}))
+    return pl.Config(repos=CFG.repos, stale_drafts=True, draft_jobs=str(snapshot))
+
+
+def draft(hours=49, **kw):
+    return pr(draft=True, last_commit_at=(NOW - dt.timedelta(hours=hours)).isoformat(), **kw)
+
+
+ENDED = {"state": "author-ended", "repo": CFG.repos[0], "pr": 1354, "head": H1}
+
+
+def test_draft_requires_ended_author_at_head_or_strict_commit_age(tmp_path):
+    assert not pl.records(CFG, [draft()], NOW)
+    cfg = draft_config(tmp_path)
+    assert not pl.records(cfg, [draft(48), pr(draft=True, last_commit_at="bad")], NOW)
+    [old] = pl.records(cfg, [draft()], NOW)
+    cfg = draft_config(tmp_path, [ENDED])
+    assert not pl.records(cfg, [draft(1, head=H2, head_ref_oid=H2)], NOW)
+    [ended] = pl.records(cfg, [draft(1)], NOW)
+    assert ended == old
+    assert ended["action"]["job"] == "task"
+    assert ended["action"]["reason"] == "stale-draft"
+    assert "one-line reason" in ended["action"]["task"]
+    assert ended["event_id"] != pl.event_id(CFG.repos[0], 1354, H1, "task")
+
+
+@pytest.mark.parametrize("state", ["live", "queued"])
+def test_busy_draft_never_recruits(tmp_path, state):
+    for target in ({"item": pl.seed_item(CFG, pr())}, {"repo": CFG.repos[0], "pr": 1354}):
+        cfg = draft_config(tmp_path, [ENDED, dict(target, state=state)])
+        assert not pl.records(cfg, [draft()], NOW)
+
+
+def test_draft_unknown_and_parked_do_not_affect_review(tmp_path):
+    for overrides in ({"complete": False}, {"jobs": [{}]}, {"observed_at": "2000-01-01T00:00:00Z"}):
+        cfg = draft_config(tmp_path, **overrides)
+        assert pl.records(cfg, [draft(), pr()], NOW) == pl.records(CFG, [pr()], NOW)
+    cfg = draft_config(tmp_path)
+    assert not pl.records(cfg, [draft(labels=["hold"]), draft(head_ref_oid=H2),
+                                draft(author_association="NONE"), draft(merge_queue="unknown")], NOW)
+
+
+def test_draft_reoffers_without_duplicate_or_starvation(tmp_path):
+    prs = [draft(), draft(number=2)] + [draft(number=n, head_ref="topic", title="work") for n in (3, 4)]
+    first = pl.records(draft_config(tmp_path), prs, NOW)
+    assert [r["action"]["pr"] for r in first] == [1354, 3]
+    cfg = draft_config(tmp_path, recruits_last_hour=5)
+    assert len(pl.records(cfg, prs, NOW)) == 1
+    assert not pl.records(draft_config(tmp_path, recruits_last_hour=6), prs, NOW)
+    cfg = draft_config(tmp_path, offered=[r["event_id"] for r in first], recruits_last_hour=2)
+    again = pl.records(cfg, prs, NOW + dt.timedelta(minutes=1))
+    assert [r["action"]["pr"] for r in again] == [1354, 3, 4]
+    emitter = em.Emitter(label="lifecycle", owner="example", interval_s=120, command=["true"],
+                         event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    assert len(em.observe(conn, emitter, first, 1.0)) == 2
+    assert len(em.observe(conn, emitter, again, 2.0)) == 1
+    assert not em.observe(conn, emitter, again, 3.0)

@@ -126,6 +126,10 @@ class Config:
     forge: str = "github"
     forgejo_url: str | None = None
     forgejo_token_env: str = "FORGEJO_TOKEN"
+    stale_drafts: bool = False
+    draft_jobs: str | None = None
+    max_per_tick: int = 2
+    max_per_hour: int = 6
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -163,6 +167,17 @@ def load_config(path: Path | str) -> Config:
     carry = doc.get("carry_verdicts_over_base_merges", True)
     if type(carry) is not bool:
         raise ConfigError("carry_verdicts_over_base_merges must be true or false")
+
+    drafts = doc.get("stale_drafts", False)
+    snapshot = doc.get("draft_jobs")
+    if type(drafts) is not bool:
+        raise ConfigError("stale_drafts must be true or false")
+    if drafts and (not isinstance(snapshot, str) or not snapshot.startswith("/")):
+        raise ConfigError("stale_drafts requires an absolute draft_jobs path")
+    tick, hour = doc.get("max_per_tick", 2), doc.get("max_per_hour", 6)
+    if drafts and (type(tick) is not int or type(hour) is not int or tick < 1 or hour < 1):
+        raise ConfigError("draft recruitment caps must be positive integers")
+
     def command(key, default):
         v = doc.get(key, [default])
         v = [v] if isinstance(v, str) else v
@@ -196,6 +211,7 @@ def load_config(path: Path | str) -> Config:
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
                   hold_labels=frozenset(strings("hold_labels", ("hold",))),
+                  stale_drafts=drafts, draft_jobs=snapshot, max_per_tick=tick, max_per_hour=hour,
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
                   carry_verdicts_over_base_merges=carry, quipu_url=quipu, git_cache=cache, git=git,
                   forge=forge, forgejo_url=forgejo_url, forgejo_token_env=token_env)
@@ -407,21 +423,123 @@ def forgejo_landing(cfg: Config, pr: dict, verdicts: list[str] | None, checks: s
     return out
 
 
+DRAFT_IDLE = dt.timedelta(hours=48)
+FINISH_TASK = ("Decide whether this draft is still wanted or superseded. If wanted, finish it and "
+               "mark ready for normal review and auto-merge. If superseded, close with a one-line reason.")
+
+
+def timestamp(value) -> dt.datetime:
+    if isinstance(value, str):
+        at = dt.datetime.fromisoformat(value)
+        if at.tzinfo is not None:
+            return at
+    raise ValueError("expected a timestamp with timezone")
+
+
+def stale_draft(pr: dict, now: dt.datetime, *, author_ended: bool, busy: bool) -> bool:
+    """Shared lifecycle and alert predicate. A busy item always wins over age."""
+    if pr.get("draft") is not True or busy:
+        return False
+    if author_ended:
+        return True
+    try:
+        return now - timestamp(pr.get("last_commit_at")) > DRAFT_IDLE
+    except ValueError:
+        return False
+
+
+@dataclass
+class DraftJobs:
+    remaining: int
+    offered: set[str]
+    busy_prs: set = field(default_factory=set)
+    busy_items: set = field(default_factory=set)
+    ended: set = field(default_factory=set)
+
+    @classmethod
+    def read(cls, cfg: Config, now: dt.datetime):
+        doc = json.loads(Path(cfg.draft_jobs).read_bytes())
+        if not isinstance(doc, dict) or doc.get("complete") is not True or not isinstance(doc.get("jobs"), list):
+            raise ValueError("incomplete draft job snapshot")
+        if not dt.timedelta() <= now - timestamp(doc.get("observed_at")) <= dt.timedelta(minutes=5):
+            raise ValueError("stale draft job snapshot")
+        recent, offered = doc.get("recruits_last_hour"), doc.get("offered")
+        if type(recent) is not int or recent < 0 or not isinstance(offered, list) or not all(
+                isinstance(e, str) and re.fullmatch("[0-9a-f]{64}", e) for e in offered):
+            raise ValueError("invalid draft recruitment history")
+        jobs = cls(min(cfg.max_per_tick, cfg.max_per_hour - recent), set(offered))
+        for row in doc["jobs"]:
+            if not isinstance(row, dict):
+                raise ValueError("invalid job")
+            repo, number, item = row.get("repo"), row.get("pr"), row.get("item")
+            if item is not None and (not isinstance(item, str) or not item or item.strip() != item):
+                raise ValueError("invalid job item")
+            if repo is not None or number is not None:
+                if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or type(number) is not int or number < 1:
+                    raise ValueError("invalid job PR")
+            if row.get("state") == "author-ended":
+                head = row.get("head")
+                if not repo or not isinstance(head, str) or not SHA_RE.fullmatch(head):
+                    raise ValueError("invalid ended author head")
+                jobs.ended.add((repo, number, head))
+            elif row.get("state") in ("live", "queued") and (repo or item):
+                if repo:
+                    jobs.busy_prs.add((repo, number))
+                if item:
+                    jobs.busy_items.add(item)
+            else:
+                raise ValueError("unknown job state or target")
+        return jobs
+
+    def admit(self, cfg: Config, pr: dict, now: dt.datetime, eid: str) -> bool:
+        key = pr["repo"], pr["number"]
+        item = seed_item(cfg, pr)
+        if not stale_draft(pr, now, author_ended=(*key, pr["head"]) in self.ended,
+                           busy=key in self.busy_prs or item in self.busy_items):
+            return False
+        if eid not in self.offered:
+            if self.remaining <= 0:
+                return False
+            self.remaining -= 1
+        self.busy_prs.add(key)
+        if item:
+            self.busy_items.add(item)
+        return True
+
+
 def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
+    drafts = None
+    if cfg.stale_drafts and any(p.get("draft") for p in prs):
+        try:
+            drafts = DraftJobs.read(cfg, now)
+        except (OSError, TypeError, ValueError) as exc:
+            print(f"pr-lifecycle: draft jobs unknown: {exc}", file=sys.stderr)
     for pr in prs:
         if queued(pr) and not skipped(cfg, pr):
             print(f"pr-lifecycle: {pr['repo']}#{pr['number']}@{str(pr.get('head'))[:8]}: "
                   f"skipped, in merge queue ({queued(pr)})", file=sys.stderr)
-        for job, reason in judge(cfg, pr):
+        actions = judge(cfg, pr)
+        if drafts and pr.get("draft") is True and not held(cfg, pr) and not queued(pr):
+            head = pr.get("head")
+            if (isinstance(head, str) and SHA_RE.fullmatch(head) and pr.get("head_ref_oid", head) == head
+                    and not skipped(cfg, {**pr, "draft": False})):
+                actions = [("task", "stale-draft")]
+        for job, reason in actions:
             identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
-            eid = event_id(identity, pr["number"], pr["head"], job)
+            # Marking ready can expose a CI fix task at the very same head.
+            kind = reason if reason == "stale-draft" else job
+            eid = event_id(identity, pr["number"], pr["head"], kind)
+            if reason == "stale-draft" and not drafts.admit(cfg, pr, now, eid):
+                continue
             action = {"event_id": eid, "repo": pr["repo"], "pr": pr["number"], "head": pr["head"],
                       "job": job, "item": seed_item(cfg, pr), "reason": reason, "observed_at": observed}
+            if reason == "stale-draft":
+                action["task"] = FINISH_TASK
             if cfg.forge == "forgejo":
                 action["forge"] = "forgejo"
-            out.append({"item": f"{identity}#{pr['number']}@{pr['head']}:{job}", "verdict": "READY",
+            out.append({"item": f"{identity}#{pr['number']}@{pr['head']}:{kind}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
     return out
 
@@ -642,7 +760,7 @@ def list_open(cfg: Config) -> list[dict]:
 
 _DETAIL = """
  files(first: 100) { totalCount pageInfo { hasNextPage } nodes { path changeType } }
- commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100) {
+ commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) {
    pageInfo { hasNextPage }
    nodes { __typename
      ... on CheckRun { name status conclusion startedAt isRequired(pullRequestNumber: %(n)d) }
@@ -754,7 +872,8 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
             if node["reviews"]["pageInfo"]["hasPreviousPage"] or node["comments"]["pageInfo"]["hasPreviousPage"]:
                 print(f"pr-lifecycle: {p['repo']}#{p['number']}: more than 100 reviews or comments; "
                       "verdicts unknown, no event (stalled)", file=sys.stderr)
-            out.append({**p, "head": commit.get("oid"), "checks": checks, "checks_complete": complete,
+            out.append({**p, "head": commit.get("oid"), "last_commit_at": commit.get("committedDate"),
+                        "checks": checks, "checks_complete": complete,
                         "workflow_change": workflow_change(node.get("files")),
                         "reviews": [{"state": r["state"], "at": r.get("submittedAt"),
                                      "author": (r.get("author") or {}).get("login"),
@@ -853,6 +972,9 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
                           "mergeable": p.get("mergeable")}
             if skipped(cfg, {**normalized, "draft": False} if keep_drafts else normalized):
                 continue
+            if cfg.stale_drafts and normalized["draft"]:
+                commit = get(cfg, f"{root}/git/commits/{head}")
+                normalized["last_commit_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date")
             reviews = _forgejo_pages(cfg, path + "/reviews", get)
             # Issue comments support since/before only. Page parameters repeat
             # the entire thread, so read it once under the response size cap.
@@ -893,7 +1015,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
         else:
-            prs = forgejo_prs(cfg) if cfg.forge == "forgejo" else add_details(cfg, list_open(cfg))
+            prs = (forgejo_prs(cfg, keep_drafts=cfg.stale_drafts) if cfg.forge == "forgejo"
+                   else add_details(cfg, list_open(cfg), keep_drafts=cfg.stale_drafts))
         prs = add_review_modes(cfg, prs)
         if cfg.forge == "github":
             prs = add_merge_proofs(cfg, prs)
