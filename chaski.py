@@ -496,7 +496,13 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
     external verdict adapter and owns transition state."""
     import emitter
 
+    import camayoc_command_sink
+
     doc = yaml.safe_load(path.read_text()) or {}
+    try:
+        declared = camayoc_command_sink.parse_declarations(doc.get("commands"))
+    except ValueError as exc:
+        raise RuleError(f"commands: {exc}") from None
     out = []
     for d in doc.get("emitters", []):
         required = ("label", "schedule", "owner", "sink")
@@ -512,9 +518,18 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
                 validate(d["sink"]["scheduled"])
             except (ValueError, TypeError, OSError) as exc:
                 raise RuleError(f"emitter {d['label']}: invalid scheduled sink: {exc}") from None
+        elif kinds == {"camayoc-command"} or ("camayoc-command" in kinds and "graph" in kinds
+                                               and kinds <= {"graph", "camayoc-command", "alertmanager"}):
+            # A declared Camayoc command; the legacy argv command sink is exclusive with it.
+            try:
+                binding = camayoc_command_sink.parse_binding(d["sink"]["camayoc-command"], declared)
+            except ValueError as exc:
+                raise RuleError(f"emitter {d['label']}: {exc}") from None
+            d = {**d, "sink": {**d["sink"], "camayoc-command": binding}}
         elif kinds != {"jsonl"} and not ("graph" in kinds and kinds <= {"graph", "command", "alertmanager"}):
-            raise RuleError(f"emitter {d['label']}: sink must be {{jsonl: <path>}} or {{graph: {{...}}}},"
-                            " optionally with command: {...} and/or alertmanager: {...} beside graph")
+            raise RuleError(f"emitter {d['label']}: sink must be {{jsonl: <path>}}, {{graph: {{...}}}}"
+                            " optionally with command: {...} (legacy argv) or camayoc-command: {...}"
+                            " and/or alertmanager: {...} beside graph, or camayoc-command: {...} alone")
         if kinds == {"jsonl"} and isinstance(d["sink"]["jsonl"], dict):
             j = d["sink"]["jsonl"]
             if (set(j) - {"path", "project"} or not isinstance(j.get("path"), str) or not j["path"]
@@ -559,7 +574,8 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
         if type(drain) is not int or not 0 <= drain <= 86400:
             raise RuleError("drain_interval_s must be an integer 0..86400")
         recovery = d.get("resolve_recovery", False)
-        if not isinstance(recovery, bool) or (recovery and ("command" in kinds or d.get("trigger") == "external")):
+        if not isinstance(recovery, bool) or (recovery and ({"command", "camayoc-command"} & kinds
+                                                             or d.get("trigger") == "external")):
             raise RuleError("recovery must be boolean and requires a verdict emitter without a command sink")
         backlog = d.get("directive_backlog_jsonl")
         if "directive_backlog_jsonl" in d:
@@ -612,6 +628,15 @@ def make_sink(e: emitter.Emitter, sink: dict, quipu_url: str):
         if isinstance(j, dict):
             return em.JsonlSink(j["path"], project=j.get("project"))
         return em.JsonlSink(j)
+    command = None
+    if "camayoc-command" in sink:
+        import camayoc_command_sink as ccs
+        binding = sink["camayoc-command"]
+        if not isinstance(binding, ccs.Binding):
+            raise RuleError(f"emitter {e.label}: camayoc-command sink was not loaded through its declarations")
+        command = ccs.CamayocCommandSink(e.label, binding)
+        if set(sink) == {"camayoc-command"}:
+            return command
     import graph_sink
 
     g = sink["graph"]
@@ -625,14 +650,16 @@ def make_sink(e: emitter.Emitter, sink: dict, quipu_url: str):
     graph = graph_sink.QuipuFiringSink(
         quipu_url, token, reaction,
         vocabulary=g.get("vocabulary", graph_sink.DEFAULT_VOCABULARY))
-    if not {"command", "alertmanager"} & set(sink):
+    if not {"command", "camayoc-command", "alertmanager"} & set(sink):
         return graph
     import alertmanager_sink
 
     # Order: graph (the firing exists), then the command (the domain work), then
     # Alertmanager (a person is told). Every member is idempotent on the event id.
     chain = [graph]
-    if "command" in sink:
+    if command is not None:
+        chain.append(command)
+    if "command" in sink:  # legacy: an operator argv, for adapters that are not yet commands
         import command_sink
         c = sink["command"]
         chain.append(command_sink.CommandSink(c["argv"], float(c.get("timeout_s", 120))))
