@@ -296,11 +296,10 @@ class ChangeRunner(Runner):
         return max(1, min(self.call_requests, rb.attainable(now)))
 
     def _starved(self, kind, now):
-        """Not admitted for STARVATION_S: the next call is one minimal batch that
+        """Overdue for a turn: the next call is one minimal batch that
         skips the priority wait (as the reconcile class's guard does)."""
-        from reconcile import STARVATION_S
         return (self.request_budget is not None and kind in self._waiting_since
-                and now - self._waiting_since[kind] >= STARVATION_S)
+                and now - self._waiting_since[kind] >= self.request_budget.turn_after)
 
     def _limit(self, kind, base, now):
         """Size a batch to the cap the way _adapt_batch does: a measured per-item
@@ -338,6 +337,8 @@ class ChangeRunner(Runner):
         # A live success can repopulate the shared estimate between attempts.
         # Keep the usual post-failure cap for the smaller reconcile probe.
         estimate = self._cap(now) if reconcile_retry else self._estimate(kind, items, now)
+        if self.request_budget.draining and self._starved(kind, now):
+            estimate = min(estimate, self.request_budget.turn_cap)
         return self._floored(kind, estimate)
 
     def _estimate(self, kind, items, now):

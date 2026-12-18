@@ -328,9 +328,7 @@ class Reactor:
                 self.change_stream = None
                 self._stream_held = True
             # Snapshot on the owner thread; the scrape thread must not touch SQLite.
-            costs = [r.cost_per_item for r in self.runners if getattr(r, "cost_per_item", None)]
-            per_item = sum(costs) / len(costs) if costs else float(getattr(self.runners[0], "call_requests", 40))
-            self._reconcile_lines = self.reconciler.metrics(_esc, per_item)
+            self._reconcile_lines = self.reconciler.metrics(_esc)
             for runner in self.runners:
                 if runner.emitter.change_driven:
                     runner.paused = paused
