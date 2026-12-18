@@ -16,7 +16,7 @@ class Store:
         self.flags = {}
         self.nodes = {}
 
-    def add(self, kind, tx, **fields):
+    def add(self, kind, tx, /, **fields):
         self.nodes["urn:" + kind] = {
             TYPE: P + kind, RDFS_LABEL: kind, QUIPU + "owner": "tester", P + "definitionTx": str(tx),
             **{P + k: v for k, v in fields.items()}}
