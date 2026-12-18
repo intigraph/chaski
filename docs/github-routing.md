@@ -56,6 +56,19 @@ Anything the facts do not show is WAIT, never READY. A Quipu read that fails
 or comes back truncated makes the whole adapter call fail, so chaski records
 UNKNOWN and keeps every previous verdict.
 
+Every read is bounded and attributed. The activity read names the one
+`graph` and declares `LIMIT 10001`, and reaching the limit counts as
+truncation (UNKNOWN). Verdict, author and repository lookups are keyed by
+exact values (signed targets of open heads, PR IRIs, activity IRIs) in chunks
+of at most 50, each with a LIMIT. There are no prefix or substring scans. A
+triage-only config reads only workflow and check runs, never verdicts or
+authors. Each request carries `X-Quipu-Operation`: `github-main-red` for a
+triage-only config, otherwise `github-routes`, or set it with `--operation`.
+The client deadline (`--quipu-timeout`, default 5 s) must stay below
+Quipu's 15 s server deadline. After consecutive UNKNOWN ticks, the change
+emitter backs off exponentially, starting at the drain bound, doubling each
+time and capped at one hour, and the change inbox keeps the work.
+
 ## Approval: signed agent verdicts, not GitHub reviews
 
 Every PR and every review comes from one shared GitHub account. A GitHub

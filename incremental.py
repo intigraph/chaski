@@ -24,6 +24,18 @@ from emitter import DELIVER_PER_TICK, ProtocolError, Runner, deliver_pending, ob
 LOG = logging.getLogger("chaski.changes")
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 BATCH = 2
+# A failed adapter tick (e.g. a Quipu read that timed out) retries after an
+# exponential back-off: base (at least the drain bound), doubling per
+# consecutive failure, capped. The change inbox keeps the work meanwhile.
+UNKNOWN_BACKOFF_BASE_S = 60
+UNKNOWN_BACKOFF_MAX_S = 3600
+
+
+def unknown_backoff(failures: int, drain_interval_s: float = 0) -> float:
+    base = max(UNKNOWN_BACKOFF_BASE_S, drain_interval_s or 0)
+    return min(UNKNOWN_BACKOFF_MAX_S, base * 2 ** min(max(failures, 1) - 1, 16))
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS change_cursor (id INTEGER PRIMARY KEY CHECK(id=1), tx INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS change_inbox (
@@ -251,6 +263,7 @@ class ChangeRunner(Runner):
             if type(max_batch) is not int or max_batch < 1:
                 raise ProtocolError("max_batch must be a positive integer")
         self.retry_at = 0.0
+        self.unknown_streak = 0   # consecutive failed ticks; drives the back-off
         self.last_drain = float("-inf")
         self._reconcile_on_new_subscription(conn, emitter.label)
         super().__init__(emitter, conn, sink, budget)
@@ -625,9 +638,14 @@ class ChangeRunner(Runner):
                 # Only a tick that actually ran the adapter starts the drain bound.
                 if self.route_pending(now) | self.evaluate_pending(now):
                     self._drained(now)
+                self.unknown_streak = 0
             except Exception as exc:  # noqa: BLE001
                 self.runs["unknown"] += 1
-                self.retry_at = now + 60
+                self.unknown_streak += 1
+                # With a global request budget the bucket bounds cadence, so
+                # the back-off starts at the base; otherwise at the drain bound.
+                bound = 0 if self.request_budget is not None else getattr(self.emitter, "drain_interval_s", 0)
+                self.retry_at = now + unknown_backoff(self.unknown_streak, bound)
                 # A failed tick starts the bound too: an adapter/quipu error storm
                 # (e.g. 408s) must not drain faster than a healthy backlog.
                 self._drained(now)
