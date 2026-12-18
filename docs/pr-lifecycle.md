@@ -44,7 +44,15 @@ title, then the branch, then the body.
 
 Drafts (unless enabled below), bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
 `release-please--` branches and PRs by untrusted authors (see **Trust**) are
-skipped. In order, the first that applies:
+skipped. One exception allows the GitHub Actions bot on same-repository
+`release-please--`, `release-plz-` or `release-plz/` branches. The adapter
+requires a complete, nonempty list of added or modified files whose names
+appear in `RELEASE_FILES` in `pr_lifecycle.py`. It checks paths, not file
+contents. The branch and head must match across reads. Explicit author
+exclusions and additional branch exclusions still apply. This grants no
+reviewer trust and leaves repository review policy unchanged.
+
+In order, the first that applies:
 
 | state of the current head | job | reason |
 |---|---|---|

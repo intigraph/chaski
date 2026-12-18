@@ -1363,3 +1363,60 @@ def test_github_truncated_churn(monkeypatch, truncated, rounds, notes, triggered
     held = dict(out, labels=["hold"], labels_complete=True)
     assert pl.records(ROUTED, [held], NOW)[0]["action"]["held"] is True
     assert backstop.classify(ROUTED, backstop.Settings(), held, NOW)["class"] == "held"
+
+
+@pytest.mark.parametrize("login,branch,mode,expected", [
+    ("app/github-actions", "release-please--branches--main--components--rikuy", "none", "auto-merge"),
+    ("github-actions[bot]", "release-please--branches--main", "non-author", "review"),
+    ("github-actions", "release-plz-2026-11-27", "none", "auto-merge"),
+])
+def test_actions_release_lifecycle(monkeypatch, login, branch, mode, expected):
+    cfg = replace(CFG, repos=("intigraph/rikuy",), quipu_url="http://example.test")
+    listed = {"number": 131, "title": "chore(main): release rikuy 0.13.0",
+              "headRefName": branch, "headRefOid": H1, "isDraft": False, "isCrossRepository": False,
+              "isInMergeQueue": False, "authorAssociation": "NONE",
+              "author": {"login": login, "__typename": "Bot"}}
+    checks = [{"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+               "isRequired": True} for name in ("build", "lint", "test", "docs")]
+    contexts = {"nodes": checks, "pageInfo": {"hasNextPage": False}}
+    empty = {"nodes": [], "pageInfo": {"hasPreviousPage": False}}
+    files = file_inventory(*({"path": path, "changeType": "MODIFIED"} for path in
+                             (".release-please-manifest.json", "CHANGELOG.md", "Cargo.toml", "Cargo.lock")))
+    detail = {**listed, "state": "OPEN", "files": files, "reviews": empty, "comments": empty,
+              "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": {"contexts": contexts}}}]}}
+
+    def graphql(c, query):
+        assert "isCrossRepository" in query and "headRefOid" in query and "headRefName" in query
+        if "pullRequests(states: OPEN" in query:
+            return {"r0": {"pullRequests": {"nodes": [listed]}}}
+        return {"p0": {"pullRequest": detail}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    prs = pl.list_open(cfg)
+    assert pl.skipped(cfg, prs[0])
+    enriched = pl.add_review_modes(cfg, pl.add_details(cfg, prs), ask=lambda *_: [{"mode": mode}])
+    [record] = pl.records(cfg, enriched, NOW)
+    assert record["action"]["job"] == expected
+    assert record["action"]["pr"] == 131
+    assert record["action"]["head"] == H1
+
+    for change in ({"headRefOid": H2}, {"isCrossRepository": True}, {"isDraft": True},
+                   {"files": {**files, "pageInfo": {"hasNextPage": True}}},
+                   {"files": file_inventory({"path": "Cargo.toml", "changeType": "RENAMED"})},
+                   {"files": file_inventory(*files["nodes"], {"path": "src/lib.rs", "changeType": "MODIFIED"})}):
+        original = detail
+        detail = {**original, **change}
+        assert pl.records(cfg, pl.add_details(cfg, prs), NOW) == []
+        detail = original
+
+
+@pytest.mark.parametrize("changes", [
+    {"author": "visitor", "author_is_bot": False}, {"author": "other[bot]"},
+    {"cross_repository": True}, {"cross_repository": None}, {"head_ref": "fix/ci"},
+])
+def test_release_lookalikes_cannot_recruit(changes):
+    candidate = pr(author="github-actions[bot]", author_is_bot=True, author_association="NONE",
+                   head_ref="release-please--branches--main", cross_repository=False, release_head=H1)
+    candidate.update(changes)
+    assert not pl.release_candidate(CFG, candidate)
+    assert jobs(candidate) == []
