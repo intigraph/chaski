@@ -159,6 +159,15 @@ class QuipuFiringSink:
             f"  <http://www.w3.org/2000/01/rdf-schema#comment> {_lit(r['comment'])} .\n"
         )
 
+    def _definition(self, event):
+        predicate = self.reaction.get("definition_predicate")
+        if predicate is None:
+            return ""
+        tx = event.get("definition_tx")
+        if type(tx) is not int or tx <= 0:
+            raise ValueError("missing definition transaction")
+        return f"<{predicate}> {tx} ; "
+
     def firing_turtle(self, event: dict) -> str:
         started = dt.datetime.fromtimestamp(event["observed_at"], dt.timezone.utc)
         started = started.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -168,7 +177,7 @@ class QuipuFiringSink:
             f"  <{self._term('firedBy')}> <{self.reaction_iri()}> ;\n"
             f"  <{self._term('focus')}> <{focus}> ;\n"
             f"  <{self._term('startedAt')}> \"{started}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ;\n"
-            f"  <{self._term('eventId')}> {_lit(event['event_id'])} .\n"
+            f"  {self._definition(event)}<{self._term('eventId')}> {_lit(event['event_id'])} .\n"
         )
 
     def _term_aliases(self, name):
@@ -197,7 +206,7 @@ class QuipuFiringSink:
     def _received(self, event: dict) -> bool:
         iri = firing_iri(self.reaction["label"], event["event_id"], self.ns)
         # Explicit UNION preserves literal values on older native readers.
-        alternatives = [f"{{ <{iri}> <{predicate}> ?e }}"
+        alternatives = [f"{{ <{iri}> {self._definition(event)}<{predicate}> ?e }}"
                         for predicate in self._term_aliases("eventId")]
         q = "SELECT ?e WHERE { " + " UNION ".join(alternatives) + " }"
         out = self._post("/query", {"query": q})

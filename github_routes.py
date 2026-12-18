@@ -1374,7 +1374,9 @@ def write_brief(path: Path, body: dict):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="chaski GitHub routing adapter (incremental protocol v1)")
     add_version_argument(ap, "chaski-github-routes")
-    ap.add_argument("--config", required=True, type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path)
+    source.add_argument("--config-json", help="resolved routing policy from the reactor")
     ap.add_argument("--quipu", help="quipu base URL (live reads)")
     ap.add_argument("--fixture", type=Path, help="episodes JSON instead of quipu (offline dry run)")
     ap.add_argument("--brief-output", type=Path, help="atomically project --brief to an owned local file")
@@ -1391,14 +1393,17 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.brief_output and not args.brief:
         ap.error("--brief-output requires --brief")
-    if args.render_reviewers:
-        try:
-            crew = render_reviewers(yaml.safe_load(args.config.read_text()), json.load(sys.stdin))
-        except (ConfigError, json.JSONDecodeError) as exc:
-            ap.error(str(exc))
-        yaml.safe_dump({"crew_reviews": crew}, sys.stdout)
-        return 0
-    cfg = load_config(args.config)
+    if args.config:
+        print("WARNING: file routing configuration is deprecated", file=sys.stderr)
+    try:
+        doc = (yaml.safe_load(args.config.read_text()) or {}) if args.config else json.loads(args.config_json)
+        if args.render_reviewers:
+            crew = render_reviewers(doc, json.load(sys.stdin))
+            yaml.safe_dump({"crew_reviews": crew}, sys.stdout)
+            return 0
+        cfg = parse_config(doc)
+    except (ConfigError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        ap.error(str(exc))
     if args.fixture:
         doc = json.loads(args.fixture.read_text())
         facts = FixtureFacts([e["episode"] for e in doc.get("episodes", [])], doc.get("verdicts"), doc.get("authors"))

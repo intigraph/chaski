@@ -1,10 +1,58 @@
 # Moving reaction configuration into Quipu
 
-**Design for review only.** No activation, schema installation or change to
-file precedence. A person must accept the vocabulary and [Core shapes](proposal.ttl)
+**Opt-in runtime reader.** The draft vocabulary still requires review. The
+reader installs no schema and activates only with `--definitions`. A person must accept the vocabulary and [Core shapes](proposal.ttl)
 before adoption. Scope is the installed commands in [pyproject.toml](../../pyproject.toml)
 plus the standalone runtime adapters in this checkout. Build tools, the installer,
 test runners and the private configuration of child programs are outside that boundary.
+
+## Running from a named graph
+
+Use `chaski --quipu URL --definitions host.yaml --state cursor.json` with a
+dedicated definitions graph and the usual initialized, source-bound change
+inbox. Use `--once` to read and evaluate rules without starting the stream.
+The following example binds one reviewed adapter and sink on the host.
+
+```yaml
+graph: urn:example:definitions
+profile: "urn:example:reaction-profile:"
+members: [operator]
+adapters:
+  "https://example.org/config/reader":
+    [chaski-github-routes, --quipu, "https://example.org", --config-json, "{routing}"]
+sinks:
+  audit:
+    graph: {token_file: /etc/chaski/token}
+```
+
+Use the rule, emitter, sink and policy fields in [the example](example.ttl).
+The runtime subset requires a positive integer `p:definitionTx` on each
+declaration. The trusted publisher supplies the source transaction that
+last changed that record, including reverts. Do not infer it from the
+consumer cursor. The loader rejects a revision regression or changed fields
+at the same revision. It relies on the publisher for the initial revision.
+Exclude draft recruitment links and AgentType records, and explicitly enable
+at least one rule. The disabled design example alone cannot activate.
+Graph sinks link to an enabled rule. Adapter IRIs and sink names resolve
+only against host bindings. A routing adapter receives the effective repository
+policies as one JSON argument at `{routing}`. The host retains the membership
+list. The existing routing parser supplies its defaults. Review them before
+cutover. Keep scheduled jobs in their own graph and use the existing
+`scheduled_jobs` host block for their pins.
+
+The reader requires a complete flat query response with a matching count and
+`truncated: false`. A startup failure exits with UNKNOWN. A failed refresh
+keeps the last complete snapshot and retries after the poll interval. In
+stream mode committed writes to the configured graph wake the reactor.
+A pending delivery delays replacement of its runner. Each new outbox entry
+records the latest transaction across its emitter and referenced definitions.
+Graph sink receipts check that value. The rule firing metric
+`chaski_rule_firing_definition_tx` retains the starting revision until resolution.
+
+File rules, emitters and routing remain available with a startup deprecation
+warning until all hosts have migrated. Do not combine `--definitions` with
+`--rules` or `--emitters`. Hosts requiring the global request budget should
+keep file mode until graph refresh supports that budget.
 
 ## Who sets the values today?
 
@@ -85,7 +133,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | Entry | Flags and actions |
 |---|---|
 | chaski_version | Shared --version option |
-| chaski | --quipu --rules --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
+| chaski | --quipu --rules --definitions --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
 | Resource and stream controls | --request-budget-rate --request-budget-burst --request-budget-max-window-rate --adapter-call-requests --reconcile --no-reconcile --reconcile-max-lag-tx --reconcile-max-backlog --reconcile-cooldown --changes-stream --no-changes-stream |
 | Source custody | --bind-change-source --check-change-source --init-change-inbox --change-source --expected-change-cursor. Identity JSON contains store_id and log_epoch. Never infer either from the last cursor. |
 | chaski prime | --brief --json --static --section --rules --emitters --state --emitter-db (alias --inbox) --metrics-url. Reads package metadata or pyproject.toml and selected local metadata. |
@@ -93,7 +141,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | once | --emitters --label --state (emitter database) --quipu --metrics --write-interval and a sibling .lock. |
 | external_event | --emitters --label --state (emitter database). Event JSON comes from stdin. |
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
-| github_routes | --config --quipu --quipu-timeout (seconds, default 5, greater than 0 and below 15) --operation (X-Quipu-Operation label) --fixture (episode JSON) --describe --changes --brief --brief-output |
+| github_routes | --config --config-json --quipu --quipu-timeout (seconds, default 5, greater than 0 and below 15) --operation (X-Quipu-Operation label) --fixture (episode JSON) --describe --changes --brief --brief-output |
 | github_watch | --config --quipu --fixture (episode JSON) --describe --changes |
 | github_notify | --config --quipu --fixture (episode JSON) --describe --changes deliver/digest/status --send |
 | github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |

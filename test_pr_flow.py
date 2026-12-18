@@ -1,9 +1,11 @@
 """PR-flow deadlines share the existing rules and queue named crew work."""
 import copy
+import io
 import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 import github_routes as gr
 import github_work as gw
@@ -292,3 +294,23 @@ def test_enabled_reviewers_require_non_lead_roles(tmp_path, roles):
     crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['peer'], reviewer_roles=roles)
     with pytest.raises(gr.ConfigError, match='non-lead'):
         gr.parse_config(cfg_doc(tmp_path, crew_reviews=crew))
+
+
+@pytest.mark.parametrize('source', ['--config', '--config-json'])
+def test_render_reviewers_cli(tmp_path, monkeypatch, capsys, source):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Other'])
+    doc = cfg_doc(tmp_path, crew_reviews=crew)
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='Peer', tree_role='lead'), dict(name='Other', tree_role='worker')])
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(roster)))
+    if source == '--config':
+        path = tmp_path / 'candidate.yaml'
+        path.write_text(yaml.safe_dump(doc))
+        value = str(path)
+    else:
+        value = json.dumps(doc)
+    assert gr.main([source, value, '--render-reviewers']) == 0
+    output = capsys.readouterr()
+    assert ('deprecated' in output.err) == (source == '--config')
+    assert yaml.safe_load(output.out) == {'crew_reviews': dict(
+        crew, reviewers=['Other'], reviewer_roles={'Other': 'worker'})}
