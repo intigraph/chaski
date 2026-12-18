@@ -228,6 +228,7 @@ class Emitter:
     persist_runs: bool = False
     resolve_recovery: bool = False
     directive_backlog_jsonl: str | None = None
+    definition_tx: int | None = None
 
     def __post_init__(self):
         if self.directive_backlog_jsonl is None:
@@ -366,6 +367,7 @@ def observe(conn: sqlite3.Connection, emitter: Emitter, records: list[dict], now
         if backlog:
             recipient = r.get("recipient") or recipient or emitter.owner
         payload = {
+            **({"definition_tx": emitter.definition_tx} if emitter.definition_tx is not None else {}),
             "event_id": r["event_id"], "event": emitter.event, "emitter": emitter.label,
             "item": item, "generation": generation,
             # whoever the adapter says should act: the assignee of a work item,
