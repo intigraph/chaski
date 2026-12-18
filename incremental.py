@@ -411,7 +411,8 @@ class ChangeRunner(Runner):
         # A typed refusal can prove that one item exceeds the whole burst.
         # Retain its work and report admission failure without spending again.
         reason = ("cost_exceeds_cap" if c is not None and c > rb.burst else
-                  rb.reserve(cls, reserve, now, starved=starved, caller=(self.emitter.label, kind)))
+                  rb.reserve(cls, reserve, now, starved=starved, caller=(self.emitter.label, kind),
+                             floor=starved))
         if reason == "tokens" and c is not None and c > self._cap(now):
             reason = "cost_exceeds_cap"   # waiting for tokens >= c, not calling and failing
         if reason is not None:

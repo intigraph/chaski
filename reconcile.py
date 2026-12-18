@@ -27,6 +27,7 @@ needed), and chaski keeps the bounded replay.
 """
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import math
@@ -41,6 +42,13 @@ DEMAND_TTL_S = 120.0       # floor: a waiting class blocks lower classes until i
 BLOCKED_RECHECK_S = 5.0    # a caller blocked only by priority re-checks this often (no busy-spin)
 WINDOW_S = 900.0           # the bound is stated over any 15-minute window
 STARVATION_S = 600.0       # the reconcile class gets at least one grant per this interval
+# A starved change emitter's turn (its admission floor) also defers FEED/SINK
+# until its one minimal call is reserved. FEED reads arriving about as fast as
+# the bucket refills otherwise kept FEED demand fresh and took every refill, so
+# starved emitters queued behind one another for far longer than STARVATION_S.
+# Floor grants may use at most this share of rate * WINDOW_S in any window; past
+# it FEED/SINK keep strict priority. Same bucket, same rate: only the order changes.
+FLOOR_SHARE = 0.5
 JUMP_RETRY_S = 300.0       # a rolled-back cursor jump waits this long before retrying
 # aegis-exe6.1: a reservation the bucket never reaches is never admitted. The
 # attainable level is the highest token count observed over the last one to two
@@ -99,7 +107,10 @@ class RequestBudget:
         self.waiting_since: dict[int, float] = {}  # first failed attempt of the current wait
         # FIFO for overdue adapter calls. Protect only the oldest reservation
         # from competing adapters, leaving feed, sink and catch-up unchanged.
-        self._turns: dict[tuple[str, str], tuple[int, float]] = {}
+        self._turns: dict[tuple[str, str], tuple[int, float, bool]] = {}
+        self._floor_window: collections.deque[tuple[float, int]] = collections.deque()
+        self.floor_grants_total = 0
+        self.floor_deferred_total = 0
         self.last_grant: dict[int, float] = {}
         self.reserved_total = {c: 0 for c in CLASS_NAMES}
         self.refunded_total = 0
@@ -154,20 +165,38 @@ class RequestBudget:
         """Take k tokens for a call that will make at most k requests."""
         return self.reserve(cls, k, now) is None
 
-    def _held_for_peer(self, caller, now):
-        while self._turns:
-            first = next(iter(self._turns))
-            size, last = self._turns[first]
-            if now - last < self.demand_ttl:
-                return 0 if caller == first else size
-            del self._turns[first]  # suspended or no longer asking
-        return 0
+    def _prune_turns(self, now):
+        for key in [key for key, (_, last, _) in self._turns.items() if now - last >= self.demand_ttl]:
+            del self._turns[key]  # suspended or no longer asking
 
-    def reserve(self, cls: int, k: int, now: float, starved: bool = False, *, caller=None) -> str | None:
+    def _held_for_peer(self, caller, now):
+        self._prune_turns(now)
+        if not self._turns:
+            return 0
+        first = next(iter(self._turns))
+        return 0 if caller == first else self._turns[first][0]
+
+    def _floor_share_left(self, now) -> bool:
+        while self._floor_window and now - self._floor_window[0][0] >= WINDOW_S:
+            self._floor_window.popleft()
+        spent = sum(k for _, k in self._floor_window)
+        return spent < FLOOR_SHARE * self.rate * WINDOW_S
+
+    def _held_for_floor(self, now):
+        """Tokens an anonymous caller (FEED/SINK) must leave for the oldest turn,
+        while any change emitter waits on its floor and the share allows it."""
+        self._prune_turns(now)
+        if not any(floor for _, _, floor in self._turns.values()) or not self._floor_share_left(now):
+            return 0
+        return next(iter(self._turns.values()))[0]
+
+    def reserve(self, cls: int, k: int, now: float, starved: bool = False, *, caller=None,
+                floor: bool = False) -> str | None:
         """try_reserve that says why not: None when granted, else "priority" (a
         higher class is waiting) or "tokens" (the bucket holds fewer than k).
         `starved` skips the priority wait, as the reconcile class's guard does;
-        the tokens must still be there."""
+        the tokens must still be there. A starved `floor` caller's turn also
+        defers callers without a turn identity (FEED/SINK), within FLOOR_SHARE."""
         if cls not in CLASS_NAMES:
             raise BudgetError(f"unknown budget class {cls!r}")
         if type(k) is not int or not 1 <= k <= self.burst:
@@ -180,16 +209,24 @@ class RequestBudget:
             if caller is not None:
                 held = self._held_for_peer(caller, now)
                 if starved:
-                    self._turns[caller] = (k, now)
+                    self._turns[caller] = (k, now, floor)
                 if held and self.tokens < held + k:
                     blocked = True
+            else:
+                held = self._held_for_floor(now)
+                if held and self.tokens < held + k:
+                    blocked = True
+                    self.floor_deferred_total += 1
             if blocked or self.tokens < k:
                 self._observe(now)
                 self.demand[cls] = now                 # refreshed on every attempt
                 self.waiting_since.setdefault(cls, now)
                 # nothing spent; the refill is persisted with the next grant
                 return "priority" if blocked else "tokens"
-            self._turns.pop(caller, None)
+            turn = self._turns.pop(caller, None)
+            if turn is not None and turn[2]:
+                self._floor_window.append((now, k))
+                self.floor_grants_total += 1
             self.tokens -= k
             self._observe(now)
             self.demand.pop(cls, None)
@@ -232,7 +269,7 @@ class RequestBudget:
         with self.lock:
             self._refill(now)
             at = now if self.tokens >= k else now + (k - self.tokens) / self.rate
-            held = self._held_for_peer(caller, now) if caller is not None else 0
+            held = self._held_for_peer(caller, now) if caller is not None else self._held_for_floor(now)
             if (held and self.tokens < held + k) or (cls is not None and self._blocked_by_higher(cls, now)):
                 at = max(at, now + BLOCKED_RECHECK_S)
             return at
@@ -257,7 +294,15 @@ class RequestBudget:
                  " reservations are capped here.",
                  "# TYPE chaski_budget_attainable_requests gauge",
                  f"chaski_budget_attainable_requests {max(self._peak_prev, self._peak_cur):.3f}",
-                 f"chaski_budget_refunded_total {self.refunded_total}"]
+                 f"chaski_budget_refunded_total {self.refunded_total}",
+                 "# HELP chaski_budget_floor_grants_total Minimal calls granted to starved change"
+                 " emitters on their admission floor.",
+                 "# TYPE chaski_budget_floor_grants_total counter",
+                 f"chaski_budget_floor_grants_total {self.floor_grants_total}",
+                 "# HELP chaski_budget_floor_deferred_total FEED/SINK attempts deferred to a"
+                 " starved change emitter's floor.",
+                 "# TYPE chaski_budget_floor_deferred_total counter",
+                 f"chaski_budget_floor_deferred_total {self.floor_deferred_total}"]
         lines += [f'chaski_budget_reserved_total{{class="{CLASS_NAMES[c]}"}} {n}'
                   for c, n in sorted(self.reserved_total.items())]
         lines += [f'chaski_budget_violation_total{{emitter="{esc(label)}"}} {n}'
