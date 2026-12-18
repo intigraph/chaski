@@ -88,8 +88,8 @@ class StableVocabulary(unittest.TestCase):
 
     def test_github_readers_name_both_exact_spellings_for_every_mapped_term(self):
         queries = ' '.join((github_routes.activity_query('https://example.test/graph', 'owner/repo', '2026'),
-                            github_routes.verdict_query('owner/repo'),
-                            github_routes.author_query('https://example.test/graph', 'owner/repo')))
+                            github_routes.verdict_query('owner/repo', ['github:pr:owner/repo#1@' + '0' * 40]),
+                            github_routes.author_query(['https://example.test/pr/1'])))
         for name, canonical in github_routes._READ_TERMS.items():
             self.assertIn('<'+canonical+'>', queries)
             self.assertIn('<'+OLD+name+'>', queries)
