@@ -671,6 +671,8 @@ def make_sink(e: emitter.Emitter, sink: dict, quipu_url: str):
     reaction = {"label": e.label, "schedule": f"PT{e.interval_s}S", "owner": e.owner,
                 "severity": g["severity"], "action": list(g["action"]),
                 "condition": g["condition"], "comment": g["comment"]}
+    if e.definition_tx is not None:
+        reaction["definition_predicate"] = g["definition_predicate"]
     if e.externally_triggered:
         reaction.update(trigger_kind="event", event_types=e.event)
     graph = graph_sink.QuipuFiringSink(
@@ -1018,8 +1020,8 @@ class GraphDefinitions:
                                if source.change_driven else emitter.Runner(source, self.conn, sink, self.budget))
             retired = [r for r in reactor.runners if r not in runners]
             for runner in retired:
-                if self.conn.execute("SELECT 1 FROM outbox WHERE emitter=? AND delivered_at IS NULL LIMIT 1",
-                                     (runner.emitter.label,)).fetchone():
+                if self.conn.execute("SELECT 1 FROM outbox o WHERE emitter=? AND delivered_at IS NULL AND "
+                                     + emitter.undisposed("o") + " LIMIT 1", (runner.emitter.label,)).fetchone():
                     raise ValueError("pending delivery still needs previous sink")
         except Exception as exc:
             LOG.warning("definition read UNKNOWN, keeping previous definitions: %s", exc)
@@ -1061,7 +1063,8 @@ def run_graph_consumer(args):
     conn = emitter.connect(args.emitter_db or args.state.with_name("emitter.db"))
     try:
         runtime = GraphDefinitions(reactor, host, conn, args)
-        if not args.once and not args.changes_stream:
+        if (not args.once and not args.changes_stream
+                and not conn.execute("SELECT tx FROM change_cursor WHERE id=1").fetchone()):
             # Establish the poll cursor before reading so a concurrent edit is replayed.
             reactor.change_feed.poll()
             if not reactor.change_feed.ready:

@@ -6,13 +6,16 @@ import re
 
 from quipu_reactions import CORE, QUIPU, RDFS_LABEL, _iri
 
+COMMENT = "http://www.w3.org/2000/01/rdf-schema#comment"
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 
 def read_rows(quipu, query, *, strict=False):
     result = quipu._request("POST", "/query", {"query": query})
     rows = result.get("rows")
-    if (not isinstance(rows, list) or result.get("truncated", strict) is not False
+    if (result.get("status", "OK") not in ("OK", "COMPLETE", "ok", "complete")
+            or result.get("has_more", False) is not False
+            or not isinstance(rows, list) or result.get("truncated", strict) is not False
             or result.get("partial", False) is not False or result.get("error")
             or result.get("complete", True) is not True
             or result.get("count", None if strict else len(rows)) != len(rows)):
@@ -70,6 +73,15 @@ def load(quipu, host, previous=None):
         if not isinstance(v, str) or not v.strip() or v in nodes[s][k]:
             raise ValueError("empty or ambiguous definition value")
         nodes[s][k].add(v)
+    common = {TYPE, RDFS_LABEL, QUIPU + "owner", p + "definitionTx"}
+    allowed = {
+        p + "ReactionRule": {CORE + k for k in ("enabled", "action", "triggerKind", "condition", "eventTypes")}
+        | {QUIPU + "severity", QUIPU + "schedule", COMMENT},
+        p + "RoutingPolicy": {p + k for k in ("graph", "repository", "administrator", "requiredCheck", "windowDays")},
+        p + "Sink": {p + k for k in ("kind", "binding", "reaction")},
+        p + "Emitter": {p + k for k in ("trigger", "event", "key", "from", "to", "baselineEmits",
+                                        "adapter", "policy", "sink")} | {QUIPU + "schedule"},
+    }
     rules, policies, sinks, revisions, sources = {}, {}, {}, {}, {}
     labels = set()
     for s, fields in nodes.items():
@@ -77,6 +89,10 @@ def load(quipu, host, previous=None):
         if len(kinds) != 1:
             raise ValueError("ambiguous declaration type")
         kind = next(iter(kinds))
+        if kind not in allowed or fields.keys() - common - allowed[kind]:
+            raise ValueError("unsupported declaration or property")
+        if kind != p + "ReactionRule" and len(fields[TYPE]) != 1:
+            raise ValueError("unexpected Reaction type")
         label, owner = _one(fields, RDFS_LABEL), _one(fields, QUIPU + "owner")
         if (kind, label) in labels:
             raise ValueError("duplicate declaration label")
@@ -103,6 +119,10 @@ def load(quipu, host, previous=None):
                                        severity=_one(fields, QUIPU + "severity"),
                                        enabled=_boolean(_one(fields, CORE + "enabled")),
                                        action=sorted(fields.get(CORE + "action", ()))))
+            if COMMENT in fields:
+                rule.comment = _one(fields, COMMENT)
+            if rule.triggerKind == "schedule" and rule.interval_s <= 0:
+                raise ValueError("positive interval required")
             rule.definition_tx = int(tx)
             rules[s] = rule
         elif kind == p + "RoutingPolicy":
@@ -114,6 +134,8 @@ def load(quipu, host, previous=None):
         elif kind == p + "Sink":
             name = _one(fields, p + "binding")
             sink_kind = _one(fields, p + "kind")
+            if (sink_kind == "graph") != (p + "reaction" in fields):
+                raise ValueError("graph sink must reference a reaction")
             sinks[s] = (sink_kind, host["sinks"][name][sink_kind])
         elif kind == p + "Emitter":
             sources[s] = dict(label=label, owner=owner, schedule=_one(fields, QUIPU + "schedule"),
@@ -122,6 +144,16 @@ def load(quipu, host, previous=None):
         else:
             raise ValueError("unsupported declaration type")
 
+    dependencies = {}
+    for ref, (kind, config) in sinks.items():
+        if kind == "graph":
+            target = _one(nodes[ref], p + "reaction")
+            rule = rules[target]
+            if not rule.enabled:
+                raise ValueError("disabled graph sink reaction")
+            dependencies[ref] = target
+            sinks[ref] = (kind, dict(config, action=rule.action, severity=rule.severity, condition=rule.condition,
+                                     comment=rule.comment or rule.label))
     active = [rule for rule in rules.values() if rule.enabled]
     if not active:
         raise ValueError("empty active rule set")
@@ -144,6 +176,11 @@ def load(quipu, host, previous=None):
         elif routes or p + "adapter" in fields:
             raise ValueError("external emitter cannot invoke an adapter")
         [(emitter, sink)] = parse_emitters({"emitters": [data], "commands": host.get("commands")})
-        emitter.definition_tx = max(revisions[ref][0] for ref in [s, *links, *routes])
+        if emitter.interval_s <= 0 or not re.fullmatch(r"[A-Za-z0-9._-]+", emitter.label):
+            raise ValueError("invalid emitter label or interval")
+        refs = [s, *links, *routes, *(dependencies[k] for k in links if k in dependencies)]
+        emitter.definition_tx = max(revisions[ref][0] for ref in refs)
+        if "graph" in sink:
+            sink["graph"] = dict(sink["graph"], definition_predicate=p + "definitionTx")
         emitters.append((emitter, sink))
     return Snapshot(active, emitters, policies, revisions)
