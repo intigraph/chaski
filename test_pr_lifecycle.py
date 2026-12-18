@@ -1407,3 +1407,32 @@ def test_shared_login_change_request_preempts_unbound_triage_and_merge():
     for comment in (verdict("APPROVE", H1), verdict("REQUEST CHANGES", H2),
                     verdict("REQUEST CHANGES", H1, login="outside")):
         assert pl.head_verdicts(cfg, dict(p, comments=[comment])) == []
+
+
+def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypatch, tmp_path, capsys):
+    config = _write(tmp_path, "repos: [example/repo]\ntrusted_logins: [author]\nunbound_triage: true\n")
+    stamp = "2020-01-01T00:00:00Z"
+    listed = {"number": 1, "headRefOid": H1, "headRefName": "topic", "updatedAt": stamp,
+              "isCrossRepository": False, "author": {"login": "author"}, "isDraft": False}
+    detail = {"state": "OPEN", "isDraft": False, "updatedAt": stamp,
+              "commits": {"nodes": [{"commit": {"oid": H1}}]},
+              "reviews": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+              "comments": {"nodes": [{"author": {"login": "author"}, "createdAt": stamp,
+                                      "body": f"REQUEST CHANGES at head {H1}"}],
+                           "pageInfo": {"hasPreviousPage": False}}}
+
+    def graphql(cfg, query):
+        assert "updatedAt" in query
+        if "pullRequests(" in query:
+            assert "isCrossRepository" in query
+            return {"r0": {"pullRequests": {"nodes": [listed]}}}
+        return {"p0": {"pullRequest": detail}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    assert pl.main(["--config", str(config)]) == 0
+    fix, attention = json.loads(capsys.readouterr().out)
+    assert fix["action"]["reason"] == "changes-requested"
+    assert attention["work_kind"] == "triage"
+    detail["updatedAt"] = "2020-01-02T00:00:00Z"
+    assert pl.main(["--config", str(config)]) == 0
+    assert json.loads(capsys.readouterr().out) == [attention]

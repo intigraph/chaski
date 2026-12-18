@@ -38,6 +38,7 @@ configured `verdict_logins` login whose first line is
 `APPROVE at head <40-hex>` or `REQUEST CHANGES at head <40-hex>`. Crew share
 one operator login, so the comment form is how crew reviews are recorded;
 the st auto-merge consumer re-verifies independence and the current head.
+On GitHub, trusted_logins can also request changes using this format.
 
 Main moving does not re-arm review (Stiwi 2026-11-28, "Stop re reviewing
 things, even when main change[s]"): a verdict on an earlier PR commit still
@@ -620,7 +621,8 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
         if queued(pr) and not skipped(cfg, pr):
             print(f"pr-lifecycle: {pr['repo']}#{pr['number']}@{str(pr.get('head'))[:8]}: "
                   f"skipped, in merge queue ({queued(pr)})", file=sys.stderr)
-        triage = cfg.unbound_triage and f"{pr['repo']}#{pr['number']}:unbound" in due
+        triage = (cfg.unbound_triage and pr.get("cross_repository") is False
+                  and f"{pr['repo']}#{pr['number']}:unbound" in due)
         actions = judge(cfg, pr, triage=triage)
         if drafts and pr.get("draft") is True and not held(cfg, pr) and not queued(pr):
             head = pr.get("head")
@@ -763,9 +765,9 @@ def _verdict_targets(cfg: Config, pr: dict) -> set[str]:
     head; used only to decide whether a merge proof is worth running."""
     out = {r.get("commit") for r in pr.get("reviews", []) if r.get("state") == "APPROVED"}
     for c in pr.get("comments", []):
-        m = c.get("author") in cfg.verdict_logins and VERDICT_LINE.match(c.get("body") or "")
-        if m and m.group(1).upper() == "APPROVE":
-            out.add(m.group(2).lower())
+        verdict = comment_verdict(cfg, c)
+        if verdict and verdict[0] == "approve":
+            out.add(verdict[1])
     return {o for o in out if o}
 
 
@@ -879,7 +881,7 @@ def list_open(cfg: Config) -> list[dict]:
 
 
 _DETAIL = """
- state isDraft
+ state isDraft updatedAt
  files(first: 100) { totalCount pageInfo { hasNextPage } nodes { path changeType } }
  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) {
    pageInfo { hasNextPage }
@@ -983,6 +985,10 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
             node = ((data.get(f"p{i}") or {}).get("pullRequest")) or None
             if not node:
                 continue  # unreadable PR: unknown, no record
+            if cfg.unbound_triage and not seed_item(cfg, p) and (
+                    node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]
+                    or node.get("updatedAt") != p.get("updated_at")):
+                continue  # Activity between inventory and detail reads invalidates the idle interval.
             if cfg.stale_drafts and p.get("draft") and (node.get("isDraft") is not True or node.get("state") != "OPEN"):
                 continue
             if p["repo"] in cfg.repo_lanes and (node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]):
