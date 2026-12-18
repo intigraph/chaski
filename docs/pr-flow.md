@@ -14,8 +14,23 @@ request. Disabling it refuses pending requests before any ledger or item effect.
 With the option off, conflict observations preserve the legacy decisions.
 
 `crew_reviews.enabled: true` routes reviews to named crew instead of ephemeral
-workers. Configure an explicit `reviewers` list, the admitted delivery SDK's
-`sdk_sha256`, and optionally `st_bin`. The receiver
+workers. In the candidate config, set an explicit `reviewers` list, the admitted
+delivery SDK's `sdk_sha256`, and optionally `st_bin`. Before enabling or updating
+this route, render the block on the crew host from the current registry.
+
+```sh
+st crew --local --json --no-priority-advice |
+  chaski-github-routes --config candidate.yaml --render-reviewers
+```
+
+Replace the candidate's entire `crew_reviews` block with the output on success.
+Repeat whenever roles change. The renderer removes leads using `tree_role`,
+ignoring display tags, and fails on unknown reviewers or an empty result.
+Enabled configurations now require the generated `reviewer_roles` mapping
+with a worker or administrator entry for each remaining login. Parsing trusts
+the operator's rendered snapshot. It does not query the registry at runtime.
+
+The receiver
 uses the bounded `st crew --review-routing --local --json` profile and refuses
 incomplete, stale, held, wrong-SDK, busy or unchecked observations. It excludes
 the declared author and reserves one recipient in its ledger before creating
