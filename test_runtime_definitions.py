@@ -67,3 +67,62 @@ def test_requires_complete_graph(store, flags):
     store.flags = flags
     with pytest.raises(ValueError):
         load(store, HOST)
+
+
+def test_stream_reload_keeps_previous_on_unknown_then_retries(store, tmp_path, caplog):
+    from types import SimpleNamespace
+
+    import chaski
+    import incremental
+
+    del store.nodes["urn:Emitter"]
+    store.base = "https://example.org"
+    store.select_focus = lambda query: {"urn:first"}
+    args = SimpleNamespace(emitter_write_interval=10, adapter_drain_interval=60)
+    reactor = chaski.Reactor(store, [], tmp_path / "cursor", 60)
+    conn = emitter.connect(":memory:")
+    runtime = chaski.GraphDefinitions(reactor, HOST, conn, args)
+    identity = {"store_id": "fixture", "log_epoch": "one"}
+    conn.execute("INSERT INTO change_cursor VALUES(1,4)")
+    incremental.bind_stream_source(conn, identity, 4)
+    assert runtime.refresh(100)
+    first = runtime.snapshot
+
+    def pump(feed):
+        if feed.cursor_tx == 5:
+            return
+        feed.accept_page({"records": [{"tx": 5, "graph": HOST["graph"], "sequence": 1, "op": "assert"}],
+                          "next_tx": 5, "watermark_tx": 5, "source": identity}, 4, stream_id=5)
+
+    reactor.change_stream = SimpleNamespace(pump=pump, received=1)
+    store.nodes["urn:ReactionRule"].update({P + "definitionTx": "5", QUIPU + "schedule": "PT2M"})
+    store.flags["partial"] = True
+    reactor.tick(100)
+    assert "UNKNOWN" in caplog.text and runtime.snapshot is first
+    assert reactor.states["ReactionRule"].firing_tx == {"urn:first": 1}
+    assert reactor.wait_timeout(100) == 60
+    store.flags.clear()
+    reactor.tick(160)
+    assert reactor.rules[0].interval_s == 120
+    assert reactor.wait_timeout(160) == 60
+    store.select_focus = lambda query: {"urn:first", "urn:second"}
+    reactor.tick(220)
+    assert reactor.states["ReactionRule"].firing_tx == {"urn:first": 1, "urn:second": 5}
+
+
+def test_graph_only_startup_and_file_warning(store, tmp_path, monkeypatch, caplog):
+    import chaski
+
+    del store.nodes["urn:Emitter"]
+    store.select_focus = lambda query: set()
+    monkeypatch.setattr(chaski, "Quipu", lambda url: store)
+    args = ["--quipu", "https://example.org", "--state", str(tmp_path / "cursor"), "--once"]
+    path = tmp_path / "config"
+    path.write_text(json.dumps(HOST))
+    assert chaski.main([*args, "--definitions", str(path)]) == 0
+    assert "deprecated" not in caplog.text
+    store.flags["truncated"] = True
+    assert chaski.main([*args, "--definitions", str(path)]) == 2
+    path.write_text("rules: []")
+    assert chaski.main([*args, "--rules", str(path)]) == 0
+    assert "deprecated" in caplog.text

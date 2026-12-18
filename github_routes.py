@@ -1269,7 +1269,9 @@ def write_brief(path: Path, body: dict):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="chaski GitHub routing adapter (incremental protocol v1)")
     add_version_argument(ap, "chaski-github-routes")
-    ap.add_argument("--config", required=True, type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path)
+    source.add_argument("--config-json", help="resolved routing policy from the reactor")
     ap.add_argument("--quipu", help="quipu base URL (live reads)")
     ap.add_argument("--fixture", type=Path, help="episodes JSON instead of quipu (offline dry run)")
     ap.add_argument("--brief-output", type=Path, help="atomically project --brief to an owned local file")
@@ -1280,7 +1282,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.brief_output and not args.brief:
         ap.error("--brief-output requires --brief")
-    cfg = load_config(args.config)
+    if args.config:
+        print("WARNING: file routing configuration is deprecated", file=sys.stderr)
+        cfg = load_config(args.config)
+    else:
+        cfg = parse_config(json.loads(args.config_json))
     if args.fixture:
         doc = json.loads(args.fixture.read_text())
         facts = FixtureFacts([e["episode"] for e in doc.get("episodes", [])], doc.get("verdicts"), doc.get("authors"))

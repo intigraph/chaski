@@ -85,7 +85,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | Entry | Flags and actions |
 |---|---|
 | chaski_version | Shared --version option |
-| chaski | --quipu --rules --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
+| chaski | --quipu --rules --definitions --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
 | Resource and stream controls | --request-budget-rate --request-budget-burst --request-budget-max-window-rate --adapter-call-requests --reconcile --no-reconcile --reconcile-max-lag-tx --reconcile-max-backlog --reconcile-cooldown --changes-stream --no-changes-stream |
 | Source custody | --bind-change-source --check-change-source --init-change-inbox --change-source --expected-change-cursor. Identity JSON contains store_id and log_epoch. Never infer either from the last cursor. |
 | chaski prime | --brief --json --static --section --rules --emitters --state --emitter-db (alias --inbox) --metrics-url. Reads package metadata or pyproject.toml and selected local metadata. |
@@ -93,7 +93,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | once | --emitters --label --state (emitter database) --quipu --metrics --write-interval and a sibling .lock. |
 | external_event | --emitters --label --state (emitter database). Event JSON comes from stdin. |
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
-| github_routes | --config --quipu --fixture (episode JSON) --describe --changes --brief --brief-output |
+| github_routes | --config --config-json --quipu --fixture (episode JSON) --describe --changes --brief --brief-output |
 | github_watch | --config --quipu --fixture (episode JSON) --describe --changes |
 | github_notify | --config --quipu --fixture (episode JSON) --describe --changes deliver/digest/status --send |
 | github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |
