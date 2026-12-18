@@ -149,6 +149,7 @@ class Quipu:
 @dataclass
 class RuleState:
     firing: set[str] = field(default_factory=set)
+    firing_tx: dict[str, int] = field(default_factory=dict)
     last_success: float = 0.0
     last_attempt: float = 0.0
     evaluations: dict[str, int] = field(default_factory=lambda: {"true": 0, "false": 0, "unknown": 0})
@@ -167,6 +168,7 @@ class Reactor:
         self.event_errors = 0
         self.last_event_poll = 0.0
         self.lock = threading.Lock()
+        self.definitions = None
         self.change_feed = None
         self.change_stream = None
         self.runners: list = []  # stage 2 emitters, attached by main()
@@ -254,9 +256,11 @@ class Reactor:
         started, resolved = focus - st.firing, st.firing - focus
         st.transitions += len(started) + len(resolved)
         for f in sorted(started):
-            LOG.info("rule %s FIRING for %s", rule.label, f)
+            if rule.definition_tx is not None:
+                st.firing_tx[f] = rule.definition_tx
+            LOG.info("rule %s FIRING for %s definition_tx=%s", rule.label, f, rule.definition_tx)
         for f in sorted(resolved):
-            LOG.info("rule %s RESOLVED for %s", rule.label, f)
+            LOG.info("rule %s RESOLVED for %s definition_tx=%s", rule.label, f, st.firing_tx.pop(f, None))
         st.firing = focus
         st.last_success = now
 
@@ -288,6 +292,12 @@ class Reactor:
     def tick(self, now: float) -> None:
         self._initialize_timers(now)
         self.wakes += 1
+        if self.definitions is not None:
+            if self.change_stream is not None:
+                self.change_stream.pump(self.change_feed)
+            if self.change_feed.definition_changed or now >= self.definitions.retry:
+                self.change_feed.definition_changed = False
+                self.definitions.refresh(now)
         poll_changes, event_due, runners_due = False, set(), set()
         reconcile_due = scheduled_due = False
         with self.lock:
@@ -299,6 +309,8 @@ class Reactor:
                     self.evaluate(rule, now)
                     self.due_evaluations += 1
                     self.deadlines.set((kind, label), now + max(1, rule.interval_s))
+                elif kind == 'definitions':
+                    continue
                 elif kind == 'runner':
                     runners_due.add(label)
                 elif kind == 'reconcile':
@@ -337,12 +349,14 @@ class Reactor:
         # the cursor jumps to that watermark instead of replaying history.
         if poll_changes and not paused:
             self.change_feed.poll(now)
-        if self.change_stream is not None and not paused:
+        if self.change_stream is not None and not paused and self.definitions is None:
             if self.request_budget is not None:
                 self.change_stream.grant(self.request_budget, now)
             self.change_stream.pump(self.change_feed)
         if self.change_feed is not None:
-            runners_due.update(self.change_feed.take_dirty())
+            runners_due.update(self.change_feed.take_dirty() & self._runner_by_label.keys())
+            if self.definitions is not None and self.change_feed.definition_changed:
+                self.deadlines.set(('definitions', ''), now)
             if self.scheduled is not None and self.change_feed.take_watched():
                 self.scheduled.mark_changed()  # a write landed in the job graph
                 scheduled_due = True
@@ -385,6 +399,9 @@ class Reactor:
             ]
             for r in self.rules:
                 for f in sorted(self.states[r.label].firing):
+                    if f in self.states[r.label].firing_tx:
+                        lines.append(f'chaski_rule_firing_definition_tx{{rule="{_esc(r.label)}",focus="{_esc(f)}"}} '
+                                     f'{self.states[r.label].firing_tx[f]}')
                     # keeper = the rule's owner, so Alertmanager routes by who acts on it.
                     lines.append(f'chaski_rule_firing{{rule="{_esc(r.label)}",focus="{_esc(f)}",'
                                  f'severity="{r.severity}",keeper="{_esc(r.owner)}"}} 1')
@@ -701,7 +718,9 @@ def main(argv: list[str] | None = None) -> int:
                                  epilog="For read-only agent orientation, run: chaski prime")
     add_version_argument(ap, "chaski")
     ap.add_argument("--quipu", required=True, help="quipu base URL")
-    ap.add_argument("--rules", required=True, type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--rules", type=Path)
+    source.add_argument("--definitions", type=Path, help="named graph and trusted host bindings")
     ap.add_argument("--state", required=True, type=Path, help="event cursor file")
     ap.add_argument("--metrics-port", type=int, default=9481)
     ap.add_argument("--event-poll", type=int, default=MIN_EVENT_POLL_S,
@@ -747,6 +766,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-change-cursor", type=int,
                     help="exact existing cursor for the reviewed source-binding transition")
     args = ap.parse_args(argv)
+    if args.definitions and args.emitters:
+        ap.error("--definitions cannot be combined with file emitters")
     if args.change_source is not None and not args.init_change_inbox:
         ap.error('--change-source requires --init-change-inbox')
     if args.init_change_inbox:
@@ -768,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
     from consumer_lease import ConsumerLease, ConsumerLeaseError
 
     inbox = ((args.emitter_db or args.state.with_name("emitter.db"))
-             if args.emitters or args.bind_change_source else None)
+             if args.emitters or args.definitions or args.bind_change_source else None)
     if args.bind_change_source is not None and not inbox.is_file():
         ap.error('source binding requires existing inbox custody; no initialization')
     try:
@@ -959,8 +980,113 @@ def attach_scheduled_jobs(args, reactor, conf: dict) -> None:
                  " wakeup or restart")
 
 
+class GraphDefinitions:
+    """Stage a full candidate before replacing the reactor's live timers and runners."""
+
+    def __init__(self, reactor, host, conn, args):
+        import emitter
+        from incremental import AdapterBudget, ChangeFeed, SCHEMA
+
+        self.reactor, self.host, self.conn = reactor, host, conn
+        self.budget = emitter.WriteBudget(args.emitter_write_interval)
+        self.drain = AdapterBudget(args.adapter_drain_interval)
+        self.snapshot = None
+        self.retry = float("inf")
+        conn.executescript(SCHEMA)
+        reactor.change_feed = ChangeFeed(reactor.quipu, [], conn=conn)
+        reactor.change_feed.definition_graph = host["graph"]
+        reactor.definitions = self
+
+    def refresh(self, now):
+        import emitter
+        from incremental import ChangeRunner
+        from runtime_definitions import load
+
+        reactor = self.reactor
+        staged, runners = [], []
+        old = {r.emitter.label: r for r in reactor.runners}
+        try:
+            candidate = load(reactor.quipu, self.host, self.snapshot)
+            for source, sink_config in candidate.emitters:
+                current = old.get(source.label)
+                if current and current.emitter == source:
+                    runners.append(current)
+                    continue
+                sink = make_sink(source, sink_config, reactor.quipu.base)
+                staged.append(sink)
+                runners.append(ChangeRunner(source, self.conn, sink, self.budget, self.drain)
+                               if source.change_driven else emitter.Runner(source, self.conn, sink, self.budget))
+            retired = [r for r in reactor.runners if r not in runners]
+            for runner in retired:
+                if self.conn.execute("SELECT 1 FROM outbox WHERE emitter=? AND delivered_at IS NULL LIMIT 1",
+                                     (runner.emitter.label,)).fetchone():
+                    raise ValueError("pending delivery still needs previous sink")
+        except Exception as exc:
+            LOG.warning("definition read UNKNOWN, keeping previous definitions: %s", exc)
+            self.retry = now + reactor.event_poll_s
+            reactor.deadlines.set(("definitions", ""), self.retry)
+            _close_sinks(staged)
+            return False
+
+        with reactor.lock:
+            self.snapshot = candidate
+            self.retry = float("inf")
+            reactor.deadlines.cancel(("definitions", ""))
+            for label in reactor._rules:
+                reactor.deadlines.cancel(("rule", label))
+            reactor.rules = candidate.rules
+            reactor._rules = {}
+            reactor.states = {r.label: reactor.states.get(r.label, RuleState()) for r in candidate.rules}
+            for rule in candidate.rules:
+                reactor.update_rule(rule)
+            for runner in retired:
+                reactor.deadlines.cancel(("runner", runner.emitter.label))
+            reactor.runners = runners
+            reactor._runner_by_label = {r.emitter.label: r for r in runners}
+            reactor.change_feed.runners = [r for r in runners if r.emitter.change_driven]
+            for runner in runners:
+                if old.get(runner.emitter.label) is not runner:
+                    reactor.deadlines.set(("runner", runner.emitter.label), now)
+        _close_sinks([r.sink for r in retired])
+        return True
+
+
+def run_graph_consumer(args):
+    import emitter
+
+    if args.request_budget_rate:
+        raise RuleError("graph definitions do not yet support budgeted adapters")
+    host = yaml.safe_load(args.definitions.read_text())
+    reactor = Reactor(Quipu(args.quipu), [], args.state, args.event_poll)
+    conn = emitter.connect(args.emitter_db or args.state.with_name("emitter.db"))
+    try:
+        runtime = GraphDefinitions(reactor, host, conn, args)
+        if not args.once and not args.changes_stream:
+            # Establish the poll cursor before reading so a concurrent edit is replayed.
+            reactor.change_feed.poll()
+            if not reactor.change_feed.ready:
+                LOG.error("definition change cursor UNKNOWN")
+                return 2
+        if not runtime.refresh(time.time()):
+            return 2
+        scheduled = scheduled_jobs_config(args.definitions)
+        if scheduled:
+            attach_scheduled_jobs(args, reactor, scheduled)
+        return _serve_consumer(args, reactor, reactor.rules)
+    finally:
+        try:
+            if reactor.change_stream is not None:
+                reactor.change_stream.close()
+            _close_sinks([r.sink for r in reactor.runners])
+        finally:
+            conn.close()
+
+
 def run_consumer(args) -> int:
     """Enter only after both persistent cursor and inbox custody are held."""
+    if getattr(args, "definitions", None):
+        return run_graph_consumer(args)
+    LOG.warning("file rule and emitter configuration is deprecated, migrate to --definitions")
     rules = load_rules(args.rules)
     scheduled = scheduled_jobs_config(args.rules)
     reactor = Reactor(Quipu(args.quipu), rules, args.state, args.event_poll)

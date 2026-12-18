@@ -282,6 +282,8 @@ class ChangeRunner(Runner):
         definition = self.subscription
         if getattr(self.emitter, "resolve_recovery", False):
             definition = {"subscription": definition, "resolve_recovery": True}
+        if emitter_tx := getattr(self.emitter, "definition_tx", None):
+            definition = {"subscription": definition, "definition_tx": emitter_tx}
         digest = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
         row = conn.execute("SELECT digest FROM adapter_subscription WHERE emitter=?", (label,)).fetchone()
         if row and row[0] == digest:
@@ -843,9 +845,9 @@ def init_stream_inbox(conn, cursor, identity=None):
 
 
 class ChangeFeed:
-    def __init__(self, quipu, runners):
+    def __init__(self, quipu, runners, *, conn=None):
         self.quipu, self.runners = quipu, runners
-        self.conn = runners[0].conn
+        self.conn = runners[0].conn if conn is None else conn
         self.lag = -1
         self.errors = 0
         self.ready = False
@@ -860,6 +862,8 @@ class ChangeFeed:
         self.request_budget = None   # aegis-ssvr C1: each polled page costs one request
         # Graphs whose committed writes wake a non-runner consumer (Quipu
         # ScheduledJobs); seen only, never routed into the inbox.
+        self.definition_graph = None
+        self.definition_changed = False
         self.watch_graphs = set()
         self.watched = False
 
@@ -933,7 +937,7 @@ class ChangeFeed:
                                       or stream_id != cursor or stream_id <= since):
             raise ProtocolError("stream ID is not the durable transaction cursor")
         cursor = cursor if row and (records or stream_id is not None) else watermark
-        dirty, watched = set(), []
+        dirty, watched = set(), set()
         def deliveries():
             # SQLite consumes this generator inside ONE transaction. A bad late
             # record rolls back earlier inbox inserts as well as the cursor;
@@ -944,8 +948,9 @@ class ChangeFeed:
                         or not since < r["tx"] <= cursor
                         or r.get("op") not in {"assert", "retract", "tombstone"}):
                     raise ProtocolError("invalid change record")
-                if self.watch_graphs and r.get("graph") in self.watch_graphs:
-                    watched.append(True)
+                if r.get("graph") in self.watch_graphs or (
+                        self.definition_graph and r.get("graph") == self.definition_graph):
+                    watched.add(r["graph"])
                 for runner in self.runners:
                     if runner.accepts(r):
                         dirty.add(runner.emitter.label)
@@ -967,7 +972,8 @@ class ChangeFeed:
         self.note_head(watermark, _time.time())
         self.ready = True
         self.dirty.update(dirty)
-        self.watched = self.watched or bool(watched)
+        self.watched = self.watched or bool(watched & self.watch_graphs)
+        self.definition_changed |= self.definition_graph in watched
         if row is None:
             self.dirty.update(r.emitter.label for r in self.runners)
         return row is not None and cursor > since and cursor < watermark
