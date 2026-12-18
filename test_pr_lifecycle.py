@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1217,3 +1218,148 @@ def test_draft_reader_rechecks_open_draft_and_uses_head_date(tmp_path, monkeypat
     assert len(pl.records(cfg, pl.add_details(cfg, listed), NOW)) == 1
     node["isDraft"] = False
     assert pl.add_details(cfg, listed) == []
+
+
+ROUTED = replace(CFG, repo_lanes={CFG.repos[0]: "tools"}, lane_leads={"tools": "maintainer"},
+                 churn_bot_logins=frozenset({"checks[bot]"}))
+
+
+def change_thread(n):
+    return [dict(verdict("REQUEST CHANGES", H2), id=i + 1) for i in range(n)]
+
+
+def test_held_approved_thread_1654_recruits_once_across_heads(tmp_path):
+    thread = change_thread(5) + [dict(verdict("APPROVE", H1), id=6)]
+    thread += [{"id": i, "author": "checks[bot]", "body": "title check"} for i in range(7, 10)]
+    p = pr(number=1654, labels=["hold"], comments=thread)
+    first = pl.records(ROUTED, [p], NOW)
+    [record] = first
+    assert pl.records(ROUTED, [p, p], NOW) == first
+    a = record["action"]
+    assert (a["job"], a["reason"], a["lane"], a["lead"]) == ("lead", "review-churn", "tools", "maintainer")
+    assert (a["change_rounds"], a["trusted_comments"], a["held"], a["changes_requested"]) == (5, 9, True, False)
+    assert a["head"] == H1 and "title check" not in json.dumps(a)
+    assert pl.judge(CFG, p) == [("auto-merge", "review-satisfied")]
+    e = em.Emitter(label="pr-lifecycle", owner="example", interval_s=120, command=["true"],
+                   event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    assert em.observe(conn, e, first, 1.0) == [a["event_id"]]
+    assert not em.observe(conn, e, first, 2.0)
+    em.observe(conn, e, [], 3.0)
+    moved = pl.records(ROUTED, [dict(p, head=H2, head_ref_oid=H2, labels=[])], NOW)
+    assert moved[0]["item"] == record["item"] and moved[0]["event_id"] == a["event_id"]
+    assert moved[0]["action"]["changes_requested"]
+    assert not em.observe(conn, e, moved, 4.0)
+    assert pl.records(ROUTED, [dict(p, number=1)], NOW)[0]["event_id"] != a["event_id"]
+
+
+def test_distinct_rounds_across_heads_and_trusted_comment_boundaries():
+    reviews = [{"author": "reviewer", "association": "MEMBER", "commit": H1,
+                "state": "CHANGES_REQUESTED", "id": 1}]
+    old = change_thread(2)
+    assert jobs(pr(comments=old * 3), ROUTED) == [("review", "new-head-unreviewed")]
+    assert jobs(pr(reviews=reviews * 3), ROUTED) == [("task", "changes-requested")]
+    assert jobs(pr(comments=old, reviews=reviews), ROUTED) == [("lead", "review-churn")]
+    notes = [{"author": "checks[bot]", "id": i} for i in range(1, 6)]
+    assert jobs(pr(comments=notes + [{"author": "other[bot]"}]), ROUTED) == [("review", "new-head-unreviewed")]
+    assert jobs(pr(comments=notes + [{"author": "member", "association": "MEMBER"}]), ROUTED) == [
+        ("lead", "review-churn")]
+    assert jobs(pr(comments=change_thread(3)), ROUTED) == [("lead", "review-churn")]
+
+
+@pytest.mark.parametrize("fields", [
+    {"state": "CLOSED"}, {"merged": True}, {"draft": True}, {"merge_queue": "QUEUED"},
+    {"head_ref_oid": H2}, {"author": "guest", "author_association": "NONE"},
+])
+def test_churn_respects_lifecycle_gates(fields):
+    assert not pl.records(ROUTED, [pr(comments=change_thread(3), **fields)], NOW)
+
+
+def test_missing_lead_never_uses_pr_input(tmp_path, capsys):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"repos: [{CFG.repos[0]}]\nrepo_lanes: {{{CFG.repos[0]}: tools}}\nverdict_logins: [example]\n")
+    p = pr(comments=[dict(c, author="example") for c in change_thread(3)], labels=["lane:other"], lead="guest")
+    assert not pl.records(pl.load_config(path), [p], NOW)
+    assert "no lead" in capsys.readouterr().err
+    path.write_text(path.read_text() + "lane_leads: {tools: maintainer}\n")
+    assert pl.records(pl.load_config(path), [p], NOW)[0]["action"]["lead"] == "maintainer"
+    path.write_text(path.read_text() + "repo_lanes: {unknown: tools}\n")
+    with pytest.raises(pl.ConfigError):
+        pl.load_config(path)
+
+
+def test_forgejo_churn_preempts_green_merge_and_backstop():
+    import pr_state_backstop as backstop
+
+    cfg = replace(FJ, repo_lanes={FJ.repos[0]: "tools"}, lane_leads={"tools": "maintainer"})
+    reviews = [dict(FJ_APPROVE, id=i, state="REQUEST_CHANGES", commit_id=H2) for i in range(1, 4)]
+    get, _, _ = forgejo_api(reviews=reviews, statuses=[FJ_GREEN])
+    routed, ordinary = pl.forgejo_prs(cfg, get)
+    [record] = pl.records(cfg, [routed], NOW)
+    assert record["action"]["forge"] == "forgejo" and record["work_kind"] == "lead"
+    assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
+    row = backstop.classify(cfg, backstop.Settings(), routed, NOW)
+    assert row["class"] == "review-churn" and row["job"] is None
+
+
+def test_github_churn_rechecks_open_and_counts_distinct_member_comments(monkeypatch):
+    note = {"authorAssociation": "MEMBER", "author": {"login": "member"}, "body": "note"}
+    node = {"state": "OPEN", "isDraft": False,
+            "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": None}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": False},
+                         "nodes": [dict(note, id=str(i)) for i in range(6)]}}
+
+    def graphql(cfg, query):
+        assert "id authorAssociation createdAt" in query
+        return {"p0": {"pullRequest": node}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    [out] = pl.add_details(ROUTED, [pr()])
+    assert jobs(out, ROUTED) == [("lead", "review-churn")]
+    node["state"] = "MERGED"
+    assert not pl.add_details(ROUTED, [pr()])
+
+
+@pytest.mark.parametrize("truncated, rounds, notes, triggered", [
+    ("comments", 3, 0, True),
+    ("comments", 2, 5, False),
+    ("reviews", 0, 6, True),
+    ("reviews", 2, 5, False),
+])
+def test_github_truncated_churn(monkeypatch, truncated, rounds, notes, triggered):
+    import pr_state_backstop as backstop
+
+    review = {"state": "CHANGES_REQUESTED", "authorAssociation": "MEMBER",
+              "author": {"login": "reviewer"}, "commit": {"oid": H2}}
+    reviews = [dict(review, id=str(i)) for i in range(rounds)]
+    comments = [{"author": {"login": "checks[bot]"}, "id": str(i)} for i in range(notes)]
+    contexts = {"pageInfo": {"hasNextPage": False},
+                "nodes": [{"__typename": "CheckRun", "name": "Build", "status": "COMPLETED",
+                           "conclusion": "FAILURE", "isRequired": True}]}
+    node = {"state": "OPEN", "isDraft": False,
+            "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": {"contexts": contexts}}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": reviews},
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": comments}}
+    node[truncated]["pageInfo"]["hasPreviousPage"] = True
+    rows = node[truncated]["nodes"]
+    guest = review if truncated == "reviews" else {"author": {"login": "guest"}, "body": "note"}
+    rows.extend(dict(guest, authorAssociation="NONE", id=str(i)) for i in range(len(rows), 100))
+    monkeypatch.setattr(pl, "_graphql", lambda cfg, q: {"p0": {"pullRequest": node}})
+    [out] = pl.add_details(ROUTED, [pr(review_mode="none")])
+    assert pl.check_state(out) == "red"
+    assert pl.head_verdicts(ROUTED, out) is None
+    row = backstop.classify(ROUTED, backstop.Settings(), out, NOW)
+    assert row["job"] is None
+    records = pl.records(ROUTED, [out], NOW)
+    if not triggered:
+        assert row["class"] == "unknown" and records == []
+        return
+    assert row["class"] == "review-churn"
+    [record] = records
+    action = record["action"]
+    assert (action["job"], action["change_rounds"], action["trusted_comments"]) == ("lead", rounds, notes)
+    assert action["changes_requested"] is True
+    held = dict(out, labels=["hold"], labels_complete=True)
+    assert pl.records(ROUTED, [held], NOW)[0]["action"]["held"] is True
+    assert backstop.classify(ROUTED, backstop.Settings(), held, NOW)["class"] == "held"

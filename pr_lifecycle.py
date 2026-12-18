@@ -90,9 +90,9 @@ PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 # CANCELLED and STALE are neither: a superseded or abandoned run never recruits
 # a fix job and never counts as green.
 FAIL = {"FAILURE", "ERROR", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"}
-JOBS = ("review", "task", "auto-merge")
+JOBS = ("review", "task", "auto-merge", "lead")
 # Forgejo has no auto-merge: a completely green head recruits the pr-risk merge lane.
-FORGEJO_JOBS = ("review", "task", "merge")
+FORGEJO_JOBS = ("review", "task", "merge", "lead")
 TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
 ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR",
                 "FIRST_TIMER", "MANNEQUIN", "NONE"}
@@ -130,6 +130,9 @@ class Config:
     draft_jobs: str | None = None
     max_per_tick: int = 2
     max_per_hour: int = 6
+    repo_lanes: dict[str, str] = field(default_factory=dict)
+    lane_leads: dict[str, str] = field(default_factory=dict)
+    churn_bot_logins: frozenset[str] = frozenset()
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -206,7 +209,20 @@ def load_config(path: Path | str) -> Config:
     cache = doc.get("git_cache")
     if cache is not None and not (isinstance(cache, str) and cache.startswith("/")):
         raise ConfigError("git_cache must be an absolute directory path")
-    return Config(repos=tuple(repos), verdict_logins=frozenset(strings("verdict_logins")),
+    def routes(key, sources=None):
+        mapping = doc.get(key, {})
+
+        def valid(name):
+            return isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name)
+
+        if not isinstance(mapping, dict) or any(
+                not (k in sources if sources else valid(k)) or not valid(v) for k, v in mapping.items()):
+            raise ConfigError(f"invalid {key} routing map")
+        return mapping
+
+    return Config(repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
+                  churn_bot_logins=frozenset(strings("churn_bot_logins")),
+                  repos=tuple(repos), verdict_logins=frozenset(strings("verdict_logins")),
                   trusted_associations=frozenset(assoc), trusted_logins=frozenset(strings("trusted_logins")),
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
@@ -376,6 +392,37 @@ def queued(pr: dict) -> str | None:
     return state if state in QUEUED or state == "unknown" else None
 
 
+def churn_counts(cfg: Config, pr: dict) -> tuple[int, int] | None:
+    """Distinct visible entries give a lower bound even on a truncated GitHub thread."""
+    if pr.get("repo") not in cfg.repo_lanes or pr.get("draft"):
+        return None
+    if cfg.forge != "github" and not (pr.get("reviews_complete") and pr.get("comments_complete")):
+        return None
+
+    def distinct(rows):
+        seen = set()
+        for row in rows:
+            key = row.get("id") or (row.get("author"), row.get("at"), row.get("commit"), row.get("body"))
+            if key not in seen:
+                seen.add(key)
+                yield row
+
+    rounds = sum(1 for r in distinct(pr.get("reviews", []))
+                 if r.get("state") == "CHANGES_REQUESTED" and r.get("author") != pr.get("author")
+                 and trusted(cfg, r.get("author"), r.get("association"))
+                 and SHA_RE.fullmatch(r.get("commit") or ""))
+    comments = 0
+    for c in distinct(pr.get("comments", [])):
+        login = c.get("author")
+        if trusted(cfg, login, c.get("association")) or login in cfg.churn_bot_logins:
+            comments += 1
+        if login in cfg.verdict_logins:
+            match = VERDICT_LINE.match(c.get("body") or "")
+            if match and match.group(1).upper() != "APPROVE":
+                rounds += 1
+    return (rounds, comments) if rounds >= 3 or comments >= 6 else None
+
+
 def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
     """[(job, reason)] the current head needs; [] when nothing or unknown."""
     head = pr.get("head")
@@ -385,7 +432,16 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
         return []
     if pr.get("head_ref_oid") and pr["head_ref_oid"] != head:
         return []  # head moved between reads: next run decides
+    if pr.get("merged", False) is not False or pr.get("state", "OPEN") not in ("OPEN", "open"):
+        return []
+    if churn_counts(cfg, pr):
+        if cfg.repo_lanes[pr["repo"]] not in cfg.lane_leads:
+            print(f"pr-lifecycle: {pr['repo']}#{pr['number']}: churn lane has no lead", file=sys.stderr)
+            return []
+        return [("lead", "review-churn")]
     verdicts = head_verdicts(cfg, pr)
+    if verdicts is None and pr["repo"] in cfg.repo_lanes:
+        return []  # Hidden history may contain a veto or enough churn to require a lead.
     checks = check_state(pr)
     out: list[tuple[str, str]] = []
     if verdicts is not None and verdicts and verdicts[-1] == "changes":
@@ -510,6 +566,7 @@ class DraftJobs:
 def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
+    interventions = set()
     drafts = None
     if cfg.stale_drafts and any(p.get("draft") for p in prs):
         try:
@@ -530,16 +587,31 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
             identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
             # Marking ready can expose a CI fix task at the very same head.
             kind = reason if reason == "stale-draft" else job
-            eid = event_id(identity, pr["number"], pr["head"], kind)
+            # Intervention belongs to the PR, even after a push or another verdict.
+            event_head = "" if job == "lead" else pr["head"]
+            scope = f"@{event_head}" if event_head else ""
+            eid = event_id(identity, pr["number"], event_head, kind)
             if reason == "stale-draft" and not drafts.admit(cfg, pr, now, eid):
                 continue
             action = {"event_id": eid, "repo": pr["repo"], "pr": pr["number"], "head": pr["head"],
                       "job": job, "item": seed_item(cfg, pr), "reason": reason, "observed_at": observed}
             if reason == "stale-draft":
                 action["task"] = FINISH_TASK
+            if job == "lead":
+                if eid in interventions:
+                    continue
+                interventions.add(eid)
+                lane = cfg.repo_lanes[pr["repo"]]
+                rounds, comments = churn_counts(cfg, pr)
+                verdicts = head_verdicts(cfg, pr)
+                action.update(lane=lane, lead=cfg.lane_leads[lane], change_rounds=rounds,
+                              trusted_comments=comments, held=held(cfg, pr),
+                              changes_requested=verdicts is None or bool(verdicts and verdicts[-1] == "changes"),
+                              task="Diagnose the repeated reviews or comments and coordinate correction. "
+                                   "Respect holds and vetoes. Do not request another review or merge.")
             if cfg.forge == "forgejo":
                 action["forge"] = "forgejo"
-            out.append({"item": f"{identity}#{pr['number']}@{pr['head']}:{kind}", "verdict": "READY",
+            out.append({"item": f"{identity}#{pr['number']}{scope}:{kind}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
     return out
 
@@ -769,9 +841,9 @@ _DETAIL = """
  chain: commits(last: 100) { pageInfo { hasPreviousPage }
    nodes { commit { oid parents(first: 5) { totalCount nodes { oid } } } } }
  reviews(last: 100) { pageInfo { hasPreviousPage }
-   nodes { state submittedAt authorAssociation author { login } commit { oid } } }
+   nodes { id state submittedAt authorAssociation author { login } commit { oid } } }
  comments(last: 100) { pageInfo { hasPreviousPage }
-   nodes { createdAt author { login } body } }
+   nodes { id authorAssociation createdAt author { login } body } }
 """
 
 
@@ -865,6 +937,8 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
                 continue  # unreadable PR: unknown, no record
             if cfg.stale_drafts and p.get("draft") and (node.get("isDraft") is not True or node.get("state") != "OPEN"):
                 continue
+            if p["repo"] in cfg.repo_lanes and (node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]):
+                continue
             commits = node["commits"]["nodes"]
             commit = commits[0]["commit"] if commits else {}
             rollup = commit.get("statusCheckRollup")
@@ -875,17 +949,18 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
                 complete = not ctx["pageInfo"]["hasNextPage"]
             if node["reviews"]["pageInfo"]["hasPreviousPage"] or node["comments"]["pageInfo"]["hasPreviousPage"]:
                 print(f"pr-lifecycle: {p['repo']}#{p['number']}: more than 100 reviews or comments; "
-                      "verdicts unknown, no event (stalled)", file=sys.stderr)
+                      "verdicts unknown", file=sys.stderr)
             out.append({**p, "head": commit.get("oid"), "last_commit_at": commit.get("committedDate"),
                         "checks": checks, "checks_complete": complete,
                         "workflow_change": workflow_change(node.get("files")),
-                        "reviews": [{"state": r["state"], "at": r.get("submittedAt"),
+                        "reviews": [{"id": r.get("id"), "state": r["state"], "at": r.get("submittedAt"),
                                      "author": (r.get("author") or {}).get("login"),
                                      "association": r.get("authorAssociation"),
                                      "commit": (r.get("commit") or {}).get("oid")}
                                     for r in node["reviews"]["nodes"]],
                         "reviews_complete": not node["reviews"]["pageInfo"]["hasPreviousPage"],
-                        "comments": [{"author": (c.get("author") or {}).get("login"), "at": c.get("createdAt"),
+                        "comments": [{"id": c.get("id"), "association": c.get("authorAssociation"),
+                                      "author": (c.get("author") or {}).get("login"), "at": c.get("createdAt"),
                                       "body": (c.get("body") or "")[:400]} for c in node["comments"]["nodes"]],
                         "comments_complete": not node["comments"]["pageInfo"]["hasPreviousPage"],
                         **_chain(node.get("chain"))})
@@ -990,10 +1065,11 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
             # API status IDs are monotonic. Collapse reruns before judging.
             statuses.sort(key=lambda c: c["id"])
             normalized.update(
-                reviews=[{"state": {"REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(r["state"], r["state"]),
+                reviews=[{"id": r.get("id"),
+                          "state": {"REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(r["state"], r["state"]),
                           "author": r["user"]["login"], "commit": r["commit_id"],
                           "at": r["submitted_at"]} for r in reviews if not r.get("dismissed")],
-                comments=[{"author": c["user"]["login"], "body": c["body"],
+                comments=[{"id": c.get("id"), "author": c["user"]["login"], "body": c["body"],
                            "at": c["created_at"]} for c in comments],
                 checks=list({c["context"]: {"name": c["context"], "state": c["status"].upper(),
                                             "required": False} for c in statuses}.values()),
