@@ -337,7 +337,8 @@ def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tm
     assert len(calls) == 2
     assert asked == [("repo_review_mode", {"repo": "scbrown/pixelsrc"})]
     assert pl.check_state(prs[0]) == "green"
-    [record] = pl.records(cfg, prs, NOW)
+    [record, attention] = pl.records(cfg, prs, NOW)
+    assert attention["evidence"] == "unbound-pr"
     sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
     sink.deliver(record)
     action = json.loads(sink.path.read_text())
@@ -1363,3 +1364,41 @@ def test_github_truncated_churn(monkeypatch, truncated, rounds, notes, triggered
     held = dict(out, labels=["hold"], labels_complete=True)
     assert pl.records(ROUTED, [held], NOW)[0]["action"]["held"] is True
     assert backstop.classify(ROUTED, backstop.Settings(), held, NOW)["class"] == "held"
+
+
+def test_unbound_inventory_and_opt_in_triage(tmp_path):
+    cfg = pl.load_config(_write(tmp_path, "repos: [example/repo]\nunbound_triage: true\nunbound_hours: 2\n"))
+    p = pr(repo="example/repo", title="Fix", head_ref="topic", updated_at=NOW.isoformat(),
+           cross_repository=False)
+    [attention] = pl.records(cfg, [], NOW, inventory=[p])
+    assert attention == {"item": "example/repo#1354:unbound", "work_kind": "attention",
+                         "verdict": "WAIT", "evidence": "unbound-pr"}
+    later = NOW + dt.timedelta(hours=2)
+    task, due = pl.records(cfg, [p], later)
+    assert due["evidence"] == "unbound-triage-due"
+    assert task["action"]["reason"] == "unbound-triage"
+    emitter = em.Emitter(label="pr-lifecycle", owner="owner", interval_s=120, command=["true"],
+                         from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    assert em.observe(conn, emitter, [attention], 1) == []
+    assert em.observe(conn, emitter, [task, due], 2) == [task["event_id"]]
+    assert em.observe(conn, emitter, [task, due], 3) == []
+    for change in (dict(cross_repository=True), dict(author_association="NONE"), dict(merged=True)):
+        assert not pl.unbound_attention(cfg, [dict(p, **change)], later)
+    for change in (dict(updated_at=None), dict(labels=["hold"], labels_complete=True),
+                   dict(draft=True), dict(head=H2), dict(comments_complete=False)):
+        assert all(row.get("action", {}).get("reason") != "unbound-triage"
+                   for row in pl.records(cfg, [dict(p, **change)], later))
+
+
+def test_shared_login_change_request_preempts_unbound_triage_and_merge():
+    cfg = replace(CFG, trusted_logins=CFG.verdict_logins, verdict_logins=frozenset(), unbound_triage=True)
+    p = pr(title="Fix", head_ref="topic", updated_at=(NOW - dt.timedelta(days=3)).isoformat(),
+           cross_repository=False, review_mode="none", comments=[verdict("REQUEST CHANGES", H1)])
+    fix, due = pl.records(cfg, [p], NOW)
+    assert due["work_kind"] == "triage"
+    assert fix["action"]["job"] == "task" and fix["action"]["reason"] == "changes-requested"
+    assert fix["action"]["item"] is None
+    for comment in (verdict("APPROVE", H1), verdict("REQUEST CHANGES", H2),
+                    verdict("REQUEST CHANGES", H1, login="outside")):
+        assert pl.head_verdicts(cfg, dict(p, comments=[comment])) == []

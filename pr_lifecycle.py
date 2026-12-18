@@ -133,6 +133,8 @@ class Config:
     repo_lanes: dict[str, str] = field(default_factory=dict)
     lane_leads: dict[str, str] = field(default_factory=dict)
     churn_bot_logins: frozenset[str] = frozenset()
+    unbound_hours: int = 48
+    unbound_triage: bool = False
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -171,6 +173,12 @@ def load_config(path: Path | str) -> Config:
     if type(carry) is not bool:
         raise ConfigError("carry_verdicts_over_base_merges must be true or false")
 
+    hours = doc.get("unbound_hours", 48)
+    triage = doc.get("unbound_triage", False)
+    if type(hours) is not int or hours < 1:
+        raise ConfigError("unbound_hours must be a positive integer")
+    if type(triage) is not bool:
+        raise ConfigError("unbound_triage must be true or false")
     drafts = doc.get("stale_drafts", False)
     snapshot = doc.get("draft_jobs")
     if type(drafts) is not bool:
@@ -220,7 +228,8 @@ def load_config(path: Path | str) -> Config:
             raise ConfigError(f"invalid {key} routing map")
         return mapping
 
-    return Config(repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
+    return Config(unbound_hours=hours, unbound_triage=triage,
+                  repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
                   churn_bot_logins=frozenset(strings("churn_bot_logins")),
                   repos=tuple(repos), verdict_logins=frozenset(strings("verdict_logins")),
                   trusted_associations=frozenset(assoc), trusted_logins=frozenset(strings("trusted_logins")),
@@ -328,6 +337,18 @@ def verdict_commits(cfg: Config, pr: dict, *, proven: bool = True) -> frozenset[
     return frozenset(out)
 
 
+def comment_verdict(cfg: Config, comment: dict) -> tuple[str, str] | None:
+    login = comment.get("author")
+    match = VERDICT_LINE.match(comment.get("body") or "")
+    if not match or not login:
+        return None
+    word = "approve" if match[1].upper() == "APPROVE" else "changes"
+    if login in cfg.verdict_logins or (
+            cfg.forge == "github" and word == "changes" and login in cfg.trusted_logins):
+        return word, match[2].lower()
+    return None
+
+
 def head_verdicts(cfg: Config, pr: dict) -> list[str] | None:
     """Chronological verdicts ('approve'/'changes') that count for the current
     head (see verdict_commits), or None when the review/comment lists were
@@ -344,12 +365,9 @@ def head_verdicts(cfg: Config, pr: dict) -> list[str] | None:
                 and trusted(cfg, r["author"], r.get("association"))):
             timed.append((r.get("at") or "", word))
     for c in pr.get("comments", []):
-        if c.get("author") not in cfg.verdict_logins:
-            continue
-        m = VERDICT_LINE.match(c.get("body") or "")
-        word = m and ("approve" if m.group(1).upper() == "APPROVE" else "changes")
-        if m and m.group(2).lower() in counted[word]:
-            timed.append((c.get("at") or "", word))
+        verdict = comment_verdict(cfg, c)
+        if verdict and verdict[1] in counted[verdict[0]]:
+            timed.append((c.get("at") or "", verdict[0]))
     return [v for _, v in sorted(timed, key=lambda t: t[0])]
 
 
@@ -416,14 +434,13 @@ def churn_counts(cfg: Config, pr: dict) -> tuple[int, int] | None:
         login = c.get("author")
         if trusted(cfg, login, c.get("association")) or login in cfg.churn_bot_logins:
             comments += 1
-        if login in cfg.verdict_logins:
-            match = VERDICT_LINE.match(c.get("body") or "")
-            if match and match.group(1).upper() != "APPROVE":
-                rounds += 1
+        verdict = comment_verdict(cfg, c)
+        if verdict and verdict[0] == "changes":
+            rounds += 1
     return (rounds, comments) if rounds >= 3 or comments >= 6 else None
 
 
-def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
+def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str]]:
     """[(job, reason)] the current head needs; [] when nothing or unknown."""
     head = pr.get("head")
     if skipped(cfg, pr) or not isinstance(head, str) or not SHA_RE.fullmatch(head):
@@ -449,6 +466,8 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
     elif checks == "red":
         if not held(cfg, pr):
             out.append(("task", "ci-red"))
+    elif triage and verdicts is not None and not held(cfg, pr):
+        out.append(("task", "unbound-triage"))
     elif (pr.get("review_mode") == "none"
           and (cfg.forge != "github" or pr.get("workflow_change") is False)):
         # No review needed: hand pending CI to GitHub without recruiting an agent.
@@ -563,9 +582,33 @@ class DraftJobs:
         return True
 
 
-def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
+def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime) -> list[dict]:
+    """Keep inventory observations separate from the projected action stream."""
+    rows = []
+    if cfg.forge != "github":
+        return rows
+    for pr in inventory:
+        if (pr.get("state", "OPEN") not in ("OPEN", "open") or pr.get("merged")
+                or pr.get("cross_repository") or skipped(cfg, {**pr, "draft": False})
+                or seed_item(cfg, pr)):
+            continue
+        try:
+            idle = (now - timestamp(pr.get("updated_at"))).total_seconds()
+        except ValueError:
+            idle = None
+        due = idle is not None and idle >= cfg.unbound_hours * 3600
+        rows.append({"item": f"{pr['repo']}#{pr['number']}:unbound", "verdict": "WAIT",
+                     "work_kind": "triage" if due else "attention",
+                     "evidence": "unbound-triage-due" if due else "unbound-pr"})
+    return rows
+
+
+def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
+            inventory: list[dict] | None = None) -> list[dict]:
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
+    attention = unbound_attention(cfg, prs if inventory is None else inventory, now)
+    due = {row["item"] for row in attention if row["work_kind"] == "triage"}
     interventions = set()
     drafts = None
     if cfg.stale_drafts and any(p.get("draft") for p in prs):
@@ -577,7 +620,8 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
         if queued(pr) and not skipped(cfg, pr):
             print(f"pr-lifecycle: {pr['repo']}#{pr['number']}@{str(pr.get('head'))[:8]}: "
                   f"skipped, in merge queue ({queued(pr)})", file=sys.stderr)
-        actions = judge(cfg, pr)
+        triage = cfg.unbound_triage and f"{pr['repo']}#{pr['number']}:unbound" in due
+        actions = judge(cfg, pr, triage=triage)
         if drafts and pr.get("draft") is True and not held(cfg, pr) and not queued(pr):
             head = pr.get("head")
             if (isinstance(head, str) and SHA_RE.fullmatch(head) and pr.get("head_ref_oid", head) == head
@@ -586,7 +630,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
         for job, reason in actions:
             identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
             # Marking ready can expose a CI fix task at the very same head.
-            kind = reason if reason == "stale-draft" else job
+            kind = reason if reason in ("stale-draft", "unbound-triage") else job
             # Intervention belongs to the PR, even after a push or another verdict.
             event_head = "" if job == "lead" else pr["head"]
             scope = f"@{event_head}" if event_head else ""
@@ -597,6 +641,9 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
                       "job": job, "item": seed_item(cfg, pr), "reason": reason, "observed_at": observed}
             if reason == "stale-draft":
                 action["task"] = FINISH_TASK
+            if reason == "unbound-triage":
+                action["task"] = ("Check for an existing private work item and route this PR for binding. "
+                                  "Respect holds. Do not publish private identifiers or merge.")
             if job == "lead":
                 if eid in interventions:
                     continue
@@ -613,7 +660,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
                 action["forge"] = "forgejo"
             out.append({"item": f"{identity}#{pr['number']}{scope}:{kind}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
-    return out
+    return out + attention
 
 
 # ---------------------------------------------------------------- review policy
@@ -800,7 +847,7 @@ def list_open(cfg: Config) -> list[dict]:
         owner, name = _split(repo)
         parts.append(f"r{i}: repository(owner: {owner}, name: {name}) {{ pullRequests(states: OPEN, "
                      f"first: {cfg.max_prs_per_repo}, orderBy: {{field: UPDATED_AT, direction: DESC}}) "
-                     "{ nodes { number isDraft headRefOid headRefName title body authorAssociation "
+                     "{ nodes { number isDraft updatedAt isCrossRepository headRefOid headRefName title body authorAssociation "
                      "isInMergeQueue mergeQueueEntry { state } "
                      "author { login __typename } labels(first: 20) { nodes { name } "
                      "pageInfo { hasNextPage } } } pageInfo { hasNextPage } } }")
@@ -818,6 +865,7 @@ def list_open(cfg: Config) -> list[dict]:
             author = p.get("author") or {}
             labels = p.get("labels")
             prs.append({"repo": repo, "number": p["number"], "draft": bool(p["isDraft"]),
+                        "updated_at": p.get("updatedAt"), "cross_repository": p.get("isCrossRepository"),
                         "head_ref_oid": p["headRefOid"], "head_ref": p["headRefName"],
                         "title": p.get("title") or "", "body": p.get("body") or "",
                         "author": author.get("login"),
@@ -1093,14 +1141,18 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         cfg = load_config(args.config)
+        inventory = None
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
+        elif cfg.forge == "forgejo":
+            prs = forgejo_prs(cfg)
         else:
-            prs = forgejo_prs(cfg) if cfg.forge == "forgejo" else add_details(cfg, list_open(cfg))
+            inventory = list_open(cfg)
+            prs = add_details(cfg, inventory)
         prs = add_review_modes(cfg, prs)
         if cfg.forge == "github":
             prs = add_merge_proofs(cfg, prs)
-        out = records(cfg, prs, dt.datetime.now(dt.timezone.utc))
+        out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
         print(f"pr-lifecycle: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
