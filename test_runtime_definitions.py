@@ -126,3 +126,45 @@ def test_graph_only_startup_and_file_warning(store, tmp_path, monkeypatch, caplo
     path.write_text("rules: []")
     assert chaski.main([*args, "--rules", str(path)]) == 0
     assert "deprecated" in caplog.text
+
+
+def test_graph_delivery_checks_the_outbox_pin(store, monkeypatch):
+    import chaski
+
+    store.nodes["urn:Sink"].update({P + "kind": "graph", P + "reaction": "urn:ReactionRule"})
+    host = {**HOST, "sinks": {"audit": {"graph": {}}}}
+    [(source, config)] = load(store, host).emitters
+    sink = chaski.make_sink(source, config, "https://example.org")
+    event = {"event_id": "item1", "item": "one", "observed_at": 11, "definition_tx": 4}
+    assert "<urn:profile:definitionTx> 4 ;" in sink.firing_turtle(event)
+    queries = []
+    monkeypatch.setattr(sink, "_post", lambda path, body: queries.append(body) or {"rows": [{"e": "item1"}]})
+    assert sink._received(event)
+    assert "<urn:profile:definitionTx> 4 ;" in queries[0]["query"]
+
+
+def test_policy_replacement_is_atomic_with_adapter_probe(store, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import chaski
+    import incremental
+
+    store.base = "https://example.org"
+    args = SimpleNamespace(emitter_write_interval=10, adapter_drain_interval=60)
+    reactor = chaski.Reactor(store, [], tmp_path / "cursor", 60)
+    conn = emitter.connect(":memory:")
+    runtime = chaski.GraphDefinitions(reactor, HOST, conn, args)
+    monkeypatch.setattr(incremental, "call", lambda source: {"attributes": ["status"], "graphs": ["urn:events"]})
+    assert runtime.refresh(100)
+    old = reactor.runners[0]
+    store.nodes["urn:RoutingPolicy"].update({P + "definitionTx": "6", P + "requiredCheck": "lint"})
+    store.nodes["urn:ReactionRule"].update({P + "definitionTx": "6", QUIPU + "schedule": "PT4M"})
+    monkeypatch.setattr(incremental, "call", lambda source: {})
+    assert not runtime.refresh(120)
+    assert reactor.runners == reactor.change_feed.runners == [old]
+    assert reactor.rules[0].definition_tx == 1
+    monkeypatch.setattr(incremental, "call", lambda source: {"attributes": ["status"], "graphs": ["urn:events"]})
+    assert runtime.refresh(180)
+    assert reactor.runners == reactor.change_feed.runners
+    assert reactor.runners[0].emitter.definition_tx == reactor.rules[0].definition_tx == 6
+    assert '"lint"' in reactor.runners[0].emitter.command[-1]
