@@ -183,3 +183,50 @@ rollback. Preserve outbox, leases and deduplication state across transitions.
 Run `uv run --no-project --with pyshacl==0.40.2 python docs/configuration/check.py`
 from the repository root for offline structure and CLI inventory checks. Full recruitment
 validation requires the upstream pack and served-profile review.
+
+## Offline command admission
+
+[Definition governance](../../definition_governance.py) is an opt-in command
+boundary for already matched graph events. No daemon registers it. File readers,
+the existing reaction reader and delivery remain unchanged.
+
+The [ReactionRule](ReactionRule.ttl) and [Emitter](Emitter.ttl) Quipu policy
+candidates use the example base namespace and profile above. Each targets a
+single class. The compliant condition requires one p:command with one p:reach
+of read or write. Act, outward and spend require approval. Missing or ambiguous
+reach cannot pass directly. Keep command declarations in a trusted catalogue
+and use a resolved snapshot for evaluation. Validate cardinality and reject
+unknown reaches before constructing a Definition. Use a reviewed namespace
+and Quipu's governed policy promotion path before any installation. A backtest
+does not install policy or satisfy a refused write.
+
+1. The host pins the definitions graph, chain limit and validated Camayoc
+   binding. Supply the effective writer grants from Quipu on that graph.
+   Access to watched facts confers no right to edit definitions. Resolve reach
+   from the bound command. Advance revision at every change to the definition
+   or its dependencies, including a revert. Retain existing enabled checks.
+2. Call `deliver` without review for advisory operation. Supply a durable
+   append function as `record` that raises on failure. The audit identifies
+   the version, event, command and fingerprint of bound arguments. Keep
+   original event history separately for replay.
+3. Run `backtest` with this directory as `policy_dir`, a local Quipu history
+   database, inclusive transaction bounds and the corresponding recorded
+   Facts selected by the candidate trigger. It invokes `quipu policy backtest`
+   and independently replays binding and causal checks without dispatch.
+   Empty history, unrecognized output and missing coverage cannot qualify.
+   Run `present_for_review` in an authenticated operator session. Store the
+   returned Review with the Report under host control. Only supply current
+   verified records to delivery. For higher reaches, also resolve an independent
+   Approval for this pin from the trusted approval store. Never accept records,
+   identity, grants or provenance from event fields or definition authors.
+4. Resolve Fact.ancestors from trusted command-call provenance. Use an empty
+   tuple only for a verified root and None for unknown provenance. The host
+   dispatch callback receives the pinned definition, event and extended chain.
+   It must associate that chain with the outgoing CommandCall and resulting
+   writes and use the existing command sink ledger. Leave dispatch disconnected
+   until that association is available. The root call counts as depth one.
+   Any repeated definition or call beyond the limit records a refusal.
+
+Run `uv run --locked python -m pytest -q test_definition_governance.py`.
+With Quipu installed the integration test creates an isolated local history
+and checks both candidates against all five reaches and ambiguous reach.
