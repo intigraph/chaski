@@ -551,7 +551,8 @@ class QuipuFacts:
         req = urllib.request.Request(
             self.base + path, data=json.dumps(body).encode(), method="POST",
             headers={"Content-Type": "application/json", "User-Agent": "chaski-github-routes/1",
-                     "X-Quipu-Client": "chaski"})
+                     "X-Quipu-Client": "chaski",
+                     **({"X-Quipu-Operation": "list"} if path == "/query" else {})})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.load(resp)
@@ -579,9 +580,12 @@ class QuipuFacts:
             raise FactsUnknown(f"quipu /query incomplete: {str(out)[:200]}")
         return out["rows"]
 
-    def snapshot(self, repo: str, now: float) -> Snapshot:
+    def activity_rows(self, repo: str, now: float) -> list[dict]:
         since = iso(now - 86400 * self.window_days)
-        rows = [normalize_row(r) for r in self._rows(activity_query(self.graph, repo, since))]
+        return [normalize_row(r) for r in self._rows(activity_query(self.graph, repo, since))]
+
+    def snapshot(self, repo: str, now: float) -> Snapshot:
+        rows = self.activity_rows(repo, now)
         heads = {(p["number"], p["head"]) for p in _prs(rows).values() if p["state"] == "open"}
         verdicts = []
         for r in self._rows(verdict_query(repo, self.predicate)):
@@ -1230,9 +1234,12 @@ class FixtureFacts:
                 if e["relation"] == "inGitHubRepository":
                     self.activity_repo[AEGIS + e["source"]] = self.repo_iris.get(AEGIS + e["target"])
 
-    def snapshot(self, repo: str, now: float) -> Snapshot:
+    def activity_rows(self, repo: str, now: float) -> list[dict]:
         iris = {i for i, n in self.repo_iris.items() if n == repo}
-        mine = [r for r in self.rows if self.activity_repo.get(r["a"]) in (repo,) or r["e"] in iris]
+        return [r for r in self.rows if self.activity_repo.get(r["a"]) in (repo,) or r["e"] in iris]
+
+    def snapshot(self, repo: str, now: float) -> Snapshot:
+        mine = self.activity_rows(repo, now)
         verdicts = [v for v in (normalize_verdict(r, repo) for r in self.raw_verdicts) if v]
         return Snapshot(mine, verdicts, dict(self.authors))
 

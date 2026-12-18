@@ -331,7 +331,7 @@ class ActivityAdapter:
 class Adapter(ActivityAdapter):
     def notices(self, repo: str, now: float) -> dict[str, dict]:
         if repo not in self._cache:
-            self._cache[repo] = candidates(self.cfg, repo, self.facts.snapshot(repo, now).rows, now)
+            self._cache[repo] = candidates(self.cfg, repo, self.facts.activity_rows(repo, now), now)
         return self._cache[repo]
 
     def evaluate(self, items: list[str], now: float) -> dict:

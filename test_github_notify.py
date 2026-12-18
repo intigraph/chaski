@@ -400,8 +400,8 @@ class _Facts:
     def __init__(self, rows):
         self.rows = rows
 
-    def snapshot(self, repo, now):
-        return self
+    def activity_rows(self, repo, now):
+        return self.rows
 
     def repos_of(self, refs):
         return [REPO]

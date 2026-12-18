@@ -210,11 +210,11 @@ class QuipuFiringSink:
         """Direct type read-back for a one-shot's retained setup receipt."""
         types = ", ".join("<" + value + ">" for value in self._term_aliases("Reaction"))
         query = (f"SELECT (STR(?kind) AS ?type) WHERE {{ <{self.reaction_iri()}> a ?kind . "
-                 f"FILTER(?kind IN ({types})) }}")
+                 f"FILTER(?kind IN ({types})) }} LIMIT 1")
         req = urllib.request.Request(
             self.base + "/query", data=json.dumps({"query": query}).encode(),
             headers={"Content-Type": "application/json", "User-Agent": USER_AGENT,
-                     "X-Quipu-Client": CLIENT_LABEL})
+                     "X-Quipu-Client": CLIENT_LABEL, "X-Quipu-Operation": "startup"})
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             out = json.load(resp)
         rows = out.get("rows")

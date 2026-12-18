@@ -52,21 +52,21 @@ def policy_from_graph(server, iri):
     # The writer enforces governance; the reader also requires one directly
     # asserted ConfigSetting type before consuming its JSON configuration.
     namespace = iri.rsplit("/", 1)[0] + "/"
-    type_query = f"SELECT ?type WHERE {{ <{iri}> a ?type . FILTER(?type = <{namespace}ConfigSetting>) }}"
+    type_query = f"SELECT ?type WHERE {{ <{iri}> a ?type . FILTER(?type = <{namespace}ConfigSetting>) }} LIMIT 1"
     typed_request = urllib.request.Request(
         server.rstrip("/") + "/query",
         data=json.dumps({"query": type_query}).encode(),
-        headers={"Content-Type": "application/json", "X-Quipu-Client": "chaski"},
+        headers={"Content-Type": "application/json", "X-Quipu-Client": "chaski", "X-Quipu-Operation": "show"},
     )
     with urllib.request.urlopen(typed_request, timeout=15) as response:
         typed = json.load(response)
     if "error" in typed or typed.get("truncated") or not typed.get("rows"):
         raise ValueError("governed policy type UNKNOWN")
-    query = f"SELECT ?value WHERE {{ <{iri}> <http://www.w3.org/2000/01/rdf-schema#comment> ?value }}"
+    query = f"SELECT ?value WHERE {{ <{iri}> <http://www.w3.org/2000/01/rdf-schema#comment> ?value }} LIMIT 2"
     request = urllib.request.Request(
         server.rstrip("/") + "/query",
         data=json.dumps({"query": query}).encode(),
-        headers={"Content-Type": "application/json", "X-Quipu-Client": "chaski"},
+        headers={"Content-Type": "application/json", "X-Quipu-Client": "chaski", "X-Quipu-Operation": "show"},
     )
     with urllib.request.urlopen(request, timeout=15) as response:
         data = json.load(response)

@@ -124,7 +124,7 @@ class Adapter(ActivityAdapter):
         if (repo, now) in self._cache:
             return self._cache[repo, now]
         notices = {}
-        for row in self.facts.snapshot(repo, now).rows:
+        for row in self.facts.activity_rows(repo, now):
             if row["kind"] != "pull_request.closed" or row["merged"] is not True:
                 continue
             if row["ts"] is None or not 0 <= now - row["ts"] <= self.cfg.age:

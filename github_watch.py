@@ -163,7 +163,7 @@ class Adapter:
 
     def watched(self, repo: str, now: float) -> dict[str, dict]:
         if repo not in self._cache:
-            self._cache[repo] = threads(self.cfg, repo, self.facts.snapshot(repo, now).rows, now)
+            self._cache[repo] = threads(self.cfg, repo, self.facts.activity_rows(repo, now), now)
         return self._cache[repo]
 
     def discover(self, now: float, repos=None) -> list[str]:

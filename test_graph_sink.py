@@ -102,6 +102,9 @@ class Sink(unittest.TestCase):
         sink.deliver({"event_id": "operation-test", "item": "w1", "observed_at": 1.0})
         self.assertTrue(seen)
         self.assertEqual(set(seen), {(gs.CLIENT_LABEL, "show")})
+        sink.setup_present()
+        self.assertEqual(seen[-1], (gs.CLIENT_LABEL, "startup"))
+        self.assertTrue(self.q.queries[-1].endswith("LIMIT 1"))
 
     def test_identity_is_label_and_event_id_and_a_resend_is_one_firing(self):
         self.sink.deliver(EVENT)

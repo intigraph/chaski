@@ -480,6 +480,7 @@ class FakeQuipu:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         fake = self
         self.verify_calls = []
+        self.queries = []
 
         class H(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
@@ -491,6 +492,7 @@ class FakeQuipu:
                            "as_of": {"tx": 7, "at": "2026-10-27T18:55:00Z", "basis": "recorded"}}
                 else:
                     q = body["query"]
+                    fake.queries.append((self.headers.get("X-Quipu-Operation"), q))
                     rows = (author_rows if "authoredByAgent" in q else verdict_rows if "SELECT ?v ?target" in q
                             else activity_rows)
                     out = {"rows": rows}
@@ -581,3 +583,17 @@ def test_only_required_workflows_recruit_red_tasks(conclusion):
 def test_other_workflow_outcomes_do_not_recruit_red_tasks(conclusion):
     run = variant('workflow_run.completed', conclusion, {'githubConclusion': conclusion})
     assert not only(decide([run], ts(GREEN_AT) + 3600, required_checks=['ci']), 'triage')
+
+
+def test_activity_only_skips_review_queries():
+    fake = FakeQuipu([], [], [], {})
+    try:
+        facts = gr.QuipuFacts(fake.url, config().graph, 30)
+        assert facts.activity_rows(REPO, ts(GREEN_AT)) == []
+        assert len(fake.queries) == 1
+        operation, query = fake.queries[0]
+        assert operation == "list" and "githubEventKind" in query
+        facts.snapshot(REPO, ts(GREEN_AT))
+        assert [op for op, _ in fake.queries] == ["list"] * 4
+    finally:
+        fake.close()

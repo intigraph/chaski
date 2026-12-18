@@ -214,3 +214,24 @@ def test_threshold_restart_lost_ack_unknown_and_exact_recovery(tmp_path, monkeyp
     assert not active
     assert conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 2
     conn.close()
+
+
+def test_policy_reads_are_labelled_and_detect_ambiguity(monkeypatch):
+    import io
+    import json
+    import pytest
+    import failure_family_adapter as adapter
+
+    seen = []
+
+    def respond(request, timeout):
+        seen.append((request.get_header("X-quipu-operation"), json.loads(request.data)["query"]))
+        rows = [{"type": "ConfigSetting"}] if len(seen) == 1 else [{"value": "{}"}] * 2
+        return io.BytesIO(json.dumps({"rows": rows}).encode())
+
+    monkeypatch.setattr(adapter.urllib.request, "urlopen", respond)
+    with pytest.raises(ValueError, match="ambiguous"):
+        adapter.policy_from_graph("https://example.org", "https://example.org/policy")
+    assert [op for op, _ in seen] == ["show", "show"]
+    assert seen[0][1].endswith("LIMIT 1")
+    assert seen[1][1].endswith("LIMIT 2")
