@@ -93,7 +93,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | once | --emitters --label --state (emitter database) --quipu --metrics --write-interval and a sibling .lock. |
 | external_event | --emitters --label --state (emitter database). Event JSON comes from stdin. |
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
-| github_routes | --config --quipu --fixture (episode JSON) --describe --changes --brief --brief-output |
+| github_routes | --config --quipu --quipu-timeout (seconds, default 5, greater than 0 and below 15) --operation (X-Quipu-Operation label) --fixture (episode JSON) --describe --changes --brief --brief-output |
 | github_watch | --config --quipu --fixture (episode JSON) --describe --changes |
 | github_notify | --config --quipu --fixture (episode JSON) --describe --changes deliver/digest/status --send |
 | github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |
