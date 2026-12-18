@@ -73,6 +73,19 @@ class Review:
     person: str
 
 
+def present_for_review(definition: Definition, report: Report, *, person: str,
+                       show=print, confirm=input) -> Review | None:
+    """Present the complete replay on a trusted operator console before acknowledgement."""
+    if not person.strip() or report.pin != definition.pin or not report.decisions:
+        raise ValueError("review requires a person and matching history")
+    receipt = report.receipt
+    show(json.dumps({"definition": asdict(definition), "backtest": asdict(report)},
+                    indent=2, sort_keys=True))
+    if confirm("Type reviewed to acknowledge this backtest: ") == "reviewed":
+        return Review(receipt, person)
+    return None
+
+
 def evaluate(definition: Definition, fact: Fact):
     event_id = fact.event.get("event_id")
     binding = definition.binding
@@ -109,7 +122,9 @@ def backtest(definition: Definition, history, *, database: Path, policy_dir: Pat
         ["quipu", "policy", "backtest", str(policy), "--db", str(database),
          "--from-tx", str(from_tx), "--to-tx", str(to_tx)],
         capture_output=True, text=True, check=True, timeout=120)
-    if not re.search(r"across [1-9]\d* evaluation\(s\)", result.stdout):
+    summary = (rf"^backtest of '[^']+/Approve{definition.kind}' over tx {from_tx}\.\.={to_tx}: "
+               r"this rule would have fired \d+ time\(s\) across [1-9]\d* evaluation\(s\)")
+    if not re.search(summary, result.stdout, re.MULTILINE):
         raise ValueError("unverified policy coverage")
     return Report(definition.pin, result.stdout, decisions)
 
@@ -125,7 +140,7 @@ def deliver(definition: Definition, fact: Fact, *, definitions_graph: str,
     if row["outcome"] != "would-call":
         record(row)
         return
-    if not (report and report.pin == definition.pin and review and review.person.strip()
+    if not (report and report.decisions and report.policy_output.strip() and report.pin == definition.pin and review and review.person.strip()
             and review.receipt == report.receipt):
         record(dict(row, reason="pending human backtest review"))
         return

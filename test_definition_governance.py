@@ -97,7 +97,8 @@ def test_replay(definition, tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: result)
     with pytest.raises(ValueError):
         gov.backtest(definition, [EVENT], **options)
-    result.stdout = "across 1 evaluation(s)"
+    result.stdout = ("backtest of 'https://example.org/config/ApproveReactionRule' over tx 1..=3: "
+                     "this rule would have fired 0 time(s) across 1 evaluation(s)")
     events = [EVENT, gov.Fact({"event_id": "two"}, ()), replace(EVENT, ancestors=None)]
     report = gov.backtest(definition, events, **options)
     assert [r["outcome"] for r in report.decisions] == ["would-call", "skipped", "refused"]
@@ -122,3 +123,12 @@ def test_quipu_policy_replay(tmp_path, monkeypatch, definition):
         assert "4 time(s) across 6 evaluation(s)" in report.policy_output
         for reach in ("act", "outward", "spend", "mixed"):
             assert f"fired on urn:example:reaction-profile:{reach}" in report.policy_output
+
+    shown = []
+    d = replace(definition, kind=kind)
+    assert gov.present_for_review(d, report, person="operator", show=shown.append,
+                                  confirm=lambda _: "no") is None
+    assert "would-call" in shown[0] and "4 time(s)" in shown[0]
+    review = gov.present_for_review(d, report, person="operator", show=shown.append,
+                                    confirm=lambda _: "reviewed")
+    assert send(d, report=report, review=review, approval=gov.Approval(d.pin, "urn:ok"))[1]
