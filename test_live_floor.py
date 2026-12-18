@@ -149,3 +149,35 @@ def test_floor_metrics_are_exported(tmp_path):
     text = "\n".join(budget.metrics(lambda s: s))
     assert "chaski_budget_floor_grants_total 0" in text
     assert "chaski_budget_floor_deferred_total 1" in text
+
+
+def test_floor_turn_behind_a_discover_turn_does_not_defer_feed(tmp_path):
+    # A starved discover turn (not a floor turn) is the oldest; an emitter's floor
+    # turn queues behind it and cannot be granted first, so FEED must not be held.
+    budget = rc.RequestBudget(connect(tmp_path / "e.db"), 1, 40)
+    assert budget.reserve(rc.RECONCILE, 30, 0, starved=True, caller=("", "discover")) == "tokens"
+    # The floor turn queues behind the discover turn.
+    assert budget.reserve(rc.LIVE, 1, 0, starved=True, caller=("a", "evaluate"), floor=True) == "priority"
+    assert budget.reserve(rc.FEED, 20, 20) is None
+    assert budget.floor_deferred_total == 0
+
+
+def test_floor_turn_defers_feed_once_it_is_the_oldest_turn(tmp_path):
+    budget = rc.RequestBudget(connect(tmp_path / "e.db"), 1, 40)
+    assert budget.reserve(rc.RECONCILE, 30, 0, starved=True, caller=("", "discover")) == "tokens"
+    assert budget.reserve(rc.LIVE, 7, 0, starved=True, caller=("a", "evaluate"), floor=True) == "priority"
+    assert budget.reserve(rc.RECONCILE, 30, 30, starved=True, caller=("", "discover")) is None
+    assert budget.reserve(rc.FEED, 1, 31) == "priority"        # 1 token: the floor turn needs 7
+    assert budget.floor_deferred_total == 1
+    assert budget.reserve(rc.LIVE, 7, 37, starved=True, caller=("a", "evaluate"), floor=True) is None
+    assert list(budget._floor_window) == [(37, 7)]             # the deferral-backed grant is counted
+
+
+def test_floor_share_counts_the_pending_reservation(tmp_path):
+    budget = rc.RequestBudget(connect(tmp_path / "e.db"), 1, 10)
+    share = int(rc.FLOOR_SHARE * budget.rate * rc.WINDOW_S)
+    budget._floor_window.append((0.0, share - 3))             # 3 tokens of share left
+    assert budget.reserve(rc.LIVE, 7, 0, starved=True, caller=("a", "evaluate"), floor=True) == "tokens"
+    assert budget.reserve(rc.FEED, 1, 1) is None               # 7 would overshoot: no deferral
+    budget._floor_window[0] = (0.0, share - 7)                 # exactly 7 left: still deferred
+    assert budget.reserve(rc.FEED, 1, 2) == "priority"

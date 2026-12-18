@@ -46,9 +46,10 @@ STARVATION_S = 600.0       # the reconcile class gets at least one grant per thi
 # until its one minimal call is reserved. FEED reads arriving about as fast as
 # the bucket refills otherwise kept FEED demand fresh and took every refill, so
 # starved emitters queued behind one another for far longer than STARVATION_S.
-# Floor grants may use at most this share of rate * WINDOW_S in any window; past
-# it FEED/SINK keep strict priority. Same bucket, same rate: only the order changes.
-FLOOR_SHARE = 0.5
+# Floor grants may use at most this share of rate * WINDOW_S in any window,
+# counting the pending reservation, so the bound is exact; past it FEED/SINK keep
+# strict priority. Same bucket, same rate: only the order changes.
+FLOOR_SHARE = 2 / 3
 JUMP_RETRY_S = 300.0       # a rolled-back cursor jump waits this long before retrying
 # aegis-exe6.1: a reservation the bucket never reaches is never admitted. The
 # attainable level is the highest token count observed over the last one to two
@@ -176,19 +177,30 @@ class RequestBudget:
         first = next(iter(self._turns))
         return 0 if caller == first else self._turns[first][0]
 
-    def _floor_share_left(self, now) -> bool:
+    def _floor_share_left(self, now, k: int) -> bool:
+        """Whether a floor grant of k more tokens still fits this window's share."""
         while self._floor_window and now - self._floor_window[0][0] >= WINDOW_S:
             self._floor_window.popleft()
-        spent = sum(k for _, k in self._floor_window)
-        return spent < FLOOR_SHARE * self.rate * WINDOW_S
+        spent = sum(n for _, n in self._floor_window)
+        return spent + k <= FLOOR_SHARE * self.rate * WINDOW_S
 
     def _held_for_floor(self, now):
-        """Tokens an anonymous caller (FEED/SINK) must leave for the oldest turn,
-        while any change emitter waits on its floor and the share allows it."""
+        """Tokens an anonymous caller (FEED/SINK) must leave for the oldest turn.
+
+        Only a floor turn defers FEED/SINK, and only while it is the OLDEST turn:
+        a turn queued behind another (for example the reconciler's discover turn)
+        cannot be granted before that one, so deferring for it would hold FEED/SINK
+        off without advancing any emitter. Every grant this deferral backs is thus
+        a floor grant, recorded in _floor_window, so FLOOR_SHARE bounds it. The
+        share is checked with the pending reservation included, so no window
+        overshoots it."""
         self._prune_turns(now)
-        if not any(floor for _, _, floor in self._turns.values()) or not self._floor_share_left(now):
+        if not self._turns:
             return 0
-        return next(iter(self._turns.values()))[0]
+        k, _, floor = next(iter(self._turns.values()))
+        if not floor or not self._floor_share_left(now, k):
+            return 0
+        return k
 
     def reserve(self, cls: int, k: int, now: float, starved: bool = False, *, caller=None,
                 floor: bool = False) -> str | None:
@@ -265,7 +277,9 @@ class RequestBudget:
 
     def due(self, k: int, now: float, cls: int | None = None, *, caller=None) -> float:
         """When to try again: refill time for k tokens, and never sooner than a
-        bounded re-check while only a higher class's demand blocks (no busy-spin)."""
+        bounded re-check while only a higher class's demand blocks (no busy-spin).
+        A caller with a turn identity checks the oldest peer turn; one without
+        (FEED/SINK, and Reconciler.next_wakeup) checks the floor hold."""
         with self.lock:
             self._refill(now)
             at = now if self.tokens >= k else now + (k - self.tokens) / self.rate
@@ -779,6 +793,9 @@ class Reconciler:
     def next_wakeup(self, now: float) -> float:
         state = self.state
         if state == "reconcile":
+            # due() without a caller also consults the floor hold: while a starved
+            # change emitter's floor turn is the oldest turn and the bucket cannot
+            # cover it plus this page, the discover re-check waits BLOCKED_RECHECK_S.
             return max(now + 0.01, self.retry_at, self.budget.due(self.page_requests, now, DISCOVER))
         return now + 60
 
