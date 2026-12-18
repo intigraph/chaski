@@ -140,7 +140,8 @@ def deliver(definition: Definition, fact: Fact, *, definitions_graph: str,
     if row["outcome"] != "would-call":
         record(row)
         return
-    if not (report and report.decisions and report.policy_output.strip() and report.pin == definition.pin and review and review.person.strip()
+    if not (report and report.decisions and report.policy_output.strip() and report.pin == definition.pin
+            and review and review.person.strip()
             and review.receipt == report.receipt):
         record(dict(row, reason="pending human backtest review"))
         return

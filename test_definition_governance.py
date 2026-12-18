@@ -124,11 +124,14 @@ def test_quipu_policy_replay(tmp_path, monkeypatch, definition):
         for reach in ("act", "outward", "spend", "mixed"):
             assert f"fired on urn:example:reaction-profile:{reach}" in report.policy_output
 
+
+def test_operator_review(definition):
     shown = []
-    d = replace(definition, kind=kind)
+    d = definition
+    report = reviewed(d)["report"]
     assert gov.present_for_review(d, report, person="operator", show=shown.append,
                                   confirm=lambda _: "no") is None
-    assert "would-call" in shown[0] and "4 time(s)" in shown[0]
+    assert "would-call" in shown[0] and report.policy_output in shown[0]
     review = gov.present_for_review(d, report, person="operator", show=shown.append,
                                     confirm=lambda _: "reviewed")
     assert send(d, report=report, review=review, approval=gov.Approval(d.pin, "urn:ok"))[1]
