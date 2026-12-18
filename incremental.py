@@ -534,6 +534,7 @@ class ChangeRunner(Runner):
         selected = self.conn.execute(
             "SELECT item,priority FROM adapter_deadlines WHERE emitter=? AND due<=? ORDER BY priority,due,item LIMIT ?",
             (label, now, limit)).fetchall()
+        reconcile_due = False
         if self.request_budget is not None and selected and selected[0][1] < 2:
             reconcile_due = self.conn.execute(
                 "SELECT 1 FROM adapter_deadlines WHERE emitter=? AND due<=? AND priority=2 LIMIT 1",
@@ -544,10 +545,8 @@ class ChangeRunner(Runner):
                 selected = self.conn.execute(
                     "SELECT item,priority FROM adapter_deadlines WHERE emitter=? AND due<=? AND priority=2"
                     " ORDER BY due,item LIMIT ?", (label, now, limit)).fetchall()
-                self._live_streak = 0
             else:
                 selected = [r for r in selected if r[1] < 2]   # never charge reconcile work as live
-                self._live_streak = self._live_streak + 1 if reconcile_due else 0
         if selected and selected[0][1] == 2:
             selected = selected[:self._reconcile_retry_limit or self._reconcile_growth_limit]
         items = [r[0] for r in selected]
@@ -587,6 +586,8 @@ class ChangeRunner(Runner):
         self.runs["ok"] += 1
         self.last_success = now
         if self.request_budget is not None:
+            # Count committed batches only. Priority refusals must not spend a live turn.
+            self._live_streak = self._live_streak + 1 if cls == LIVE and reconcile_due else 0
             if cls == RECONCILE:
                 self._reconcile_growth_limit = None
                 if self._reconcile_retry_limit is not None:
@@ -666,6 +667,10 @@ class ChangeRunner(Runner):
             reserve = self._reservation(kind, self._limit(kind, self.batch, now), now, reconcile_retry=retry)
             ready = self.request_budget.due(reserve, now, None if self._starved(kind, now) else LIVE,
                                             caller=(label, kind))
+            # Recheck when a minimal turn becomes eligible, even if the
+            # original full batch would still be waiting for refill.
+            if self.request_budget.draining and kind in self._waiting_since and not self._starved(kind, now):
+                ready = min(ready, self._waiting_since[kind] + self.request_budget.turn_after)
             if retry and live_due is not None:
                 ready = min(ready, live_due)  # recheck live work before a larger probe
             source_due = max(source_due, self.retry_at, ready)

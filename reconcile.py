@@ -163,7 +163,7 @@ class RequestBudget:
     def turn_after(self):
         # Queue before the deadline during drain. Leave time for the FIFO
         # to refill and serve several minimal calls plus a discovery poll.
-        return STARVATION_S * 0.4 if self.draining else STARVATION_S
+        return STARVATION_S / 5 if self.draining else STARVATION_S
 
     def _blocked_by_higher(self, cls: int, now: float) -> bool:
         if cls == RECONCILE and now - self.waiting_since.get(RECONCILE, now) >= STARVATION_S:
@@ -409,9 +409,9 @@ class Reconciler:
         self.purge_seconds = None
         self.retry_at = 0.0
         self.budget.draining = self.state == "draining"
-        # Allow one route and one evaluation per emitter plus a discovery
-        # page. A cold estimate of a whole burst can consume several turns.
-        slots = 2 * len(self.runners) + 1
+        # Budget a route, a live evaluation and a drain batch per emitter
+        # plus a discovery page. A cold burst can consume several turns.
+        slots = 3 * len(self.runners) + 1
         budget.turn_cap = max(1, int(FLOOR_SHARE * budget.rate * STARVATION_S / slots))
         self._drain_samples = collections.deque()
         self._daily_wait = None
