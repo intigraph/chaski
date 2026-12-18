@@ -215,7 +215,7 @@ class ChangeRunner(Runner):
     RECONCILE_EVERY = 4
 
     def __init__(self, emitter, conn, sink, budget=None, adapter_budget=None,
-                 request_budget=None, call_requests=40, max_batch=50):
+                 request_budget=None, call_requests=40, max_batch=50, *, stage=False):
         self.emitter = emitter
         self.adapter_budget = adapter_budget
         # aegis-ssvr C1: with a global request budget every adapter call pre-reserves
@@ -265,10 +265,15 @@ class ChangeRunner(Runner):
         self.retry_at = 0.0
         self.unknown_streak = 0   # consecutive failed ticks; drives the back-off
         self.last_drain = float("-inf")
-        self._reconcile_on_new_subscription(conn, emitter.label)
+        if not stage:
+            self._reconcile_on_new_subscription(conn, emitter.label)
         super().__init__(emitter, conn, sink, budget)
 
-    def _reconcile_on_new_subscription(self, conn, label):
+    def activate_subscription(self):
+        """Apply staged subscription changes inside the owner's transaction."""
+        self._reconcile_on_new_subscription(self.conn, self.emitter.label, commit=False)
+
+    def _reconcile_on_new_subscription(self, conn, label, *, commit=True):
         """A changed subscription reconciles at once, not on the daily pass.
 
         Changes to an attribute the OLD subscription did not include were
@@ -290,7 +295,8 @@ class ChangeRunner(Runner):
             return
         conn.execute("DELETE FROM adapter_reconcile WHERE emitter=?", (label,))
         conn.execute("INSERT OR REPLACE INTO adapter_subscription VALUES (?,?)", (label, digest))
-        conn.commit()
+        if commit:
+            conn.commit()
 
     def accepts(self, record):
         if record["graph"] not in self.graphs:

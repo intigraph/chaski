@@ -168,3 +168,13 @@ def test_policy_replacement_is_atomic_with_adapter_probe(store, tmp_path, monkey
     assert reactor.runners == reactor.change_feed.runners
     assert reactor.runners[0].emitter.definition_tx == reactor.rules[0].definition_tx == 6
     assert '"lint"' in reactor.runners[0].emitter.command[-1]
+
+    # A later replacement must leave both the live runner and durable
+    # subscription alone until the previous sink has drained.
+    digest = conn.execute("SELECT digest FROM adapter_subscription").fetchone()
+    current = reactor.runners[0]
+    emitter.observe(conn, current.emitter, [{"item": "one", "verdict": "READY", "event_id": "one"}], 200)
+    store.nodes["urn:RoutingPolicy"].update({P + "definitionTx": "7", P + "requiredCheck": "docs"})
+    assert not runtime.refresh(220)
+    assert reactor.runners == [current]
+    assert conn.execute("SELECT digest FROM adapter_subscription").fetchone() == digest

@@ -1007,24 +1007,30 @@ class GraphDefinitions:
         reactor = self.reactor
         staged, runners = [], []
         old = {r.emitter.label: r for r in reactor.runners}
+        configs = {e.label: sink for e, sink in self.snapshot.emitters} if self.snapshot else {}
         try:
             candidate = load(reactor.quipu, self.host, self.snapshot)
             for source, sink_config in candidate.emitters:
                 current = old.get(source.label)
-                if current and current.emitter == source:
+                if current and current.emitter == source and configs[source.label] == sink_config:
                     runners.append(current)
                     continue
                 sink = make_sink(source, sink_config, reactor.quipu.base)
                 staged.append(sink)
-                runners.append(ChangeRunner(source, self.conn, sink, self.budget, self.drain)
+                runners.append(ChangeRunner(source, self.conn, sink, self.budget, self.drain, stage=True)
                                if source.change_driven else emitter.Runner(source, self.conn, sink, self.budget))
             retired = [r for r in reactor.runners if r not in runners]
             for runner in retired:
                 if self.conn.execute("SELECT 1 FROM outbox o WHERE emitter=? AND delivered_at IS NULL AND "
                                      + emitter.undisposed("o") + " LIMIT 1", (runner.emitter.label,)).fetchone():
                     raise ValueError("pending delivery still needs previous sink")
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                for runner in runners:
+                    if runner.emitter.change_driven and old.get(runner.emitter.label) is not runner:
+                        runner.activate_subscription()
         except Exception as exc:
-            LOG.warning("definition read UNKNOWN, keeping previous definitions: %s", exc)
+            LOG.warning("definition read UNKNOWN, keeping previous definitions (%s)", type(exc).__name__)
             self.retry = now + reactor.event_poll_s
             reactor.deadlines.set(("definitions", ""), self.retry)
             _close_sinks(staged)
