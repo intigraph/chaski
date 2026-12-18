@@ -1234,6 +1234,7 @@ def test_held_approved_thread_1654_recruits_once_across_heads(tmp_path):
     p = pr(number=1654, labels=["hold"], comments=thread)
     first = pl.records(ROUTED, [p], NOW)
     [record] = first
+    assert pl.records(ROUTED, [p, p], NOW) == first
     a = record["action"]
     assert (a["job"], a["reason"], a["lane"], a["lead"]) == ("lead", "review-churn", "tools", "maintainer")
     assert (a["change_rounds"], a["trusted_comments"], a["held"], a["changes_requested"]) == (5, 9, True, False)
@@ -1300,3 +1301,22 @@ def test_forgejo_churn_preempts_green_merge_and_backstop():
     assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
     row = backstop.classify(cfg, backstop.Settings(), routed, NOW)
     assert row["class"] == "review-churn" and row["job"] is None
+
+
+def test_github_churn_rechecks_open_and_counts_distinct_member_comments(monkeypatch):
+    note = {"authorAssociation": "MEMBER", "author": {"login": "member"}, "body": "note"}
+    node = {"state": "OPEN", "isDraft": False,
+            "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": None}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
+            "comments": {"pageInfo": {"hasPreviousPage": False},
+                         "nodes": [dict(note, id=str(i)) for i in range(6)]}}
+
+    def graphql(cfg, query):
+        assert "id authorAssociation createdAt" in query
+        return {"p0": {"pullRequest": node}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    [out] = pl.add_details(ROUTED, [pr()])
+    assert jobs(out, ROUTED) == [("lead", "review-churn")]
+    node["state"] = "MERGED"
+    assert not pl.add_details(ROUTED, [pr()])

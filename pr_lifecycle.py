@@ -564,6 +564,7 @@ class DraftJobs:
 def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
+    interventions = set()
     drafts = None
     if cfg.stale_drafts and any(p.get("draft") for p in prs):
         try:
@@ -595,6 +596,9 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
             if reason == "stale-draft":
                 action["task"] = FINISH_TASK
             if job == "lead":
+                if eid in interventions:
+                    continue
+                interventions.add(eid)
                 lane = cfg.repo_lanes[pr["repo"]]
                 rounds, comments = churn_counts(cfg, pr)
                 verdicts = head_verdicts(cfg, pr)
