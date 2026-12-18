@@ -103,6 +103,8 @@ class RequestBudget:
         self.updated = None
         # A waiting class blocks lower classes while it keeps re-asking; it re-asks
         # at least every refill time, so the TTL must exceed that (aegis-ssvr C1).
+        self.draining = False
+        self.turn_cap = burst
         self.demand_ttl = max(DEMAND_TTL_S, 1.5 * burst / self.rate)
         self.demand: dict[int, float] = {}        # last failed attempt per class
         self.waiting_since: dict[int, float] = {}  # first failed attempt of the current wait
@@ -156,6 +158,12 @@ class RequestBudget:
                           " SET tokens=excluded.tokens, updated=excluded.updated",
                           (self.tokens, self.updated))
         self.conn.commit()
+
+    @property
+    def turn_after(self):
+        # Queue before the deadline during drain. Leave time for the FIFO
+        # to refill and serve several minimal calls plus a discovery poll.
+        return STARVATION_S / 5 if self.draining else STARVATION_S
 
     def _blocked_by_higher(self, cls: int, now: float) -> bool:
         if cls == RECONCILE and now - self.waiting_since.get(RECONCILE, now) >= STARVATION_S:
@@ -400,6 +408,12 @@ class Reconciler:
         self.unknown = 0
         self.purge_seconds = None
         self.retry_at = 0.0
+        self.budget.draining = self.state == "draining"
+        # Budget a route, a live evaluation and a drain batch per emitter
+        # plus a discovery page. A cold burst can consume several turns.
+        slots = 3 * len(self.runners) + 1
+        budget.turn_cap = max(1, int(FLOOR_SHARE * budget.rate * STARVATION_S / slots))
+        self._drain_samples = collections.deque()
         self._daily_wait = None
         self.dirty = set()  # daily pages must wake runners parked until tomorrow
         # Discovery progress (aegis-p1u4): the change cursor is static while a run
@@ -576,8 +590,11 @@ class Reconciler:
         if daily:
             if not unavailable:
                 reservation = min(reservation, self.budget.attainable(now))
-                starved = self._daily_wait is not None and now - self._daily_wait >= STARVATION_S
-                if self.budget.reserve(RECONCILE, reservation, now, starved, caller=("", "discover")):
+                starved = self._daily_wait is not None and now - self._daily_wait >= self.budget.turn_after
+                if starved and self.budget.draining:
+                    reservation = min(reservation, self.budget.turn_cap)
+                if self.budget.reserve(RECONCILE, reservation, now, starved, caller=("", "discover"),
+                                       floor=starved and self.budget.draining):
                     if self._daily_wait is None:
                         self._daily_wait = now
                     return False
@@ -682,6 +699,8 @@ class Reconciler:
             self.conn.execute("ROLLBACK")
             raise
         self.purge_seconds = _time.monotonic() - started
+        self.budget.draining = True
+        self._drain_samples.clear()
         self.feed.cursor_tx = target
         self.feed.lag = -1
         LOG.warning("RECONCILE run %s: cursor jumped to W=%s, inbox purged in %.1fs; draining %s deadlines",
@@ -736,7 +755,15 @@ class Reconciler:
             return None
         if state == "draining":
             self.advance_cycles(now)
-            if self.remaining() == 0:
+            remaining = self.remaining()
+            samples = self._drain_samples
+            if not samples or now > samples[-1][0]:
+                samples.append((now, remaining))
+                while len(samples) > 2 and samples[1][0] <= now - WINDOW_S:
+                    samples.popleft()
+            if remaining == 0:
+                self.budget.draining = False
+                samples.clear()
                 self.conn.execute("UPDATE reconcile_run SET state='stream', completed=? WHERE id=1", (now,))
                 self.conn.commit()
                 LOG.warning("RECONCILE complete: back to stream mode, cooldown %ss", self.cooldown_s)
@@ -799,16 +826,31 @@ class Reconciler:
             return max(now + 0.01, self.retry_at, self.budget.due(self.page_requests, now, DISCOVER))
         return now + 60
 
-    def eta_seconds(self, cost_per_item: float) -> float:
-        return self.remaining() * cost_per_item / self.budget.rate
+    def eta_seconds(self, cost_per_item=None) -> float:
+        """Project the net decline over the last window, including stalls.
 
-    def metrics(self, esc, cost_per_item: float) -> list[str]:
+        The optional cost argument is retained for older callers.
+        """
+        remaining = self.remaining()
+        if not remaining:
+            return 0.0
+        if len(self._drain_samples) < 2:
+            return math.nan
+        start, initial = self._drain_samples[0]
+        end, latest = self._drain_samples[-1]
+        if latest >= initial:
+            return math.inf
+        return remaining * (end - start) / (initial - latest)
+
+    def metrics(self, esc, cost_per_item=None) -> list[str]:
         state = self.state
         lines = [f'chaski_reconcile_state{{state="{s}"}} {int(s == state)}'
                  for s in ("stream", "reconcile", "draining")]
+        eta = self.eta_seconds(cost_per_item)
+        value = "NaN" if math.isnan(eta) else "+Inf" if math.isinf(eta) else f"{eta:.0f}"
         lines += [f"chaski_reconcile_eligible {int(self.is_eligible)}",
                   f"chaski_reconcile_deadlines_remaining {self.remaining()}",
-                  f"chaski_reconcile_eta_seconds {self.eta_seconds(cost_per_item):.0f}",
+                  f"chaski_reconcile_eta_seconds {value}",
                   f"chaski_reconcile_unknown_total {self.unknown}"]
         lines += [f'chaski_reconcile_blocked_by{{emitter="{esc(label)}"}} 1' for label in self.blocking]
         if self.purge_seconds is not None:
@@ -820,6 +862,11 @@ class Reconciler:
                     "SELECT emitter,complete FROM reconcile_emitter WHERE run_id=? ORDER BY emitter",
                     (run[0],)):
                 lines.append(f'chaski_reconcile_discover_complete{{emitter="{esc(label)}"}} {int(complete)}')
+        if state == "draining":
+            # After restart the page counters are empty. Show which emitters
+            # already finished discovery and are waiting for deadlines to drain.
+            for label, phase in self.conn.execute("SELECT emitter,phase FROM reconcile_cycle ORDER BY emitter"):
+                lines.append(f'chaski_reconcile_cycle_phase{{emitter="{esc(label)}",phase="{phase}"}} 1')
         for label in sorted(self.discover_pages):
             e = esc(label)
             lines += [f'chaski_reconcile_discover_pages_total{{emitter="{e}"}} {self.discover_pages[label]}',

@@ -39,10 +39,11 @@ class Recording(rc.RequestBudget):
         return reason
 
 
-def draining(tmp_path, monkeypatch):
+def draining(tmp_path, monkeypatch, population=60):
     conn = connect(tmp_path / "emitter.db")
     conn.execute("PRAGMA synchronous=OFF")   # simulated time, disposable commits
-    adapters = Adapters({label: {f"{label}{i}" for i in range(60)} for label in LABELS}, page=60)
+    adapters = Adapters({label: {f"{label}{i}" for i in range(population)} for label in LABELS},
+                        page=population)
     monkeypatch.setattr(inc, "call", adapters)
     budget = Recording(conn, RATE, BURST, max_window_rate=0.3)
     runners = [inc.ChangeRunner(Emitter(label, ["unused"], 86400, "owner", change_driven=True), conn,
@@ -53,24 +54,32 @@ def draining(tmp_path, monkeypatch):
     recon = rc.Reconciler(conn, feed, runners, budget, page_requests=40, head=lambda: 10_000)
     budget.tokens = float(BURST)
     now = run_until(recon, 0.0, "draining", step=5.0)
-    assert recon.state == "draining" and recon.remaining() == len(LABELS) * 60
+    assert recon.state == "draining" and recon.remaining() == len(LABELS) * population
     budget.grants.clear()
     return conn, budget, runners, recon, adapters, now
 
 
-def drive(conn, budget, runners, recon, start, seconds, feed_every):
-    """FEED reads every `feed_every` s (1 token each), runners every 5 s, reconciler every 60 s."""
+def drive(conn, budget, runners, recon, start, seconds, feed_every, *, on_tick=None):
+    """Tick runners every 5 s or follow their wakeups when injecting live work."""
     ok_at = {r.emitter.label: [start] for r in runners}
+    wakeups = {r.emitter.label: start for r in runners}
     feed_granted = 0
     for t in range(int(start), int(start + seconds)):
+        if on_tick:
+            on_tick(t, wakeups)
         if t % feed_every == 0:
             feed_granted += budget.try_reserve(rc.FEED, 1, float(t))
         if t % 60 == 0:
             recon.step(float(t))
-        if t % 5 == 0:
-            for r in runners:
+            if on_tick:
+                wakeups.update(dict.fromkeys(recon.take_dirty(), t))
+        for r in runners:
+            due = t >= wakeups[r.emitter.label] if on_tick else t % 5 == 0
+            if due:
                 before = r.runs["ok"]
                 r.tick(float(t))
+                if on_tick:
+                    wakeups[r.emitter.label] = r.next_wakeup(float(t))
                 if r.runs["ok"] > before:
                     ok_at[r.emitter.label].append(t)
     for label in ok_at:
@@ -181,3 +190,81 @@ def test_floor_share_counts_the_pending_reservation(tmp_path):
     assert budget.reserve(rc.FEED, 1, 1) is None               # 7 would overshoot: no deferral
     budget._floor_window[0] = (0.0, share - 7)                 # exactly 7 left: still deferred
     assert budget.reserve(rc.FEED, 1, 2) == "priority"
+
+
+def resumed_drain(tmp_path, monkeypatch):
+    # Four emitters receive live work while the fifth still needs discovery.
+    conn, _, runners, recon, adapters, start = draining(tmp_path, monkeypatch, population=1860)
+    conn.execute("DELETE FROM adapter_deadlines WHERE emitter='e'")
+    conn.execute("UPDATE reconcile_cycle SET phase='discovering' WHERE emitter='e'")
+    conn.commit()
+    budget = Recording(conn, RATE, BURST, max_window_rate=0.3)
+    for runner in runners:
+        runner.request_budget = budget
+        # Keep the no-floor control waiting for tokens instead of suspending
+        # on a cold reservation smaller than the adapter cost.
+        runner._learn_min_cost("evaluate", adapters.cost)
+    recon = rc.Reconciler(conn, recon.feed, runners, budget, page_requests=40)
+    start = 60 * (int(start // 60) + 1)
+    phases = recon.metrics(str)
+    budget.demand[rc.FEED] = start
+    arrivals = {}
+
+    def enqueue(t, wakeups):
+        if (t - start) % 300:
+            return
+        for label in LABELS[:-1]:
+            item = f"live-{label}-{t}"
+            arrivals[label, item] = t
+            conn.execute("INSERT INTO adapter_deadlines (emitter,item,due,priority) VALUES (?,?,?,0)",
+                         (label, item, t))
+            wakeups[label] = t
+        conn.commit()
+
+    calls = len(adapters.calls)
+    _, feed = drive(conn, budget, runners, recon, start, 3600, 3, on_tick=enqueue)
+    # The adapter evaluates exactly the requested items. Only a matching
+    # live item ends its wait. Unfinished items wait through the final tick.
+    completed = {(label, item): req["now"] for label, req in adapters.calls[calls:]
+                 for item in req.get("items", [])}
+    waits = {key: completed.get(key, start + 3600) - due for key, due in arrivals.items()}
+    assert not budget.violations
+    return waits, recon, start, feed, phases
+
+
+def assert_live_floor(waits):
+    for label in LABELS[:-1]:
+        samples = [wait for (emitter, _), wait in waits.items() if emitter == label]
+        assert len(samples) == 12
+        worst = max(samples)
+        assert worst <= rc.STARVATION_S, f"live wait for {label}: {worst}s"
+
+
+def test_resumed_drain_with_pending_discovery_and_live_work(tmp_path, monkeypatch):
+    waits, recon, start, feed, phases = resumed_drain(tmp_path, monkeypatch)
+    assert_live_floor(waits)
+    assert 'chaski_reconcile_cycle_phase{emitter="a",phase="draining"} 1' in phases
+    assert 'chaski_reconcile_cycle_phase{emitter="e",phase="discovering"} 1' in phases
+    assert recon.discover_last_success["e"] <= start + rc.STARVATION_S
+    assert 9300 - recon.remaining() >= 43
+    assert feed > 0
+    assert recon.budget.tokens >= 0
+
+
+def test_resumed_drain_without_floor_starves_live_work(tmp_path, monkeypatch):
+    monkeypatch.setattr(rc.RequestBudget, "_held_for_floor", lambda self, now: 0)
+    waits, *_ = resumed_drain(tmp_path, monkeypatch)
+    with pytest.raises(AssertionError, match="live wait"):
+        assert_live_floor(waits)
+
+
+def test_eta_tracks_observed_net_drain(tmp_path, monkeypatch):
+    conn, _, _, recon, _, start = draining(tmp_path, monkeypatch)
+    recon.step(start)
+    assert "chaski_reconcile_eta_seconds NaN" in recon.metrics(str, 40)
+    conn.execute("DELETE FROM adapter_deadlines WHERE emitter='a'")
+    conn.commit()
+    recon.step(start + 600)
+    assert "chaski_reconcile_eta_seconds 2400" in recon.metrics(str, 40)
+    recon.step(start + 1800)
+    assert "chaski_reconcile_eta_seconds +Inf" in recon.metrics(str, 40)
