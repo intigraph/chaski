@@ -947,10 +947,9 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
             if flow["state"] == "conflicting":
                 facts = {**_pr_facts(repo, pr, ci, appr), "flow": flow}
                 put("conflict", subject, pr["head"], READY if flow["author_agent"] else WAIT, None, facts)
-            elif flow["state"] == "approved":
-                due = max(pr["head_since"], ci["green_at"], appr["approved_at"]) + repo_cfg.approved_after_s
-                put("merge-stalled", subject, pr["head"], READY if now >= due else WAIT,
-                    None if now >= due else due, {**_pr_facts(repo, pr, ci, appr), "flow": flow})
+            # An approved, green head lands through the PR lifecycle (merge
+            # lane or auto-merge). It is never a lead item, so no
+            # merge-stalled request is emitted; --brief still shows the state.
         if repo_cfg.stale_prs_enabled and flow["state"] == "conflicting":
             continue  # never schedule review/merge work for a known conflict
         # (a) review
@@ -1130,7 +1129,11 @@ def record_for(cfg: Config, d: Decision) -> dict:
     rid = request_id(d.item)
     kind, repo, subject, revision = parse_item(d.item)
     direct = kind in ("outside-contribution", "conflict", "merge-stalled")
-    assignee = d.facts.get("flow", {}).get("author_agent") if kind == "conflict" else cfg.administrator
+    # Only a decision (an outside contribution) names the administrator, and a
+    # conflict names its declared author. Lifecycle work (review, merge, triage,
+    # release jobs) has no person as recipient: its receiver dispatches it.
+    assignee = (d.facts.get("flow", {}).get("author_agent") if kind == "conflict"
+                else cfg.administrator if kind == "outside-contribution" else None)
     request = {"schema": SCHEMA, "request_id": rid, "item": d.item, "kind": kind, "repo": repo,
                "subject": subject, "revision": revision,
                "route": ("crew" if kind == "review" and (cfg.raw.get("crew_reviews") or {}).get("enabled")

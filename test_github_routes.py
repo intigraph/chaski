@@ -387,7 +387,7 @@ def test_replays_and_flaps_queue_one_request_per_item(tmp_path):
     rows = conn.execute("SELECT event_id, payload FROM outbox").fetchall()
     assert len(rows) == 1
     payload = json.loads(rows[0][1])
-    assert payload["work_kind"] == "merge" and payload["recipient"] == "hammond"
+    assert payload["work_kind"] == "merge" and payload["recipient"] is None  # lifecycle work, no lead
     assert payload["event_id"] == gr.request_id(gr.item_key("merge", REPO, "pr/177", HEAD))
 
 

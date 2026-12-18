@@ -663,6 +663,11 @@ def deliver(event: dict, cfg: gr.Config, ledger: Ledger, items, spawner, now: fl
     """(exit code, message). 0 = received (incl. duplicates), 75 = retry later."""
     req = parse_request(event, cfg)
     rid = req["request_id"]
+    if req["kind"] == "merge-stalled":
+        # Retired lead route: an approved head lands through the PR lifecycle.
+        # A request still pending from an older adapter is received without
+        # filing a lead item or spawning anything.
+        return 0, f"merge-stalled {rid[:12]} retired: landing belongs to the PR lifecycle, not a lead"
     try:
         row = ledger.claim(req, now)
     except Claimed as exc:
