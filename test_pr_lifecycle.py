@@ -1363,3 +1363,36 @@ def test_github_truncated_churn(monkeypatch, truncated, rounds, notes, triggered
     held = dict(out, labels=["hold"], labels_complete=True)
     assert pl.records(ROUTED, [held], NOW)[0]["action"]["held"] is True
     assert backstop.classify(ROUTED, backstop.Settings(), held, NOW)["class"] == "held"
+
+
+ROUTINE = {
+    "unreviewed": ({}, "review"),
+    "approved-green": ({"comments": [verdict("APPROVE", H1)]}, "auto-merge"),
+    "changes-requested-once": ({"comments": [verdict("REQUEST CHANGES", H1)]}, "task"),
+    "changes-requested-below-cap": ({"comments": [dict(verdict("REQUEST CHANGES", H1), id=1),
+                                                  dict(verdict("REQUEST CHANGES", H1), id=2)]}, "task"),
+    "ci-red": ({"checks": [{"name": "Build", "state": "FAILURE", "required": True}]}, "task"),
+}
+
+
+@pytest.mark.parametrize("cfg", [CFG, ROUTED], ids=["unrouted", "routed"])
+@pytest.mark.parametrize("case", sorted(ROUTINE))
+def test_routine_pr_events_reach_the_lifecycle_not_a_lead(tmp_path, cfg, case):
+    fields, job = ROUTINE[case]
+    out = pl.records(cfg, [pr(**fields)], NOW)
+    assert [r["action"]["job"] for r in out] == [job]
+    assert not {"lead", "lane"} & set(out[0]["action"])
+    e = em.Emitter(label="pr-lifecycle", owner="example", interval_s=120, command=["true"],
+                   event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    em.observe(conn, e, out, 1.0)
+    [payload] = [json.loads(p) for (p,) in conn.execute("SELECT payload FROM outbox")]
+    assert payload["recipient"] is None and payload["action"]["job"] == job
+
+
+def test_only_change_request_cap_exhaustion_reaches_the_lead():
+    below = pr(comments=change_thread(2))
+    at_cap = pr(comments=change_thread(3))
+    assert all(r["action"]["job"] != "lead" for r in pl.records(ROUTED, [below], NOW))
+    [record] = pl.records(ROUTED, [at_cap], NOW)
+    assert (record["action"]["job"], record["action"]["lead"]) == ("lead", "maintainer")
