@@ -53,6 +53,52 @@ skipped. In order, the first that applies:
 | no verdict | `review` | `new-head-unreviewed` |
 | latest verdict is APPROVE and required checks green | `merge` | `green-and-approved` |
 
+### Optional lead intervention for review churn
+
+Use the existing lifecycle emitter and the same per-forge configuration
+for the backstop. Enable individual repositories only after the drain
+supports the lead action. For example, with `example/tools` in `repos`,
+
+```yaml
+repo_lanes: {example/tools: product}
+lane_leads: {product: maintainer}
+churn_bot_logins: ["checks[bot]"]
+```
+
+Supply both maps from reviewed ownership data. A repository without a
+lane keeps its ordinary behavior. A mapped lane without a lead logs a
+diagnostic and emits nothing on churn. PR labels, branch names, text
+and authors cannot select the recipient.
+
+For an eligible open, non-draft PR outside the merge queue, the adapter
+counts distinct entries across heads. Either threshold triggers intervention,
+including on a held PR. GitHub returns the last 100 reviews and last 100
+comments. When either list is truncated, counts are lower bounds. A proven
+threshold still triggers intervention with `changes_requested: true` because
+a veto cannot be ruled out. Below threshold, a routed PR waits without
+ordinary actions, even on red CI.
+
+* Three change requests from trusted non-author formal reviews or
+  `REQUEST CHANGES at head` verdicts from `verdict_logins`.
+* Six issue comments from trusted logins, trusted GitHub associations or
+  `churn_bot_logins`. This last list grants no verdict or PR author trust.
+
+The lifecycle action has `job: lead`, `reason: review-churn`, `lane`,
+`lead`, `change_rounds`, `trusted_comments`, `held`, `changes_requested`
+and fixed diagnostic instructions in `task`. It replaces ordinary actions
+while the threshold holds. The backstop also defers. The observed head
+is evidence only. The event ID uses an empty head and job `lead` with
+the usual forge-scoped repository and PR number. Keep the durable outbox
+and deduplicate by event ID in the drain, including after pushes.
+
+The consumer must recheck open state, current ownership, holds and vetoes,
+then notify the owning lead to diagnose and coordinate correction. Never
+convert this action to a review, fix worker or merge. A later approval
+does not reset historical counts. The lead must coordinate any remaining
+steps through the attended path. To roll back, remove the repository from
+`repo_lanes` in both readers and reconcile pending lead events before
+removing drain support.
+
 ### Optional stale draft tasks
 
 Leave `stale_drafts: false` until the role supplies a fresh, per-forge

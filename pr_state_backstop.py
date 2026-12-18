@@ -195,6 +195,8 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         return done("queued")
     if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
         return done("unknown")  # head moved between reads
+    if pl.churn_counts(cfg, pr):
+        return done("review-churn")
     checks = pl.check_state(pr)
     verdicts = pl.head_verdicts(cfg, pr)
     if not pr.get("checks_complete") or checks == "unknown" or verdicts is None:
