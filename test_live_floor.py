@@ -205,10 +205,12 @@ def test_resumed_drain_with_pending_discovery_and_live_work(tmp_path, monkeypatc
     assert 'chaski_reconcile_cycle_phase{emitter="e",phase="discovering"} 1' in recon.metrics(str)
     budget.demand[rc.FEED] = start
     times, feed = drive(conn, budget, runners, recon, start, 3600, 3, scheduled=True)
-    for label in LABELS[:-1]:
+    for label in LABELS:
         gaps = [b - a for a, b in zip(times[label], times[label][1:])]
         assert max(gaps) <= rc.STARVATION_S, (label, gaps)
     assert recon.discover_last_success["e"] <= start + rc.STARVATION_S
+    # Four live promotions leave 296 reconcile deadlines including the new page.
+    assert 296 - recon.remaining() >= 43
     assert feed > 0
     assert budget.tokens >= 0
 

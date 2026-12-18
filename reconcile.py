@@ -163,7 +163,7 @@ class RequestBudget:
     def turn_after(self):
         # Queue before the deadline during drain. Leave time for the FIFO
         # to refill and serve several minimal calls plus a discovery poll.
-        return STARVATION_S * 0.6 if self.draining else STARVATION_S
+        return STARVATION_S * 0.4 if self.draining else STARVATION_S
 
     def _blocked_by_higher(self, cls: int, now: float) -> bool:
         if cls == RECONCILE and now - self.waiting_since.get(RECONCILE, now) >= STARVATION_S:
