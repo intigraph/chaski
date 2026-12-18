@@ -1185,13 +1185,18 @@ def test_draft_unknown_and_parked_do_not_affect_review(tmp_path):
 
 def test_draft_reoffers_without_duplicate_or_starvation(tmp_path):
     prs = [draft(), draft(number=2)] + [draft(number=n, head_ref="topic", title="work") for n in (3, 4)]
-    first = pl.records(draft_config(tmp_path), prs, NOW)
+    def offers(cfg, now=NOW):
+        rows = pl.records(cfg, prs, now)
+        assert [r["item"] for r in rows if r["verdict"] == "WAIT"] == [
+            f"{CFG.repos[0]}#{n}:unbound" for n in (3, 4)]
+        return [r for r in rows if r["verdict"] == "READY"]
+
+    first = offers(draft_config(tmp_path))
     assert [r["action"]["pr"] for r in first] == [1354, 3]
-    cfg = draft_config(tmp_path, recruits_last_hour=5)
-    assert len(pl.records(cfg, prs, NOW)) == 1
-    assert not pl.records(draft_config(tmp_path, recruits_last_hour=6), prs, NOW)
+    assert len(offers(draft_config(tmp_path, recruits_last_hour=5))) == 1
+    assert not offers(draft_config(tmp_path, recruits_last_hour=6))
     cfg = draft_config(tmp_path, offered=[r["event_id"] for r in first], recruits_last_hour=2)
-    again = pl.records(cfg, prs, NOW + dt.timedelta(minutes=1))
+    again = offers(cfg, NOW + dt.timedelta(minutes=1))
     assert [r["action"]["pr"] for r in again] == [1354, 3, 4]
     emitter = em.Emitter(label="lifecycle", owner="example", interval_s=120, command=["true"],
                          event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
