@@ -77,10 +77,11 @@ class Rule:
     enabled: bool = True
     comment: str = ""
     interval_s: int = 0
+    definition_tx: int | None = field(default=None, init=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Rule":
-        known = {f for f in cls.__dataclass_fields__ if f != "interval_s"}
+        known = {f for f in cls.__dataclass_fields__ if f not in {"interval_s", "definition_tx"}}
         extra = set(d) - known
         if extra:
             raise RuleError(f"unknown field(s) {sorted(extra)}; fields mirror aegis:Reaction")
@@ -500,11 +501,13 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
     """Stage 2 emitters (see emitter.py). Separate from `rules` on purpose: a
     rule is a SPARQL condition mirroring aegis:Reaction; an emitter runs an
     external verdict adapter and owns transition state."""
-    import emitter
+    return parse_emitters(yaml.safe_load(path.read_text()) or {})
 
+
+def parse_emitters(doc):
+    import emitter
     import camayoc_command_sink
 
-    doc = yaml.safe_load(path.read_text()) or {}
     try:
         declared = camayoc_command_sink.parse_declarations(doc.get("commands"))
     except ValueError as exc:
@@ -940,10 +943,11 @@ def attach_scheduled_jobs(args, reactor, conf: dict) -> None:
     from quipu_reactions import _knot_writer
 
     def query(sparql: str) -> list[dict]:
-        out = reactor.quipu._request("POST", "/query", {"query": sparql})
-        if out.get("truncated") or out.get("rows") is None:
-            raise qs.Unknown("query truncated or without rows")
-        return out["rows"]
+        from runtime_definitions import read_rows
+        try:
+            return read_rows(reactor.quipu, sparql)
+        except ValueError as exc:
+            raise qs.Unknown(str(exc)) from exc
 
     ledger = qs.SlotLedger(conf.get("state") or args.state.with_name("scheduled-jobs.db"))
     reactor.scheduled = qs.Runner(conf, query, _knot_writer({**conf, "quipu": args.quipu}),
