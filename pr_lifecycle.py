@@ -393,10 +393,10 @@ def queued(pr: dict) -> str | None:
 
 
 def churn_counts(cfg: Config, pr: dict) -> tuple[int, int] | None:
-    """Whole-thread evidence for intervention, independent of current-head approval."""
+    """Distinct visible entries give a lower bound even on a truncated GitHub thread."""
     if pr.get("repo") not in cfg.repo_lanes or pr.get("draft"):
         return None
-    if not pr.get("reviews_complete") or not pr.get("comments_complete"):
+    if cfg.forge != "github" and not (pr.get("reviews_complete") and pr.get("comments_complete")):
         return None
 
     def distinct(rows):
@@ -440,6 +440,8 @@ def judge(cfg: Config, pr: dict) -> list[tuple[str, str]]:
             return []
         return [("lead", "review-churn")]
     verdicts = head_verdicts(cfg, pr)
+    if verdicts is None and pr["repo"] in cfg.repo_lanes:
+        return []  # Hidden history may contain a veto or enough churn to require a lead.
     checks = check_state(pr)
     out: list[tuple[str, str]] = []
     if verdicts is not None and verdicts and verdicts[-1] == "changes":
@@ -604,7 +606,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime) -> list[dict]:
                 verdicts = head_verdicts(cfg, pr)
                 action.update(lane=lane, lead=cfg.lane_leads[lane], change_rounds=rounds,
                               trusted_comments=comments, held=held(cfg, pr),
-                              changes_requested=bool(verdicts and verdicts[-1] == "changes"),
+                              changes_requested=verdicts is None or bool(verdicts and verdicts[-1] == "changes"),
                               task="Diagnose the repeated reviews or comments and coordinate correction. "
                                    "Respect holds and vetoes. Do not request another review or merge.")
             if cfg.forge == "forgejo":
@@ -947,7 +949,7 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
                 complete = not ctx["pageInfo"]["hasNextPage"]
             if node["reviews"]["pageInfo"]["hasPreviousPage"] or node["comments"]["pageInfo"]["hasPreviousPage"]:
                 print(f"pr-lifecycle: {p['repo']}#{p['number']}: more than 100 reviews or comments; "
-                      "verdicts unknown, no event (stalled)", file=sys.stderr)
+                      "verdicts unknown", file=sys.stderr)
             out.append({**p, "head": commit.get("oid"), "last_commit_at": commit.get("committedDate"),
                         "checks": checks, "checks_complete": complete,
                         "workflow_change": workflow_change(node.get("files")),

@@ -1270,7 +1270,6 @@ def test_distinct_rounds_across_heads_and_trusted_comment_boundaries():
 @pytest.mark.parametrize("fields", [
     {"state": "CLOSED"}, {"merged": True}, {"draft": True}, {"merge_queue": "QUEUED"},
     {"head_ref_oid": H2}, {"author": "guest", "author_association": "NONE"},
-    {"comments_complete": False}, {"reviews_complete": False},
 ])
 def test_churn_respects_lifecycle_gates(fields):
     assert not pl.records(ROUTED, [pr(comments=change_thread(3), **fields)], NOW)
@@ -1320,3 +1319,47 @@ def test_github_churn_rechecks_open_and_counts_distinct_member_comments(monkeypa
     assert jobs(out, ROUTED) == [("lead", "review-churn")]
     node["state"] = "MERGED"
     assert not pl.add_details(ROUTED, [pr()])
+
+
+@pytest.mark.parametrize("truncated, rounds, notes, triggered", [
+    ("comments", 3, 0, True),
+    ("comments", 2, 5, False),
+    ("reviews", 0, 6, True),
+    ("reviews", 2, 5, False),
+])
+def test_github_truncated_churn(monkeypatch, truncated, rounds, notes, triggered):
+    import pr_state_backstop as backstop
+
+    review = {"state": "CHANGES_REQUESTED", "authorAssociation": "MEMBER",
+              "author": {"login": "reviewer"}, "commit": {"oid": H2}}
+    reviews = [dict(review, id=str(i)) for i in range(rounds)]
+    comments = [{"author": {"login": "checks[bot]"}, "id": str(i)} for i in range(notes)]
+    contexts = {"pageInfo": {"hasNextPage": False},
+                "nodes": [{"__typename": "CheckRun", "name": "Build", "status": "COMPLETED",
+                           "conclusion": "FAILURE", "isRequired": True}]}
+    node = {"state": "OPEN", "isDraft": False,
+            "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": {"contexts": contexts}}}]},
+            "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": reviews},
+            "comments": {"pageInfo": {"hasPreviousPage": False}, "nodes": comments}}
+    node[truncated]["pageInfo"]["hasPreviousPage"] = True
+    rows = node[truncated]["nodes"]
+    guest = review if truncated == "reviews" else {"author": {"login": "guest"}, "body": "note"}
+    rows.extend(dict(guest, authorAssociation="NONE", id=str(i)) for i in range(len(rows), 100))
+    monkeypatch.setattr(pl, "_graphql", lambda cfg, q: {"p0": {"pullRequest": node}})
+    [out] = pl.add_details(ROUTED, [pr(review_mode="none")])
+    assert pl.check_state(out) == "red"
+    assert pl.head_verdicts(ROUTED, out) is None
+    row = backstop.classify(ROUTED, backstop.Settings(), out, NOW)
+    assert row["job"] is None
+    records = pl.records(ROUTED, [out], NOW)
+    if not triggered:
+        assert row["class"] == "unknown" and records == []
+        return
+    assert row["class"] == "review-churn"
+    [record] = records
+    action = record["action"]
+    assert (action["job"], action["change_rounds"], action["trusted_comments"]) == ("lead", rounds, notes)
+    assert action["changes_requested"] is True
+    held = dict(out, labels=["hold"], labels_complete=True)
+    assert pl.records(ROUTED, [held], NOW)[0]["action"]["held"] is True
+    assert backstop.classify(ROUTED, backstop.Settings(), held, NOW)["class"] == "held"

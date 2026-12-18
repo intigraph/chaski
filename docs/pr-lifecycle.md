@@ -71,8 +71,12 @@ diagnostic and emits nothing on churn. PR labels, branch names, text
 and authors cannot select the recipient.
 
 For an eligible open, non-draft PR outside the merge queue, the adapter
-counts distinct entries across all heads in a complete review and comment
-snapshot. Either threshold triggers intervention, including on a held PR.
+counts distinct entries across heads. Either threshold triggers intervention,
+including on a held PR. GitHub returns the last 100 reviews and last 100
+comments. When either list is truncated, counts are lower bounds. A proven
+threshold still triggers intervention with `changes_requested: true` because
+a veto cannot be ruled out. Below threshold, a routed PR waits without
+ordinary actions, even on red CI.
 
 * Three change requests from trusted non-author formal reviews or
   `REQUEST CHANGES at head` verdicts from `verdict_logins`.
