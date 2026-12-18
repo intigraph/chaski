@@ -78,3 +78,14 @@ def test_parked_blocker_no_fire(changes):
 
 def test_self_edge_only_no_fire():
     assert not sb.records({"b": {"b"}}, {"b": blocker()}, NOW)
+
+
+def test_icebox_blockers_leave_both_recruitment_slots_available():
+    details = {
+        "a": blocker(id="a", lane="icebox"),
+        "b": blocker(id="b", lane="icebox"),
+        "c": blocker(id="c"),
+        "d": blocker(id="d"),
+    }
+    records = sb.records({"parent": set(details)}, details, NOW)
+    assert [record["action"]["item"] for record in records] == ["c", "d"]

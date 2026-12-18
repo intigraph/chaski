@@ -71,7 +71,7 @@ def eligible(row, now):
         raise ValueError("invalid labels")
     if any(v.strip().lower().split(":")[0] in SKIP for v in labels):
         return False
-    if row["title"].strip().lower().startswith("ask stiwi") or row["lane"] == "later" or row["defer_until"]:
+    if row["title"].strip().lower().startswith("ask stiwi") or row["lane"] in ("later", "icebox") or row["defer_until"]:
         return False
     for field, key in (("gates", "gates"), ("external_blockers", "blockers")):
         if row[field]["status"] != "exact" or row[field][key] != []:
