@@ -156,7 +156,8 @@ def test_floor_turn_behind_a_discover_turn_does_not_defer_feed(tmp_path):
     # turn queues behind it and cannot be granted first, so FEED must not be held.
     budget = rc.RequestBudget(connect(tmp_path / "e.db"), 1, 40)
     assert budget.reserve(rc.RECONCILE, 30, 0, starved=True, caller=("", "discover")) == "tokens"
-    assert budget.reserve(rc.LIVE, 1, 0, starved=True, caller=("a", "evaluate"), floor=True) == "priority"   # queued behind the discover turn
+    # The floor turn queues behind the discover turn.
+    assert budget.reserve(rc.LIVE, 1, 0, starved=True, caller=("a", "evaluate"), floor=True) == "priority"
     assert budget.reserve(rc.FEED, 20, 20) is None
     assert budget.floor_deferred_total == 0
 
