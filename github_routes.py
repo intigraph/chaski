@@ -125,6 +125,7 @@ VALUES_MAX = 50          # exact keys per lookup; larger sets are read in chunks
 PR_KINDS = ("review", "merge", "outside-contribution", "conflict", "merge-stalled")
 # The only subject types the triage rule reads.
 TRIAGE_TYPES = ("GitHubWorkflowRun", "GitHubCheckRun")
+PR_CHECK_TYPES = (*TRIAGE_TYPES, "GitHubPullRequest")
 
 
 class ConfigError(ValueError):
@@ -514,39 +515,43 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
     typed = ("VALUES ?etype { " + " ".join(f"<{AEGIS + t}>" for t in etypes) + " } ?e a ?etype . "
              if etypes else
              "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))")
-    opt = "".join(" OPTIONAL { " + _read_pattern("?a", p, "?"+v) + "}" for p, v in (
-        ("githubActorLogin", "actor"), ("commitSha", "sha"), ("githubState", "state"),
-        ("githubMergeCommitSha", "merge_sha"),
-        ("githubMerged", "merged"), ("githubDraft", "draft"), ("githubBaseRef", "base"),
-        ("githubStatus", "status"), ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
-        ("reviewState", "review"), ("githubPrerelease", "pre"),
-        ("githubMergeable", "mergeable"), ("githubMergeableState", "mergeable_state"),
-        ("githubBaseSha", "base_sha")))
-    eopt = "".join(" OPTIONAL { " + _read_pattern("?e", p, "?"+v) + "}" for p, v in (
-        ("githubNumber", "num"), ("githubAuthorLogin", "author"), ("githubName", "name"),
-        ("githubTagName", "tag"), ("githubUrl", "url"), ("githubCreatedAt", "created"),
-        ("githubRef", "ref")))
-    return ("SELECT ?a ?kind ?at ?actor ?sha ?state ?merged ?merge_sha ?draft ?base ?status "
-            "?conclusion ?attempt ?review ?pre ?e ?etype ?num ?author ?name ?tag ?url ?thread ?tnum "
-            "?mergeable ?mergeable_state ?base_sha ?created ?ref WHERE { GRAPH <"+graph+"> { "
+    activity = [("commitSha", "sha"), ("githubBaseRef", "base"), ("githubStatus", "status"),
+                ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt")]
+    entity = [("githubName", "name"), ("githubUrl", "url")]
+    if etypes != TRIAGE_TYPES:
+        activity.append(("githubState", "state"))
+        entity.append(("githubNumber", "num"))
+    thread = ""
+    if etypes not in (TRIAGE_TYPES, PR_CHECK_TYPES):
+        activity.extend([("githubActorLogin", "actor"), ("githubMergeCommitSha", "merge_sha"),
+                         ("githubMerged", "merged"), ("githubDraft", "draft"), ("reviewState", "review"),
+                         ("githubPrerelease", "pre"), ("githubMergeable", "mergeable"),
+                         ("githubMergeableState", "mergeable_state"), ("githubBaseSha", "base_sha")])
+        entity.extend([("githubAuthorLogin", "author"), ("githubTagName", "tag"),
+                       ("githubCreatedAt", "created"), ("githubRef", "ref")])
+        thread = (" OPTIONAL { "+_read_pattern("?e", "onGitHubThread", "?thread")
+                  + _read_pattern("?thread", "githubNumber", "?tnum")+" }")
+    fields = [(subject, p, v) for subject, pairs in (("?a", activity), ("?e", entity)) for p, v in pairs]
+    projection = " ".join("?" + v for _, _, v in fields)
+    opt = "".join(" OPTIONAL { " + _read_pattern(subject, p, "?"+v) + "}" for subject, p, v in fields)
+    return ("SELECT ?a ?kind ?at ?e ?etype " + projection + (" ?thread ?tnum" if thread else "")
+            + " WHERE { GRAPH <"+graph+"> { "
             + _read_pattern("?repo", "githubFullName", _q(repo))
             + _read_class("?a", "GitHubActivity")
             + _read_pattern("?a", "inGitHubRepository", "?repo")
             + _read_pattern("?a", "githubEventKind", "?kind")
             + _read_pattern("?a", "occurredAt", "?at")
             + _read_pattern("?a", "aboutGitHubEntity", "?e")
-            + "FILTER(STR(?at) >= "+_q(since)+") " + typed + opt + eopt
-            + " OPTIONAL { "+_read_pattern("?e", "onGitHubThread", "?thread")
-            + _read_pattern("?thread", "githubNumber", "?tnum")+" } } }" + _limit(limit))
+            + "FILTER(STR(?at) >= "+_q(since)+") " + typed + opt + thread + " } }" + _limit(limit))
 
 
-def verdict_query(repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: int = KEYED_LIMIT) -> str:
+def verdict_query(graph: str, repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: int = KEYED_LIMIT) -> str:
     """Candidates only; every row still requires native signature verification.
 
     Keyed by the exact signed targets (repo, PR and head) of the open heads,
     never a prefix scan over every graph's verdicts."""
     targets = sorted(set(targets))
-    if not REPO.match(repo) or not targets or len(targets) > VALUES_MAX:
+    if not IRI.match(graph) or not REPO.match(repo) or not targets or len(targets) > VALUES_MAX:
         raise ValueError("invalid repo or targets")
     for t in targets:
         m = TARGET.match(t)
@@ -554,7 +559,7 @@ def verdict_query(repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: 
             raise ValueError("invalid target")
     fields = (("predicateId", "pred"), ("outcome", "outcome"),
               ("evidenceHash", "hash"), ("verifier", "verifier"), ("signature", "sig"))
-    return ("SELECT ?v ?target ?outcome ?hash ?tier ?verifier ?sig WHERE { GRAPH ?g { "
+    return ("SELECT ?v ?target ?outcome ?hash ?tier ?verifier ?sig WHERE { GRAPH <"+graph+"> { "
             + "VALUES ?target { " + " ".join(_q(t) for t in targets) + " } "
             + _read_pattern("?v", "targetRef", "?target")
             + _read_class("?v", "Verdict")
@@ -563,12 +568,12 @@ def verdict_query(repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: 
             + "FILTER(STR(?pred) = "+_q(predicate)+") } }" + _limit(limit))
 
 
-def author_query(prs, limit: int = KEYED_LIMIT) -> str:
+def author_query(graph: str, prs, limit: int = KEYED_LIMIT) -> str:
     """The declared author agents of exact PR IRIs (from the github graph)."""
     prs = sorted(set(prs))
-    if not prs or len(prs) > VALUES_MAX or any(not IRI.match(p) for p in prs):
+    if not IRI.match(graph) or not prs or len(prs) > VALUES_MAX or any(not IRI.match(p) for p in prs):
         raise ValueError("invalid PR IRIs")
-    return ("SELECT ?pr ?agent WHERE { GRAPH ?g { VALUES ?pr { " + " ".join(f"<{p}>" for p in prs) + " } "
+    return ("SELECT ?pr ?agent WHERE { GRAPH <"+graph+"> { VALUES ?pr { " + " ".join(f"<{p}>" for p in prs) + " } "
             + _read_pattern("?pr", "authoredByAgent", "?agent")+"} }" + _limit(limit))
 
 
@@ -600,12 +605,17 @@ class QuipuFacts:
     """Reads over Quipu's public POST /query only."""
 
     def __init__(self, base: str, graph: str, window_days: int, timeout: float = QUIPU_TIMEOUT_S,
-                 predicate: str = REVIEW_PREDICATE, operation: str = "github-routes"):
+                 predicate: str = REVIEW_PREDICATE, operation: str | None = None):
         if not IRI.match(base):
             raise ValueError("quipu base must be an http(s) URL")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (
                 0 < timeout < QUIPU_SERVER_DEADLINE_S):
             raise ValueError("timeout must be positive and below the server's query deadline")
+        # The standalone check trigger calls snapshot(repo, now) without kinds.
+        # Keep its narrow read independent of user-supplied telemetry labels.
+        self.check_trigger = bool(sys.argv and Path(sys.argv[0]).name == "pr-check-failure-trigger.py")
+        if operation is None:
+            operation = "github-pr-check-red" if self.check_trigger else "github-routes"
         if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", operation):
             raise ValueError("operation must be a short lowercase label")
         self.base, self.graph, self.window_days, self.timeout = base.rstrip("/"), graph, window_days, timeout
@@ -652,6 +662,8 @@ class QuipuFacts:
         since = iso(now - 86400 * self.window_days)
         pr_rules = kinds is None or bool(set(kinds) & set(PR_KINDS))
         etypes = None if kinds is None or pr_rules or set(kinds) - {"triage"} else TRIAGE_TYPES
+        if self.check_trigger and kinds is None:
+            etypes, pr_rules = PR_CHECK_TYPES, False
         rows = [normalize_row(r) for r in self._rows(activity_query(self.graph, repo, since, etypes),
                                                      ACTIVITY_LIMIT)]
         if not pr_rules:
@@ -660,7 +672,7 @@ class QuipuFacts:
         heads = {(p["number"], p["head"]) for p in open_prs}
         verdicts = []
         for chunk in _chunks(review_target(repo, n, h) for n, h in heads):
-            for r in self._rows(verdict_query(repo, chunk, self.predicate)):
+            for r in self._rows(verdict_query(self.graph, repo, chunk, self.predicate)):
                 m = TARGET.match(str(r.get("target") or ""))
                 if not r.get("sig") or m is None or (int(m.group(2)), m.group(3)) not in heads:
                     continue  # unsigned, or about a head no rule reads: not verified, not counted
@@ -672,7 +684,7 @@ class QuipuFacts:
                     verdicts.append(v)
         authors: dict[str, set] = {}
         for chunk in _chunks(p["iri"] for p in open_prs if IRI.match(p["iri"])):
-            for r in self._rows(author_query(chunk)):
+            for r in self._rows(author_query(self.graph, chunk)):
                 agent = local(r.get("agent"))
                 if r.get("pr") and agent:
                     authors.setdefault(str(expand_ref(r["pr"])), set()).add(agent.lower())
