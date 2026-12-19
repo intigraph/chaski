@@ -1436,3 +1436,80 @@ def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypat
     detail["updatedAt"] = "2020-01-02T00:00:00Z"
     assert pl.main(["--config", str(config)]) == 0
     assert json.loads(capsys.readouterr().out) == [attention]
+
+
+def merged_event():
+    repo = {"full_name": "example/project"}
+    return {"action": "closed", "repository": repo, "pull_request": {
+        "state": "closed", "merged": True, "number": 12, "merge_commit_sha": H2,
+        "base": {"repo": repo}, "head": {"ref": "fix/demo-aa.2", "sha": H1},
+        "user": {"login": "dev"}, "title": "Finish demo-bb", "body": "demo-cc and demo-aa.2"}}
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_merge_tick(tmp_path, monkeypatch, forge):
+    config = tmp_path / "config.yaml"
+    inbox = tmp_path / "events"
+    inbox.mkdir()
+    config.write_text(f"""repos: [example/project]
+forge: {forge}
+forgejo_url: https://git.example
+trusted_logins: [dev]
+item_prefixes: [demo]
+quipu_url: https://tracker.example
+graph: https://tracker.example/project
+merge_inbox: {inbox}
+""")
+    monkeypatch.setattr(pl, "list_open", lambda cfg: [])
+    monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
+    writes = []
+
+    def run(cmd, **kwargs):
+        assert cmd[:5] == ["sd", "--quipu", "https://tracker.example", "--graph", "https://tracker.example/project"]
+        assert cmd[-1] == "--result-json"
+        args = cmd[5:-1]
+        data = []
+        if args[0] == "show":
+            data = [{"id": args[1], "status": "open", "issue_type": "epic" if args[1] == "demo-cc" else "task",
+                     "description": "After: verify deployment" if args[1] == "demo-bb" else ""}]
+        elif args[0] == "epic":
+            assert args == ["epic", "status", "--eligible-only"]
+        else:
+            writes.append(args)
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "graph": cmd[4], "data": data}), "")
+
+    monkeypatch.setattr(pl.subprocess, "run", run)
+    for i in range(2):
+        (inbox / f"{i}.json").write_text(json.dumps(merged_event()))
+        assert pl.main(["--config", str(config)]) == 0
+        evidence = f"{forge} example/project#12 head {H1} -> merged {H2}"
+        assert writes == [["close", "demo-aa.2", "--reason", evidence],
+                          ["comments", "add", "demo-bb", f"{evidence}. Awaiting post-merge acceptance."]]
+
+
+def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    calls = []
+
+    def uncertain(cfg, *args):
+        calls.append(args[0])
+        if args[0] == "show":
+            return [{"id": args[1], "status": "open", "issue_type": "task", "description": "Acceptance: watch"}]
+        raise RuntimeError("lost reply")
+
+    monkeypatch.setattr(pl, "tracker", uncertain)
+    (tmp_path / "event.json").write_text(json.dumps(merged_event()))
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    assert calls == ["show", "comments"]
+    assert "unresolved merge" in capsys.readouterr().err
+
+
+def test_merge_requires_trusted_author_and_proven_merge():
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",))
+    event = merged_event()
+    assert not list(pl.merge_targets(cfg, event))
+    event["pull_request"]["author_association"] = "MEMBER"
+    assert len(list(pl.merge_targets(cfg, event))) == 3
+    event["pull_request"]["merged"] = False
+    assert not list(pl.merge_targets(cfg, event))
