@@ -1,181 +1,104 @@
-# Stale work producer
+# GitHub PR deadlines
 
-`chaski-stale-deadlines` is the producer for [stale work](stale-work.md).
-It turns current GitHub and Forgejo state into complete observations for
-`chaski-stale-work`, and keeps each subject's ROOT
-`https://quipu.dev/ontology/expiresAt` fact in step with the consumer's
-answers. It owns no tiers, routes, alerts, recruitment or consumer receipts.
+Run `chaski-stale-deadlines` on the lifecycle schedule with one GitHub
+`--config` and a producer `--settings` file. The producer is disabled by
+default. [Stale work](stale-work.md) owns the tiers, outbox and routing.
+No Forgejo, branch, label or item deadlines are produced. Labels still veto
+recruitment.
 
-It is disabled by default (`enabled: false`). With `--plan` it prints the
-observations it would send and writes nothing.
+```yaml
+enabled: false
+consumer: [chaski-stale-work, --config, /etc/chaski/emitters.yaml,
+           --state, /var/lib/chaski/emitter.db]
+facts: [/usr/local/libexec/chaski-expiry-facts]
+state: /var/lib/chaski/stale-deadlines.json
+held_labels: [desk]
+timeout_s: 30
+```
 
-## Inputs
+## Identity contract
 
-Run it on the PR lifecycle emitter's schedule with the same lifecycle configs
-(one per forge). It adds no poller or background scan. Each tick makes one
-GitHub GraphQL request per configured repository set. It reads open PRs,
-least recently updated first, plus their labels, head commit, latest label
-application events, the default branch and up to 100 branches. Forgejo reads
-use the same REST endpoints as the lifecycle reader, plus branches, the
-repository and, for held PRs only, the issue timeline.
+The authenticated lifecycle GraphQL read selects open pull requests under
+each configured repository. Its returned nameWithOwner must match exactly.
+The producer takes the positive integer number and opaque id from the same
+PR node. Camayoc's github_ingress.node_name prefixes safe IDs matching
+`[A-Za-z0-9_-]+` with `github.`. For legacy base64 IDs containing padding,
+plus or slash, append the first 32 lowercase hex characters of SHA-256 over
+the original UTF-8 bytes to `github.b`. Use the fixed ontology namespace.
+Never derive a subject from a URL, event, title, repository or number.
 
-| Subject | Clock | Notes |
-|---|---|---|
-| `pr` | latest of update time and head commit | Drafts use the head commit only (the stale-draft rule). Comments do not reset a draft. Bots, untrusted authors, skipped branches and merge-queue entries are out of scope. |
-| `label` | the latest application of that label | One subject per PR for each consumer label, `hold` and `blocked`, at `<pr subject>/label/<name>`. Ordinary PR updates leave it alone. A removed label is sent as `applied: false`. |
-| `branch` | head commit | Explicit `deleted`, `merged` and `has_open_pr` booleans. Default, protected and skipped-prefix branches are out of scope. |
+The six fields below form the current mapping shared by observations and
+conditional replacements. Only the authenticated reader supplies the
+additional class field shown here.
 
-Subjects live under the configured `ns` (default the instance namespace):
-`forge-pr/<forge>/<owner>/<name>/<number>` and
-`forge-branch/<forge>/<owner>/<name>/<sha256(branch)[:32]>`.
+```json
+{
+  "subject": "http://aegis.gastown.local/ontology/github.PR_example-7",
+  "node_id": "PR_example-7",
+  "forge": "github",
+  "kind": "pr",
+  "repo": "example/service",
+  "pr": 7,
+  "class": "http://aegis.gastown.local/ontology/GitHubPullRequest"
+}
+```
 
-**Unknown is not absence.** An unreadable or timezone-less timestamp,
-unreadable labels or a truncated timeline makes that subject UNKNOWN. It
-is not sent and its fact is left alone. A subject that is missing from a
-repository read is treated as departed (closed, or a deleted branch) only
-when the whole read was complete. GitHub reports truncation through
-`hasNextPage`. Forgejo pages are bounded and raise rather than truncate.
+## Protected fact adapter
 
-**Holds and clearance.** Eligibility needs explicit, independent fields,
-and clearance is never inferred:
+Deployment must supply the facts command. Each call takes one JSON object
+on stdin and writes one JSON result to stdout. Keep the executable, config,
+hold source, event input and single-writer state protected. Configure the
+operational GitHub graph and repository allowlist independently in the
+adapter. The caller cannot select a graph, class or grant.
 
-* `labels` is sent only as the complete list. Unreadable labels are omitted.
-* `held` is true for a hold label: lifecycle `hold_labels`, settings
-  `held_labels`, or a consumer veto label (hold, held, blocked, parked,
-  decision, desk, needs-stiwi, operator-hold; case and `:suffix` ignored).
-  It is also true for a PR or item listed in the hold snapshot. It is false
-  only with complete labels, no hold label and a fresh, complete snapshot
-  that does not list the PR or its item. Otherwise it is omitted.
-* `operator_hold` is true when the snapshot's `operator_holds` lists the PR
-  or item. It is false only when a fresh, complete snapshot does not.
-  Otherwise it is omitted.
-* `trusted` is true only for a trusted author with a verified head and
-  `held: false` and `operator_hold: false`. Label and branch subjects are
-  always untrusted and carry no clearance.
+* `{"op":"resolve","subject":"…"}` returns the object above from a fresh,
+  unambiguous protected lookup. Check explicit GitHubPullRequest type,
+  githubNodeId and githubNumber on the exact subject, and githubFullName
+  through GitHubActivity's aboutGitHubEntity and inGitHubRepository links.
+  Require a unique current repository and positive PR number, allowlisted
+  repo and kind, and recompute the subject. Reject missing, ambiguous,
+  truncated or conflicting evidence. Never echo caller data as proof.
+* `read` takes subject and predicate. Return null for confirmed absence
+  or an object with positive integer fact_tx and timezone-aware expires_at.
+* `replace` takes subject, predicate, mapping (six fields), if_fact_tx
+  (null requires absence) and expires_at (null retracts). Revalidate the
+  mapping and apply only against the expected singleton or absence.
+  Return `{"applied":true}` on success and false in the same field for
+  a confirmed comparison conflict.
 
-The hold snapshot comes from `--holds FILE`, which must be published
-atomically before each tick. If it is missing, incomplete, malformed, older
-than five minutes or dated in the future, clearance is omitted for the tick:
+For both fact operations require a predicate-scoped grant that checks
+explicit class membership only in its configured operational GitHub
+class_graph. The sole writable predicate is
+`https://quipu.dev/ontology/expiresAt` in ROOT with dateTime values.
+Never mint types or fall back to another graph or broader writer. Refusal,
+unknown identity and read failures must exit nonzero. Leave disabled until
+the adapter, grant and authenticated lapse delivery are available.
+
+## Safety and delivery
+
+`--plan` prints candidate rows without admission or writes. Only this mode
+accepts `--fixture` JSON with a prs array of normalized observations.
+Never treat plan output as authorization.
+
+Provide `--holds` atomically before each tick. Both tables are required.
 
 ```json
 {"complete":true,"observed_at":"2026-12-18T12:00:00Z",
- "holds":{"prs":{"intigraph/quipu#7":"lead"},"items":{"example-1":"lead"}},
- "operator_holds":{"prs":{"forgejo:owner/name#3":"operator"},"items":{}}}
+ "holds":{"prs":{"example/service#7":"lead"},"items":{}},
+ "operator_holds":{"prs":{},"items":{}}}
 ```
 
-This producer never removes a hold and never makes a held PR or label
-eligible for recruitment.
+Only complete labels and a complete snapshot at most five minutes old,
+without future timestamps or holds, permit recruitment of a trusted PR.
+Draft clocks use the latest head commit. Other clocks use the latest
+update or commit. Changed clocks start a new deadline. Only a complete
+repository read and revalidated mapping can retire a missing PR. An
+unadmitted mapping cannot clear a hold or retract a deadline.
 
-## Activity and lapses
-
-Activity is sent only when a subject's clock or scope changes. Label edits
-and new heads do not reset the consumer's tiers. For each change:
-
-1. Read the current fact (`fact_tx`, `expires_at`).
-2. Send `{"type":"activity","complete":true,"current":…}` to the consumer.
-3. Replace the fact with the returned `expires_at`, or retract it when the
-   value is null, conditional on the `fact_tx` read in step 1.
-
-An `entity.lapsed` push is handed to this tool by the existing event delivery
-through `--lapsed FILE` (JSONL, one push per line, with `type`, `subject` and
-`payload`). For each push it:
-
-1. Uses this tick's observation and a fresh read of the current fact. The
-   observation and fact are never copied from the event.
-2. Passes through the event's `type`, `subject` and `payload`. It attaches
-   `complete: true` and `current`, which includes the fresh `fact_tx` and
-   `expires_at`.
-3. On `{"ignored":true}`, or when no fact remains (already retracted),
-   acknowledges the push.
-4. Otherwise it checks that `if_fact_tx` names the fact it read. It then
-   applies the receipt's `expires_at` conditionally on that `fact_tx`. A
-   refusal while the fact is unchanged is UNKNOWN. A refusal because the
-   fact changed is a confirmed supersession.
-
-Activity runs before lapses in each tick. A subject whose clock changed has
-its fact replaced first, so the consumer ignores its stale lapse. A nonzero
-consumer exit, an unreadable fact answer or a refused write is UNKNOWN. The
-push stays in the producer state (`pending`, at most 500) and is retried on
-the next tick. Pushes whose subject is not under this producer's namespace
-are dropped.
-
-## Settings
-
-```yaml
-enabled: false                         # default; nothing is sent or written
-consumer: [chaski-stale-work, --config, /etc/chaski/emitters.yaml,
-           --state, /var/lib/chaski/emitter.db]
-facts: [/usr/local/libexec/chaski-expiry-facts]   # deployment-supplied, see below
-state: /var/lib/chaski/stale-deadlines.json       # sent clocks and pending lapses
-ns: http://aegis.gastown.local/ontology/
-held_labels: [desk]                     # extra labels that block recruitment
-timeout_s: 30
-max_branches_per_repo: 100
-```
-
-```yaml
-  - label: stale-deadlines
-    schedule: PT2M
-    owner: example
-    command: [chaski-stale-deadlines, --settings, /etc/chaski/stale-deadlines.yaml,
-              --config, /etc/chaski/pr-lifecycle.yaml,
-              --config, /etc/chaski/pr-lifecycle-forgejo.yaml,
-              --lapsed, /run/chaski/expiry-lapsed.jsonl, --holds, /run/chaski/holds.json]
-```
-
-## Deployment needs (role integration)
-
-These belong to the deployment role and are not provided here.
-
-* **Fact port.** The `facts` command takes one JSON request on stdin.
-  `{"op":"read","subject","predicate"}` answers
-  `{"fact_tx":int,"expires_at":str}` or `null`.
-  `{"op":"replace","subject","predicate","expires_at":str|null,"if_fact_tx":int|null}`
-  answers `{"applied":bool}`, and `if_fact_tx: null` means "only if no
-  fact exists". It must write the ROOT graph through Quipu's authenticated,
-  governed write path and verify the result. `conforms=false` or a missing
-  transaction must exit nonzero. Whether Quipu offers an atomic conditional
-  replace is **missing authority**. Without one, the port must serialize
-  writes per subject and re-read before writing.
-* **Lapse hand-off.** Subscribe to Quipu `entity.lapsed` for the predicate,
-  authenticated, through existing event delivery. Write the pushes to the
-  `--lapsed` file before the tick and acknowledge a push only after its
-  tick exits 0. The producer's `pending` state keeps any UNKNOWN pushes.
-* **Consumer.** `chaski-stale-work` and its emitter routes (#198) must be
-  installed first, with the same `hours` that should project deadlines.
-  Keep `recruit_enabled: false` and downstream admission off during
-  alert-only operation.
-* **Hold snapshot.** Publish the `--holds` JSON from current hold policy:
-  custom holds, operator holds, desk items and active lead rulings. Without
-  it, nothing is cleared, so nothing is recruited and alerts still flow.
-* **Credentials.** GitHub `gh` and the Forgejo token come from the lifecycle
-  configs. This tool reads no Quipu token itself.
-
-## Consumer conflicts to resolve
-
-Measured offline against the consumer's current `stale_work.plan`. Explicit
-clearance, the label recruitment veto and the 72-hour owner alert now match
-this producer.
-
-1. **Held alert scope.** The requirement is an owner alert at 72 hours since
-   the latest hold application, and nothing else. For label subjects, the
-   consumer still adds the 168-hour escalation alert and lead brief, and the
-   336-hour operator brief.
-2. **Windows per kind.** The requirement is an unheld idle PR at 48 hours and
-   an orphan branch at 7 days, each configurable. The consumer has a single
-   `hours` list for every kind, so these windows cannot differ by kind
-   without a consumer change.
-3. **Label subjects.** The consumer accepts only `hold` and `blocked` label
-   subjects. Other hold labels veto recruitment but get no label subject or
-   held alert.
-4. **Lane routing without labels.** The consumer's alert routing reads
-   `labels`. When labels are unreadable they are omitted, so that PR's alert
-   is UNKNOWN and is retried until labels are readable.
-
-## Remaining slices
-
-* The fact port and lapse subscription (deployment, above).
-* Consumer changes for the conflicts above.
-* GitHub labels read up to 20 per PR and the timeline the last 50 label
-  events. Beyond that, the subject is UNKNOWN.
-* Work-item subjects (`kind: item`) are out of scope for this producer.
+Pass authenticated entity.lapsed events as JSON lines via `--lapsed`.
+The producer matches the exact subject against current observations,
+rechecks admission and reads the current fact before calling the consumer.
+It applies the returned deadline conditionally on if_fact_tx. Unknown
+lapses retry from local state (last 500 pending events). Retain the
+upstream replay log. Old synthetic subjects are outside this producer's
+authority and require separate reconciliation.

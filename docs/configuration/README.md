@@ -118,7 +118,7 @@ Groups below use dotted paths relative to each record.
 | [PR lifecycle](../../pr_lifecycle.py), including Forgejo variant and main_red | Forge policy owner sets repos, forge, verdict_logins, trusted_associations, trusted_logins, item_prefixes, skip_authors, skip_branch_prefixes, hold_labels, max_prs_per_repo and carry_verdicts_over_base_merges. | gh, git, git_cache, quipu_url, forgejo_url, forgejo_token_env and referenced credential, timeout_s. |
 | [ready_work](../../ready_work.py) and stale_blocker / investigate_alert | Work queue owner sets graph and focus_epics. | sd, quipu or quipu_url, timeout_s. |
 | [PR backstop settings](../../pr_state_backstop.py) | Review owner sets enabled, per_tick, per_hour, stale_days, held_labels, holds.{items,prs}, diff_bound_repos. | Jobs snapshot, lifecycle configs, ledger and locks. |
-| [Stale work producer settings](../../stale_deadlines.py) | Review owner sets enabled, ns and held_labels. | consumer and facts argv, state path, timeout_s, max_branches_per_repo and lifecycle configs. |
+| [Stale work producer settings](../../stale_deadlines.py) | Review owner sets enabled and held_labels. | consumer and facts argv, state path, timeout_s and GitHub lifecycle config. |
 | [Activity / notify](../../github_notify.py) and [watch](../../github_watch.py) YAML | Notification owner sets version, graph, repos, crew, bots, kinds, max_age_minutes, issue_inbox.{administrator,delivery}, ntfy.priority, watch.{item,job}. | ledger, first_line.argv, ntfy.{url,topic,token_file,timeout_s}. Treat topic as a private delivery address. |
 | [Merge notice](../../github_merge_notice.py) YAML | Display owner sets version, enabled, graph, repos, max_age_minutes, window_minutes, timezone, quiet_start, quiet_end, device.{name,denylist}, display.{duration,position,title,titleColor,titleSize,messageColor,messageSize,backgroundColor}. | ledger, sentinel kill switch, first_line.argv, device.{host,port,timeout_s}. |
 | [Failure families](../../failure_family_adapter.py) | Policy owner already supplies ConfigSetting description with window_seconds, default_threshold, family_thresholds, default_owner and tool_owners. | Local aggregation database, executable and trusted policy selector. |
@@ -150,9 +150,10 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | pr_lifecycle / main_red | --config --fixture (PR or head rows respectively) |
 | ready_work | --config --fixture (ready rows) --emitter |
 | stale_blocker | --config --emitter |
+| stale_work | --config --state |
 | forgejo_main_red | --config (routing) --origin --input (run JSON), **G** --repo allowlist |
 | pr_state_backstop | --settings --config (repeatable) --fixture --jobs --ledger --emitter --backlog --execute |
-| stale_deadlines | --settings --config (repeatable) --fixture --lapsed --holds --plan |
+| stale_deadlines | --settings --config --fixture --lapsed --holds --plan |
 | investigate_alert | --config --generation (JSON) --emitter, **G** --max-age-s (freshness policy) |
 | failure_family_adapter | --quipu-server --policy-iri --dp --db |
 | scheduled_catalogue_adapter | --config --config-sha256 --describe --changes |

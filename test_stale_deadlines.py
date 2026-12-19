@@ -13,11 +13,11 @@ import stale_deadlines as sd
 NOW = dt.datetime(2026, 12, 18, 12, 0, tzinfo=dt.UTC)
 H1 = "a" * 40
 CFG = pl.Config(repos=("intigraph/quipu",), verdict_logins=frozenset({"crew"}), item_prefixes=("demo",))
-FJ = pl.Config(repos=("stiwi/infra",), forge="forgejo", forgejo_url="https://forge.example",
-               trusted_logins=frozenset({"author"}), item_prefixes=("demo",))
 ON = sd.Settings(enabled=True, consumer=("chaski-stale-work",), facts=("facts",), state="/unused")
 REPO = {("github", "intigraph/quipu")}
-PR7 = "http://aegis.gastown.local/ontology/forge-pr/github/intigraph/quipu/7"
+PR7 = sd.graph_sink.NS + "github.PR_example-7"
+PROOF = {"subject": PR7, "node_id": "PR_example-7", "class": sd.PR_CLASS,
+         "repo": "intigraph/quipu", "forge": "github", "kind": "pr", "pr": 7}
 
 
 def ago(**kw) -> str:
@@ -25,7 +25,7 @@ def ago(**kw) -> str:
 
 
 def pr(**kw):
-    base = {"forge": "github", "repo": "intigraph/quipu", "number": 7, "draft": False, "author": "crew",
+    base = {"node_id": "PR_example-7", "forge": "github", "repo": "intigraph/quipu", "number": 7, "draft": False, "author": "crew",
             "author_association": "OWNER", "author_is_bot": False, "head_ref": "wt/feature", "head": H1,
             "head_ref_oid": H1, "title": "fix(x): demo-ab1", "body": "", "labels": [], "labels_complete": True,
             "updated_at": ago(hours=50), "last_commit_at": ago(hours=60)}
@@ -33,19 +33,8 @@ def pr(**kw):
     return base
 
 
-def branch(**kw):
-    base = {"forge": "github", "repo": "intigraph/quipu", "name": "wt/old", "default": False,
-            "open_pr": False, "last_commit_at": ago(days=8)}
-    base.update(kw)
-    return base
-
-
-def observe(*prs, branches=(), cfg=CFG, settings=ON):
-    return sd.observe(settings, [(cfg, p) for p in prs], [(cfg, b) for b in branches])
-
-
-HOLD = [{"label": "hold", "added": True, "at": ago(hours=100)},
-        {"label": "hold", "added": True, "at": ago(hours=73)}]
+def observe(*prs, cfg=CFG, settings=ON):
+    return sd.observe(settings, [(cfg, p) for p in prs])[:2]
 
 
 # ---------------------------------------------------------------- observations
@@ -54,13 +43,13 @@ CLEAR = sd.Holds(held={"prs": {}, "items": {}}, operator={"prs": {}, "items": {}
 
 
 def test_ready_pr_is_trusted_only_with_explicit_clearance():
-    current, unknown = sd.observe(ON, [(CFG, pr())], [], CLEAR)
+    current, unknown, _ = sd.observe(ON, [(CFG, pr())], CLEAR)
     row = current[PR7]
     assert unknown == set()
-    assert row == {"kind": "pr", "subject": PR7, "forge": "github", "repo": "intigraph/quipu", "pr": 7,
+    assert row == {"node_id": "PR_example-7", "kind": "pr", "subject": PR7, "forge": "github", "repo": "intigraph/quipu", "pr": 7,
                    "state": "open", "labels": [], "draft": False, "last_activity": ago(hours=50),
                    "held": False, "operator_hold": False, "trusted": True, "head": H1, "item": "demo-ab1"}
-    assert current[PR7 + "/label/hold"]["applied"] is False
+    assert list(current) == [PR7]
 
 
 def test_clearance_is_omitted_without_a_snapshot_never_defaulted():
@@ -76,18 +65,18 @@ def test_clearance_is_omitted_without_a_snapshot_never_defaulted():
      True, True),
 ])
 def test_listed_holds_are_explicitly_held(snapshot, held, operator):
-    row = sd.observe(ON, [(CFG, pr())], [], snapshot)[0][PR7]
+    row = sd.observe(ON, [(CFG, pr())], snapshot)[0][PR7]
     assert (row["held"], row["operator_hold"], row["trusted"]) == (held, operator, False)
 
 
 @pytest.mark.parametrize("label", ["hold", "Parked", "decision:pending", " needs-stiwi ", "operator-hold"])
 def test_veto_labels_hold_even_with_clearance(label):
-    row = sd.observe(ON, [(CFG, pr(labels=[label]))], [], CLEAR)[0][PR7]
+    row = sd.observe(ON, [(CFG, pr(labels=[label]))], CLEAR)[0][PR7]
     assert row["held"] is True and row["trusted"] is False
 
 
 def test_incomplete_labels_are_omitted_and_never_cleared():
-    row = sd.observe(ON, [(CFG, pr(labels=["x"], labels_complete=False))], [], CLEAR)[0][PR7]
+    row = sd.observe(ON, [(CFG, pr(labels=["x"], labels_complete=False))], CLEAR)[0][PR7]
     assert "labels" not in row and "held" not in row and row["trusted"] is False
 
 
@@ -118,25 +107,6 @@ def test_unknown_timestamps_send_no_observation(value):
     assert PR7 not in current and PR7 in unknown
     current, unknown = observe(pr(updated_at=value, last_commit_at=value))
     assert PR7 not in current and PR7 in unknown
-    current, unknown = observe(branches=[branch(last_commit_at=value)])
-    assert current == {} and len(unknown) == 1
-
-
-def test_held_pr_and_label_are_never_trusted_and_label_has_its_own_clock():
-    current, _ = observe(pr(labels=["hold"], hold_events=HOLD, hold_events_complete=True, updated_at=ago(hours=1)))
-    assert current[PR7]["trusted"] is False and "head" not in current[PR7]
-    label = current[PR7 + "/label/hold"]
-    assert label["subject"] != PR7
-    assert (label["kind"], label["label"], label["applied"], label["labeled_at"], label["trusted"]) == (
-        "label", "hold", True, ago(hours=73), False)
-    assert current[PR7]["last_activity"] == ago(hours=1)  # ordinary updates do not move the label clock
-
-
-def test_unreadable_hold_application_or_labels_is_unknown_and_untrusted():
-    current, unknown = observe(pr(labels=["hold"], hold_events=HOLD, hold_events_complete=False))
-    assert PR7 + "/label/hold" in unknown and current[PR7]["trusted"] is False
-    current, unknown = observe(pr(labels_complete=False))
-    assert {PR7 + "/label/hold", PR7 + "/label/blocked"} <= unknown and current[PR7]["trusted"] is False
 
 
 def test_non_consumer_hold_label_still_blocks_recruitment():
@@ -147,30 +117,36 @@ def test_non_consumer_hold_label_still_blocks_recruitment():
 def test_skipped_queued_and_bot_prs_are_out_of_scope():
     for row in (pr(author="dependabot[bot]"), pr(author="stranger", author_association="NONE"),
                 pr(head_ref="release-please--main"), pr(merge_queue="QUEUED")):
-        assert observe(row) == ({}, set())
+        assert observe(row) == ({}, {PR7})
 
 
-def test_branch_observation_and_exclusions():
-    current, _ = observe(branches=[branch()])
-    (row,) = current.values()
-    assert (row["kind"], row["deleted"], row["merged"], row["has_open_pr"], row["last_activity"]) == (
-        "branch", False, False, False, ago(days=8))
-    assert "wt/old" not in row["subject"] and row["trusted"] is False
-    assert observe(branches=[branch(default=True)]) == ({}, set())
-    assert observe(branches=[branch(protected=True)]) == ({}, set())
-    assert observe(branches=[branch(open_pr=True)])[0].popitem()[1]["has_open_pr"] is True
-    assert len(observe(branches=[branch(open_pr=None)])[1]) == 1
+@pytest.mark.parametrize("bad", [None, "", 7, "a b", "PR_7\n"])
+def test_invalid_id_cannot_be_used_as_departure(bad):
+    with pytest.raises(sd.Unknown):
+        observe(pr(node_id=bad))
 
 
-# ---------------------------------------------------------------- consumer contract
+def test_legacy_id_matches_ingress():
+    import hashlib
+
+    for legacy in ("MDExOlB1bGxSZXF1ZXN0MQ==", "a+b/c="):
+        expected = sd.graph_sink.NS + "github.b" + hashlib.sha256(legacy.encode()).hexdigest()[:32]
+        assert list(observe(pr(node_id=legacy))[0]) == [expected]
+
+
+@pytest.mark.parametrize("changes", [{"forge": "forgejo"}, {"repo": "other/repo"}, {"number": True}, {"number": 0}])
+def test_invalid_scope(changes):
+    with pytest.raises(sd.Unknown):
+        observe(pr(**changes))
+
 
 def test_observations_match_the_stale_work_consumer_contract():
-    stale_work = pytest.importorskip("stale_work")
+    import stale_work
     cfg = {"hours": [24, 72, 168, 336], "leads": {"product": "lead-a"}, "escalation": "coordinator",
            "repositories": {"intigraph/quipu": "product"}, "recruit_enabled": True}
-    held = pr(number=8, labels=["hold"], hold_events=HOLD, hold_events_complete=True)
-    current, _ = sd.observe(ON, [(CFG, pr()), (CFG, held)], [(CFG, branch())], CLEAR)
-    uncleared, _ = sd.observe(ON, [(CFG, pr())], [])
+    held = pr(number=8, node_id="PR_8", labels=["hold"])
+    current, _, _ = sd.observe(ON, [(CFG, pr()), (CFG, held)], CLEAR)
+    uncleared, _, _ = sd.observe(ON, [(CFG, pr())])
     for row in [*current.values(), uncleared[PR7]]:
         receipt, actions = stale_work.plan(cfg, {"type": "activity", "complete": True, "current": row}, NOW)
         assert receipt["subject"] == row["subject"] and actions == []
@@ -183,7 +159,8 @@ def test_observations_match_the_stale_work_consumer_contract():
         at = sd._stamp(due) + dt.timedelta(minutes=1)
         _, actions = stale_work.plan(cfg, lapse, at)
         recruited = [a for route, a in actions if route == "recruit"]
-        # Only the explicitly cleared, trusted PR may become a candidate; held and labels never.
+        _, delayed = stale_work.plan(cfg, lapse, at + dt.timedelta(hours=60))
+        assert [route for route, _ in delayed] == ["alert"]
         assert bool(recruited) == (row is current[PR7])
 
 
@@ -193,12 +170,16 @@ class Facts:
     def __init__(self):
         self.facts, self.tx, self.writes, self.fail = {}, 10, [], False
 
+    def resolve(self, subject):
+        return PROOF
+
     def read(self, subject):
         if self.fail:
             raise sd.Unknown("read failed")
         return self.facts.get(subject)
 
-    def replace(self, subject, expires_at, if_fact_tx):
+    def replace(self, identity, expires_at, if_fact_tx):
+        subject = identity["subject"]
         current = self.facts.get(subject)
         if (current["fact_tx"] if current else None) != if_fact_tx:
             return False
@@ -239,20 +220,17 @@ def state():
     return {"sent": {}, "pending": []}
 
 
-def log_to(lines):
-    return lines.append
-
-
 def lapse_of(facts, subject):
     return {"type": "entity.lapsed", "subject": subject,
             "payload": {"predicate": sd.EXPIRES_AT, **facts.facts[subject]}}
 
 
-def tick(facts, consumer, st, *prs, branches=(), complete=REPO, events=(), logs=None):
-    current, unknown = observe(*prs, branches=branches)
+def tick(facts, consumer, st, *prs, complete=REPO, events=(), logs=None):
+    current, unknown, seen = sd.observe(ON, [(CFG, p) for p in prs])
     logs = [] if logs is None else logs
-    sd.activity(ON, facts, consumer, current, unknown, complete, st, log_to(logs))
-    return sd.lapses(ON, facts, consumer, current, unknown, complete, st, list(events), log_to(logs))
+    sd.include_departures(current, unknown, seen, complete, st)
+    sd.activity(facts, consumer, current, st, logs.append)
+    return sd.lapses(facts, consumer, current, st, list(events), logs.append)
 
 
 # ---------------------------------------------------------------- activity
@@ -261,7 +239,7 @@ def test_activity_publishes_once_and_only_when_the_clock_changes():
     facts, consumer, st = Facts(), Consumer(), state()
     tick(facts, consumer, st, pr())
     assert facts.facts[PR7]["expires_at"] == ago(hours=26)
-    assert [w[0] for w in facts.writes] == [PR7]  # unapplied labels have no fact to retract
+    assert [w[0] for w in facts.writes] == [PR7]
     calls = len(consumer.calls)
     tick(facts, consumer, st, pr(labels=["lane:ops"]))  # not a clock change
     assert len(consumer.calls) == calls and len(facts.writes) == 1
@@ -280,13 +258,27 @@ def test_departed_pr_retracts_only_after_a_complete_read():
     assert consumer.calls[-1]["current"]["state"] == "closed"
 
 
-def test_label_removal_retracts_the_label_fact():
+@pytest.mark.parametrize("proof", [
+    None, {}, {**PROOF, "class": sd.graph_sink.NS + "GitHubIssue"}, {**PROOF, "repo": "other/repo"},
+    {**PROOF, "pr": 8}, {**PROOF, "kind": "label"}, {**PROOF, "node_id": "other"},
+    {**PROOF, "subject": "urn:other"}, {**PROOF, "forge": "forgejo"},
+])
+def test_unadmitted_never_sends_retracts_or_acknowledges(proof):
     facts, consumer, st = Facts(), Consumer(), state()
-    held = pr(labels=["hold"], hold_events=HOLD, hold_events_complete=True)
-    tick(facts, consumer, st, held)
-    assert facts.facts[PR7 + "/label/hold"]["expires_at"] == ago(hours=49)
     tick(facts, consumer, st, pr())
-    assert PR7 + "/label/hold" not in facts.facts
+    event = lapse_of(facts, PR7)
+    facts.resolve = lambda subject: proof
+    tick(facts, consumer, st, pr(updated_at=ago(hours=1)), events=[event])
+    tick(facts, consumer, st)
+    assert len(consumer.calls) == len(facts.writes) == 1
+    assert PR7 in st["sent"] and st["pending"] == [event]
+
+
+def test_changed_id_does_not_imply_closure():
+    facts, consumer, st = Facts(), Consumer(), state()
+    tick(facts, consumer, st, pr())
+    tick(facts, consumer, st, pr(node_id="PR_other"))
+    assert len(consumer.calls) == len(facts.writes) == 1
 
 
 def test_unknown_consumer_or_fact_retries_next_tick():
@@ -373,14 +365,12 @@ def test_lapse_for_a_closed_pr_is_ignored_and_foreign_subjects_dropped():
     assert st["pending"] == []
 
 
-def test_held_label_lapse_goes_to_the_consumer_untrusted():
+def test_held_pr_lapse_is_untrusted():
     facts, consumer, st = Facts(), Consumer(), state()
-    held = pr(labels=["hold"], hold_events=HOLD, hold_events_complete=True)
-    tick(facts, consumer, st, held)
-    subject = PR7 + "/label/hold"
-    tick(facts, consumer, st, held, events=[lapse_of(facts, subject)])
+    tick(facts, consumer, st, pr())
+    tick(facts, consumer, st, pr(labels=["hold"]), events=[lapse_of(facts, PR7)])
+    assert consumer.calls[-1]["current"]["held"] is True
     assert consumer.calls[-1]["current"]["trusted"] is False
-    assert consumer.calls[-1]["current"]["labeled_at"] == ago(hours=73)
 
 
 # ---------------------------------------------------------------- run, settings and readers
@@ -391,7 +381,7 @@ def args(**kw):
 
 def test_default_off_sends_and_writes_nothing(tmp_path):
     facts, consumer = Facts(), Consumer()
-    assert sd.run(sd.Settings(), [(CFG, pr())], [], REPO, [], args(), facts=facts, consume=consumer) == 0
+    assert sd.run(sd.Settings(), [(CFG, pr())], REPO, [], args(), facts=facts, consume=consumer) == 0
     assert consumer.calls == [] and facts.writes == []
 
 
@@ -399,12 +389,12 @@ def test_run_persists_state_atomically(tmp_path):
     path = tmp_path / "state.json"
     settings = sd.Settings(enabled=True, consumer=("x",), facts=("y",), state=str(path))
     facts = Facts()
-    sd.run(settings, [(CFG, pr())], [], REPO, [], args(), facts=facts, consume=Consumer())
+    sd.run(settings, [(CFG, pr())], REPO, [], args(), facts=facts, consume=Consumer())
     doc = json.loads(path.read_text())
     assert PR7 in doc["sent"] and doc["pending"] == []
     path.write_text("{broken")
     with pytest.raises(sd.Unknown):
-        sd.run(settings, [(CFG, pr())], [], REPO, [], args(), facts=facts, consume=Consumer())
+        sd.run(settings, [(CFG, pr())], REPO, [], args(), facts=facts, consume=Consumer())
 
 
 def test_settings_default_off_and_validate(tmp_path):
@@ -428,7 +418,7 @@ def test_command_ports_treat_failures_as_unknown(tmp_path):
                       " 'predicate': '%s', 'expires_at': None}))\n" % sd.EXPIRES_AT)
     facts = sd.CommandFacts([pl.sys.executable, str(script)], 10)
     assert facts.read("urn:s") == {"fact_tx": 4, "expires_at": "2026-12-18T00:00:00Z"}
-    assert facts.replace("urn:s", None, 4) is True
+    assert facts.replace({"subject": "urn:s"}, None, 4) is True
     consume = sd.CommandConsumer([pl.sys.executable, str(script)], 10)
     assert consume({"current": {"subject": "urn:s"}})["expires_at"] is None
     with pytest.raises(sd.Unknown):
@@ -437,66 +427,25 @@ def test_command_ports_treat_failures_as_unknown(tmp_path):
         sd.CommandFacts([pl.sys.executable, "-c", "print('[]')"], 10).read("urn:s")
 
 
-def test_github_read_normalizes_prs_branches_and_completeness(monkeypatch):
-    node = {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+def test_github_read(monkeypatch):
+    node = {"nameWithOwner": CFG.repos[0], "pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+        "id": "PR_example-7",
         "number": 7, "isDraft": False, "updatedAt": ago(hours=50), "isCrossRepository": False,
         "headRefOid": H1, "headRefName": "wt/a", "title": "t", "body": "", "authorAssociation": "OWNER",
         "isInMergeQueue": False, "mergeQueueEntry": None, "author": {"login": "crew", "__typename": "User"},
         "labels": {"nodes": [{"name": "hold"}], "pageInfo": {"hasNextPage": False}},
         "commits": {"nodes": [{"commit": {"oid": H1, "committedDate": ago(hours=60)}}]},
-        "timelineItems": {"pageInfo": {"hasPreviousPage": False},
-                          "nodes": [{"createdAt": ago(hours=80), "label": {"name": "hold"}}]}}]},
-        "defaultBranchRef": {"name": "main"},
-        "refs": {"pageInfo": {"hasNextPage": False}, "nodes": [
-            {"name": "main", "target": {"committedDate": ago(days=30)}, "associatedPullRequests": {"totalCount": 0}},
-            {"name": "wt/a", "target": {"committedDate": ago(hours=60)}, "associatedPullRequests": {"totalCount": 1}},
-            {"name": "wt/old", "target": {"committedDate": ago(days=8)}, "associatedPullRequests": {"totalCount": 0}}]}}
+    }]}}
     queries = []
     monkeypatch.setattr(pl, "_graphql", lambda cfg, q: queries.append(q) or {"r0": node})
-    prs, branches, complete = sd.github_read(CFG, ON)
-    assert len(queries) == 1 and "direction: ASC" in queries[0]
+    prs, complete = sd.github_read(CFG)
+    assert "id number" in queries[0] and "nameWithOwner" in queries[0]
     assert complete == REPO
-    current, unknown = sd.observe(ON, [(CFG, p) for p in prs], [(CFG, b) for b in branches])
-    assert unknown == set()
-    assert current[PR7 + "/label/hold"]["labeled_at"] == ago(hours=80)
-    assert sorted(r["kind"] for r in current.values()) == ["branch", "branch", "label", "label", "pr"]
-
-
-def test_forgejo_read_uses_timeline_label_additions():
-    pages = {
-        "repos/stiwi/infra/pulls?state=open": [{"number": 3, "draft": False, "updated_at": ago(hours=1),
-                                                 "head": {"sha": H1, "ref": "wt/b",
-                                                          "repo": {"full_name": "stiwi/infra"}},
-                                                 "title": "t", "body": "", "user": {"login": "author"},
-                                                 "labels": [{"name": "hold"}]}],
-        "repos/stiwi/infra/issues/3/timeline": [
-            {"type": "label", "body": "1", "label": {"name": "hold"}, "created_at": ago(hours=90)},
-            {"type": "label", "body": "", "label": {"name": "hold"}, "created_at": ago(hours=85)},
-            {"type": "label", "body": "1", "label": {"name": "hold"}, "created_at": ago(hours=74)},
-            {"type": "comment", "body": "hi", "created_at": ago(hours=1)}],
-        "repos/stiwi/infra/branches": [
-            {"name": "main", "commit": {"timestamp": ago(days=40)}, "protected": True},
-            {"name": "wt/b", "commit": {"timestamp": ago(days=9)}},
-            {"name": "wt/gone", "commit": {"timestamp": ago(days=9)}}],
-    }
-
-    def get(cfg, path):
-        if path == "repos/stiwi/infra":
-            return {"default_branch": "main"}
-        for name, rows in pages.items():
-            if path.startswith(name + ("&" if "?" in name else "?")):
-                return rows if path.endswith("&page=1") else []
-        raise AssertionError(f"unexpected read {path}")
-
-    prs, branches, complete = sd.forgejo_read(FJ, ON, get)
-    assert complete == {("forgejo", "stiwi/infra")}
-    current, _ = sd.observe(ON, [(FJ, p) for p in prs], [(FJ, b) for b in branches])
-    base = "http://aegis.gastown.local/ontology/forge-pr/forgejo/stiwi/infra/3"
-    assert current[base + "/label/hold"]["labeled_at"] == ago(hours=74)
-    assert current[base]["trusted"] is False
-    gone = sd.subject_iri(ON, "forgejo", "stiwi/infra", branch="wt/gone")
-    assert current[gone]["has_open_pr"] is False
-    assert current[sd.subject_iri(ON, "forgejo", "stiwi/infra", branch="wt/b")]["has_open_pr"] is True
+    assert list(observe(*prs)[0]) == [PR7]
+    node["pullRequests"]["pageInfo"] = {}
+    assert not sd.github_read(CFG)[1]
+    node["nameWithOwner"] = "other/repo"
+    assert sd.github_read(CFG) == ([], set())
 
 
 def test_cli_fixture_plan(tmp_path, capsys):
@@ -505,9 +454,9 @@ def test_cli_fixture_plan(tmp_path, capsys):
     config = tmp_path / "c.yaml"
     config.write_text("repos: [intigraph/quipu]\nverdict_logins: [crew]\n")
     fixture = tmp_path / "f.json"
-    fixture.write_text(json.dumps({"prs": [pr()], "branches": [branch()], "complete": ["intigraph/quipu"]}))
+    fixture.write_text(json.dumps({"prs": [pr()]}))
     assert sd.main(["--settings", str(settings), "--config", str(config), "--fixture", str(fixture),
                     "--plan"]) == 0
-    assert len(capsys.readouterr().out.splitlines()) == 4  # pr, two label subjects, branch
-    assert sd.main(["--settings", str(settings), "--config", str(config), "--fixture", str(fixture)]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 1
+    assert sd.main(["--settings", str(settings), "--config", str(config), "--fixture", str(fixture)]) == 1
     assert capsys.readouterr().out == ""
