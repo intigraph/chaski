@@ -1413,7 +1413,7 @@ def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypat
     config = _write(tmp_path, "repos: [example/repo]\ntrusted_logins: [author]\nunbound_triage: true\n")
     stamp = "2020-01-01T00:00:00Z"
     listed = {"number": 1, "headRefOid": H1, "headRefName": "topic", "updatedAt": stamp,
-              "isCrossRepository": False, "author": {"login": "author"}, "isDraft": False}
+              "isCrossRepository": False, "isInMergeQueue": False, "author": {"login": "author"}, "isDraft": False}
     detail = {"state": "OPEN", "isDraft": False, "updatedAt": stamp,
               "commits": {"nodes": [{"commit": {"oid": H1}}]},
               "reviews": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},

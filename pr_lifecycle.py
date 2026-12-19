@@ -849,8 +849,8 @@ def list_open(cfg: Config) -> list[dict]:
         owner, name = _split(repo)
         parts.append(f"r{i}: repository(owner: {owner}, name: {name}) {{ pullRequests(states: OPEN, "
                      f"first: {cfg.max_prs_per_repo}, orderBy: {{field: UPDATED_AT, direction: DESC}}) "
-                     "{ nodes { number isDraft updatedAt isCrossRepository headRefOid headRefName title body authorAssociation "
-                     "isInMergeQueue mergeQueueEntry { state } "
+                     "{ nodes { number isDraft updatedAt isCrossRepository headRefOid headRefName title body "
+                     "authorAssociation isInMergeQueue mergeQueueEntry { state } "
                      "author { login __typename } labels(first: 20) { nodes { name } "
                      "pageInfo { hasNextPage } } } pageInfo { hasNextPage } } }")
     data = _graphql(cfg, "query { " + " ".join(parts) + " }")
