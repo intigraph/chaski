@@ -15,6 +15,11 @@ from chaski_version import add_version_argument
 from pr_lifecycle import REPO_RE
 
 ITEM_RE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
+READY_INFO = re.compile(
+    rb"sd read-stream: phase_span side=client category=ready "
+    rb"connect_ms=\d+ connect_to_reply_ms=\d+ observed_ms=\d+ failed=false"
+    rb"|sd: push read source tx \d+, local tx \d+, freshness bound <= \d+ ms"
+)
 EXCLUDED = {"hold", "held", "blocked", "parked", "decision"}
 
 
@@ -52,7 +57,7 @@ def load_config(path: Path | str) -> Config:
 def read_ready(cfg: Config) -> list[dict]:
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready", "--json"]
     result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
-    if result.stderr.strip():
+    if any(line and not READY_INFO.fullmatch(line) for line in result.stderr.splitlines()):
         raise ValueError("ready returned diagnostics, completeness unknown")
     return json.loads(result.stdout)
 
