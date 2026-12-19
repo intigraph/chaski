@@ -40,6 +40,22 @@ One JSONL line per needed action:
 `item` is the first seed id (`item_prefixes`, default `aegis`) in the PR
 title, then the branch, then the body.
 
+### GitHub PRs without a visible work item
+
+Each tick reports a separate `WAIT` row keyed by `owner/repo#number:unbound`
+for trusted, same-repository PRs without a visible seed ID, including drafts.
+Bot and branch exclusions still apply. Inspect the emitter's tracked verdicts
+for evidence `unbound-pr` or `unbound-triage-due`. The latter appears after
+`unbound_hours` (default 48) since GitHub's last update. Missing or invalid
+timestamps leave the PR in attention. A private binding may already exist.
+
+Reporting alone leaves job selection unchanged. Set `unbound_triage: true`
+after the consumer accepts the `unbound-triage` task reason. For an idle,
+unheld, ready PR with complete history the task asks for a private binding
+check before review or merge. Change requests, failed checks and lead
+interventions retain priority. Triage has its own event ID per head so it
+cannot consume a later repair. Existing inventory limits still apply.
+
 ## Rules, per open PR and its current head
 
 Drafts (unless enabled below), bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
@@ -159,7 +175,9 @@ replace the independent review.
 commit by a trusted login other than the PR author, or a comment by a
 `verdict_logins` login whose first line is `APPROVE at head <40-hex>` or
 `REQUEST CHANGES at head <40-hex>`, which is how crew review jobs record their
-verdicts under the shared operator login. A verdict for an older head does
+verdicts under the shared operator login. On GitHub an explicit
+`trusted_logins` entry also permits a structured change request. Comment
+approval still requires `verdict_logins`. A verdict for an older head does
 not count, except across a main sync (below).
 
 **Main moving does not re-arm review.** Stiwi 2026-11-28: "Stop re reviewing

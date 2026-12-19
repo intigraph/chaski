@@ -337,7 +337,8 @@ def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tm
     assert len(calls) == 2
     assert asked == [("repo_review_mode", {"repo": "scbrown/pixelsrc"})]
     assert pl.check_state(prs[0]) == "green"
-    [record] = pl.records(cfg, prs, NOW)
+    [record, attention] = pl.records(cfg, prs, NOW)
+    assert attention["evidence"] == "unbound-pr"
     sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
     sink.deliver(record)
     action = json.loads(sink.path.read_text())
@@ -1184,13 +1185,18 @@ def test_draft_unknown_and_parked_do_not_affect_review(tmp_path):
 
 def test_draft_reoffers_without_duplicate_or_starvation(tmp_path):
     prs = [draft(), draft(number=2)] + [draft(number=n, head_ref="topic", title="work") for n in (3, 4)]
-    first = pl.records(draft_config(tmp_path), prs, NOW)
+    def offers(cfg, now=NOW):
+        rows = pl.records(cfg, prs, now)
+        assert [r["item"] for r in rows if r["verdict"] == "WAIT"] == [
+            f"{CFG.repos[0]}#{n}:unbound" for n in (3, 4)]
+        return [r for r in rows if r["verdict"] == "READY"]
+
+    first = offers(draft_config(tmp_path))
     assert [r["action"]["pr"] for r in first] == [1354, 3]
-    cfg = draft_config(tmp_path, recruits_last_hour=5)
-    assert len(pl.records(cfg, prs, NOW)) == 1
-    assert not pl.records(draft_config(tmp_path, recruits_last_hour=6), prs, NOW)
+    assert len(offers(draft_config(tmp_path, recruits_last_hour=5))) == 1
+    assert not offers(draft_config(tmp_path, recruits_last_hour=6))
     cfg = draft_config(tmp_path, offered=[r["event_id"] for r in first], recruits_last_hour=2)
-    again = pl.records(cfg, prs, NOW + dt.timedelta(minutes=1))
+    again = offers(cfg, NOW + dt.timedelta(minutes=1))
     assert [r["action"]["pr"] for r in again] == [1354, 3, 4]
     emitter = em.Emitter(label="lifecycle", owner="example", interval_s=120, command=["true"],
                          event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
@@ -1363,3 +1369,70 @@ def test_github_truncated_churn(monkeypatch, truncated, rounds, notes, triggered
     held = dict(out, labels=["hold"], labels_complete=True)
     assert pl.records(ROUTED, [held], NOW)[0]["action"]["held"] is True
     assert backstop.classify(ROUTED, backstop.Settings(), held, NOW)["class"] == "held"
+
+
+def test_unbound_inventory_and_opt_in_triage(tmp_path):
+    cfg = pl.load_config(_write(tmp_path, "repos: [example/repo]\nunbound_triage: true\nunbound_hours: 2\n"))
+    p = pr(repo="example/repo", title="Fix", head_ref="topic", updated_at=NOW.isoformat(),
+           cross_repository=False)
+    [attention] = pl.records(cfg, [], NOW, inventory=[p])
+    assert attention == {"item": "example/repo#1354:unbound", "work_kind": "attention",
+                         "verdict": "WAIT", "evidence": "unbound-pr"}
+    later = NOW + dt.timedelta(hours=2)
+    task, due = pl.records(cfg, [p], later)
+    assert due["evidence"] == "unbound-triage-due"
+    assert task["action"]["reason"] == "unbound-triage"
+    emitter = em.Emitter(label="pr-lifecycle", owner="owner", interval_s=120, command=["true"],
+                         from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    assert em.observe(conn, emitter, [attention], 1) == []
+    assert em.observe(conn, emitter, [task, due], 2) == [task["event_id"]]
+    assert em.observe(conn, emitter, [task, due], 3) == []
+    for change in (dict(cross_repository=True), dict(author_association="NONE"), dict(merged=True)):
+        assert not pl.unbound_attention(cfg, [dict(p, **change)], later)
+    for change in (dict(updated_at=None), dict(labels=["hold"], labels_complete=True),
+                   dict(draft=True), dict(head=H2), dict(comments_complete=False)):
+        assert all(row.get("action", {}).get("reason") != "unbound-triage"
+                   for row in pl.records(cfg, [dict(p, **change)], later))
+
+
+def test_shared_login_change_request_preempts_unbound_triage_and_merge():
+    cfg = replace(CFG, trusted_logins=CFG.verdict_logins, verdict_logins=frozenset(), unbound_triage=True)
+    p = pr(title="Fix", head_ref="topic", updated_at=(NOW - dt.timedelta(days=3)).isoformat(),
+           cross_repository=False, review_mode="none", comments=[verdict("REQUEST CHANGES", H1)])
+    fix, due = pl.records(cfg, [p], NOW)
+    assert due["work_kind"] == "triage"
+    assert fix["action"]["job"] == "task" and fix["action"]["reason"] == "changes-requested"
+    assert fix["action"]["item"] is None
+    for comment in (verdict("APPROVE", H1), verdict("REQUEST CHANGES", H2),
+                    verdict("REQUEST CHANGES", H1, login="outside")):
+        assert pl.head_verdicts(cfg, dict(p, comments=[comment])) == []
+
+
+def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypatch, tmp_path, capsys):
+    config = _write(tmp_path, "repos: [example/repo]\ntrusted_logins: [author]\nunbound_triage: true\n")
+    stamp = "2020-01-01T00:00:00Z"
+    listed = {"number": 1, "headRefOid": H1, "headRefName": "topic", "updatedAt": stamp,
+              "isCrossRepository": False, "isInMergeQueue": False, "author": {"login": "author"}, "isDraft": False}
+    detail = {"state": "OPEN", "isDraft": False, "updatedAt": stamp,
+              "commits": {"nodes": [{"commit": {"oid": H1}}]},
+              "reviews": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+              "comments": {"nodes": [{"author": {"login": "author"}, "createdAt": stamp,
+                                      "body": f"REQUEST CHANGES at head {H1}"}],
+                           "pageInfo": {"hasPreviousPage": False}}}
+
+    def graphql(cfg, query):
+        assert "updatedAt" in query
+        if "pullRequests(" in query:
+            assert "isCrossRepository" in query
+            return {"r0": {"pullRequests": {"nodes": [listed]}}}
+        return {"p0": {"pullRequest": detail}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    assert pl.main(["--config", str(config)]) == 0
+    fix, attention = json.loads(capsys.readouterr().out)
+    assert fix["action"]["reason"] == "changes-requested"
+    assert attention["work_kind"] == "triage"
+    detail["updatedAt"] = "2020-01-02T00:00:00Z"
+    assert pl.main(["--config", str(config)]) == 0
+    assert json.loads(capsys.readouterr().out) == [attention]
