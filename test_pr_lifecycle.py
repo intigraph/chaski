@@ -1499,6 +1499,8 @@ def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
         calls.append(args[0])
         if args[0] == "show":
             return [{"id": args[1], "status": "open", "issue_type": "task", "description": "Acceptance: watch"}]
+        if args[0] == "list":
+            return []
         if args[2] == "demo-aa.2":
             raise RuntimeError("lost reply")
 
@@ -1506,7 +1508,7 @@ def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
     (tmp_path / "event.json").write_text(json.dumps(merged_event()))
     pl.drain_merges(cfg)
     pl.drain_merges(cfg)
-    assert calls == ["show", "comments"] * 3
+    assert calls == ["show", "list", "comments"] * 3
     assert "unresolved merge" in capsys.readouterr().err
 
 
@@ -1532,7 +1534,8 @@ def test_observe_between_ticks(tmp_path, monkeypatch, forge):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     forge=forge, merge_inbox=str(tmp_path))
     pr = merged_event()["pull_request"]
-    pr.update(merged_at=(NOW + dt.timedelta(seconds=5)).isoformat(), updated_at=NOW.isoformat())
+    pr.update(merged_at=(NOW + dt.timedelta(seconds=5)).isoformat(),
+              updated_at=(NOW + dt.timedelta(seconds=6)).isoformat())
     paths = []
     partial = True
 
@@ -1559,7 +1562,8 @@ def test_observe_between_ticks(tmp_path, monkeypatch, forge):
     pl.observe_merges(cfg, NOW + dt.timedelta(hours=1))
     delivery, = tmp_path.glob("*.json")
     assert delivery.stat().st_mode & 0o777 == 0o600
-    assert json.loads(delivery.read_bytes())["pull_request"] == pr
+    delivered = json.loads(delivery.read_bytes())["pull_request"]
+    assert delivered["body"] == pr["body"] and "title" not in delivered
     assert cursor.read_bytes() != baseline
     assert paths.count("repos/example/project/pulls/12") == 2
 
@@ -1580,3 +1584,73 @@ def test_merge_open_child(monkeypatch):
     row = {"id": "demo-aa", "status": "open", "issue_type": "task", "description": ""}
     monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: [row] if cmd == "show" else [{"id": "demo-aa.1"}])
     assert pl.merge_action(CFG, row["id"], H2) is None
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    forge=forge, merge_inbox=str(tmp_path))
+    monkeypatch.setattr(pl, "load_config", lambda path: cfg)
+    monkeypatch.setattr(pl, "list_open", lambda cfg: [])
+    monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
+    now = dt.datetime.now(dt.timezone.utc)
+    pl.observe_merges(cfg, now - dt.timedelta(seconds=30))
+    pr = merged_event()["pull_request"]
+    at = (now - dt.timedelta(seconds=5)).isoformat()
+    pr.update(merged_at=at, updated_at=at)
+    writes = []
+
+    def read(path):
+        if path.endswith("/12"):
+            return pr
+        sort = "sort=recentupdate&limit=50" if forge == "forgejo" else "sort=updated&direction=desc&per_page=50"
+        assert path.startswith(f"repos/example/project/pulls?state=closed&{sort}&page=")
+        return [pr] if path.endswith("page=1") else []
+
+    def github(cmd, **kwargs):
+        assert cmd[:-1] == ["gh", "api", "--hostname", "github.com"]
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(read(cmd[-1])).encode())
+
+    def tracker(config, cmd, *args):
+        if cmd == "show":
+            return [dict(id=args[0], status="open", issue_type="task", labels=["hold"] if args[0] == "demo-cc" else [],
+                         description="Acceptance: verify" if args[0] == "demo-bb" else "")]
+        if cmd == "list":
+            return []
+        writes.append((cmd, args[0] if cmd == "close" else args[1]))
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    if forge == "forgejo":
+        monkeypatch.setenv(cfg.forgejo_token_env, "fixture")
+        monkeypatch.setattr(pl, "_forgejo_get", lambda config, path: read(path))
+    else:
+        monkeypatch.setattr(pl.subprocess, "run", github)
+    for _ in range(2):
+        assert pl.main(["--config", "fixture.yaml"]) == 0
+        assert writes == [("close", "demo-aa.2"), ("comments", "demo-bb")]
+        assert not list(tmp_path.glob("*.json"))
+
+
+def test_merge_no_anonymous_forgejo(monkeypatch):
+    cfg = replace(CFG, forge="forgejo")
+    monkeypatch.delenv(cfg.forgejo_token_env, raising=False)
+    monkeypatch.setattr(pl, "_forgejo_get", lambda *args: pytest.fail("anonymous read"))
+    with pytest.raises(RuntimeError, match="authentication"):
+        pl._merge_get(cfg, "repos/example/project/pulls")
+
+
+@pytest.mark.parametrize("change", [{"merged": False}, {"merge_commit_sha": "bad"}, {"number": 15},
+                                    {"base": {"repo": {"full_name": "another/project"}}}])
+def test_unverified_merge_keeps_cursor(tmp_path, monkeypatch, change):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+    cursor, = tmp_path.glob("*.cursor")
+    before = cursor.read_bytes()
+    pr = merged_event()["pull_request"]
+    at = (NOW + dt.timedelta(seconds=1)).isoformat()
+    pr.update(merged_at=at, updated_at=at)
+    monkeypatch.setattr(pl, "_merge_get", lambda cfg, path: dict(pr, **change) if path.endswith("/12") else [pr])
+    pl.observe_merges(cfg, NOW + dt.timedelta(minutes=1))
+    assert cursor.read_bytes() == before
+    assert not list(tmp_path.glob("*.json"))
