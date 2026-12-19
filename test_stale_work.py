@@ -136,3 +136,26 @@ def test_unknown(conn, tmp_path, monkeypatch, capsys, raw):
     assert sw.main(["--state", tmp_path.joinpath("state").as_posix(), "--config", str(CONFIG)]) == 1
     out, err = capsys.readouterr()
     assert not out and "UNKNOWN" in err and not events(conn)
+
+
+def test_lost_receipt_across_tiers(conn, cfg, row):
+    source = lapse(row, 24)
+    receipt = sw.receive(conn, cfg, source, at(24))
+    assert sw.receive(conn, cfg, source, at(337)) == receipt
+    assert [r["event"] for r in events(conn)] == ["stale.recruit"]
+
+
+def test_no_paging_on_final_tier(conn, cfg, row):
+    cfg["emitters"][2]["sink"] = cfg["emitters"][1]["sink"]
+    with pytest.raises(ValueError):
+        sw.receive(conn, cfg, lapse(row, 336), at(336))
+    assert not events(conn)
+
+
+@pytest.mark.parametrize("field,value", [("state", "unknown"), ("labels", ["lane:ops", "lane:product"]),
+                                         ("last_activity", "bad")])
+def test_incomplete_current_fails_closed(conn, cfg, row, field, value):
+    row[field] = value
+    with pytest.raises(ValueError):
+        sw.receive(conn, cfg, lapse(row, 72), at(72))
+    assert not events(conn)

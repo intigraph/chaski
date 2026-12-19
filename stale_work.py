@@ -140,22 +140,46 @@ def plan(cfg, source, now):
                 raise ValueError("invalid job item")
             if row["kind"] != "item" and not SHA_RE.fullmatch(row["head"]):
                 raise ValueError("invalid head")
-            action.update(job="task", reason="finish-or-close", item=item, repo=row.get("repo"),
-                          pr=row.get("pr"), head=row.get("head"), branch=row.get("branch"), forge=row.get("forge"))
+            action.update(job="task", reason="finish-or-close", item=item)
+            if row["kind"] != "item":
+                action.update(repo=row["repo"], head=row["head"], forge=row["forge"])
+                if row["kind"] == "branch":
+                    action["branch"] = row["branch"]
+                else:
+                    action["pr"] = row["pr"]
+                    if row["kind"] == "label":
+                        action["label"] = row["label"]
         actions.append((route, action))
     return receipt, actions
 
 
 def receive(conn, doc, source, now):
     receipt, actions = plan(doc["stale_work"], source, now)
-    if not actions:
+    if "if_fact_tx" not in receipt:
         return receipt
     definitions = parse_emitters(doc)
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("BEGIN IMMEDIATE")
     try:
+        # Replay a lost receipt even if a higher tier has since become due.
+        conn.execute("""CREATE TABLE IF NOT EXISTS stale_work_receipts(
+            subject TEXT, fact_tx INTEGER, expires_at TEXT, receipt TEXT,
+            PRIMARY KEY(subject, fact_tx, expires_at))""")
+        key = (receipt["subject"], receipt["if_fact_tx"], source["payload"]["expires_at"])
+        prior = conn.execute("SELECT receipt FROM stale_work_receipts "
+                             "WHERE subject=? AND fact_tx=? AND expires_at=?", key).fetchone()
+        if prior:
+            stored = json.loads(prior[0])
+            conn.execute("COMMIT")
+            return stored
+        conn.execute("INSERT INTO stale_work_receipts VALUES (?, ?, ?, ?)", (*key, json.dumps(receipt)))
         for route, action in actions:
-            definition, = [e for e, _ in definitions if e.label == "stale-" + route]
+            (definition, sink), = [pair for pair in definitions if pair[0].label == "stale-" + route]
+            if route == "alert":
+                if "alertmanager" not in sink:
+                    raise ValueError("missing alert route")
+            elif set(sink) != {"jsonl"} or sink["jsonl"].get("project") != "action":
+                raise ValueError("expected nonpaging action queue")
             if (not definition.externally_triggered or not definition.baseline_emits
                     or definition.event != "stale." + route or definition.generation_event_ids):
                 raise ValueError("invalid external route")
@@ -187,7 +211,8 @@ def main(argv=None):
         with closing(emitter.connect(args.state.resolve(strict=True))) as conn:
             result = receive(conn, doc, json.loads(raw), dt.datetime.now(dt.UTC))
         print(json.dumps(result))
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError, sqlite3.Error, yaml.YAMLError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError,
+            sqlite3.Error, yaml.YAMLError) as exc:
         print(f"stale-work: UNKNOWN ({type(exc).__name__})", file=sys.stderr)
         return 1
     return 0
