@@ -149,6 +149,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | pr_lifecycle / main_red | --config --fixture (PR or head rows respectively) |
 | ready_work | --config --fixture (ready rows) --emitter |
 | stale_blocker | --config --emitter |
+| stale_work | --config --state |
 | forgejo_main_red | --config (routing) --origin --input (run JSON), **G** --repo allowlist |
 | pr_state_backstop | --settings --config (repeatable) --fixture --jobs --ledger --emitter --backlog --execute |
 | investigate_alert | --config --generation (JSON) --emitter, **G** --max-age-s (freshness policy) |
