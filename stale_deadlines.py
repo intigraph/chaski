@@ -540,7 +540,8 @@ def github_read(cfg: pl.Config):
             author, labels = p.get("author") or {}, p.get("labels") or {}
             commits = (p.get("commits") or {}).get("nodes") or []
             commit = commits[0].get("commit") or {} if commits else {}
-            prs.append({"forge": "github", "repo": repo, "number": p["number"], "node_id": p.get("id"), "draft": bool(p["isDraft"]),
+            prs.append({"forge": "github", "repo": repo, "number": p["number"], "node_id": p.get("id"),
+                        "draft": bool(p["isDraft"]),
                         "updated_at": p.get("updatedAt"), "cross_repository": p.get("isCrossRepository"),
                         "head_ref_oid": p.get("headRefOid"), "head_ref": p.get("headRefName"),
                         "head": p.get("headRefOid"), "title": p.get("title") or "", "body": p.get("body") or "",

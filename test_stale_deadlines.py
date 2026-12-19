@@ -25,7 +25,8 @@ def ago(**kw) -> str:
 
 
 def pr(**kw):
-    base = {"node_id": "PR_example-7", "forge": "github", "repo": "intigraph/quipu", "number": 7, "draft": False, "author": "crew",
+    base = {"node_id": "PR_example-7", "forge": "github", "repo": "intigraph/quipu", "number": 7,
+            "draft": False, "author": "crew",
             "author_association": "OWNER", "author_is_bot": False, "head_ref": "wt/feature", "head": H1,
             "head_ref_oid": H1, "title": "fix(x): demo-ab1", "body": "", "labels": [], "labels_complete": True,
             "updated_at": ago(hours=50), "last_commit_at": ago(hours=60)}
@@ -46,7 +47,8 @@ def test_ready_pr_is_trusted_only_with_explicit_clearance():
     current, unknown, _ = sd.observe(ON, [(CFG, pr())], CLEAR)
     row = current[PR7]
     assert unknown == set()
-    assert row == {"node_id": "PR_example-7", "kind": "pr", "subject": PR7, "forge": "github", "repo": "intigraph/quipu", "pr": 7,
+    assert row == {"node_id": "PR_example-7", "kind": "pr", "subject": PR7, "forge": "github",
+                   "repo": "intigraph/quipu", "pr": 7,
                    "state": "open", "labels": [], "draft": False, "last_activity": ago(hours=50),
                    "held": False, "operator_hold": False, "trusted": True, "head": H1, "item": "demo-ab1"}
     assert list(current) == [PR7]
@@ -442,6 +444,10 @@ def test_github_read(monkeypatch):
     assert "id number" in queries[0] and "nameWithOwner" in queries[0]
     assert complete == REPO
     assert list(observe(*prs)[0]) == [PR7]
+    pull = node["pullRequests"]["nodes"][0]
+    pull.pop("id")
+    assert sd.github_read(CFG) == ([], set())
+    pull["id"] = "PR_example-7"
     node["pullRequests"]["pageInfo"] = {}
     assert not sd.github_read(CFG)[1]
     node["nameWithOwner"] = "other/repo"
