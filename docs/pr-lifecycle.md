@@ -395,7 +395,7 @@ or `project:owner/name` is required. Missing, invalid or ambiguous routes
 produce no event.
 
 Unassigned items pass the ownership check. Assigned items require a fresh
-list of stopped local owners. Configure the optional `stopped_crew_command`
+list of stopped local owners. Configure `stopped_crew_command`
 as an argv list in the ready-work config. For example, on the drain host
 with the same registry and socket access, use
 
@@ -405,9 +405,19 @@ stopped_crew_command: [/path/to/drain/python, /path/to/scripts/stopped_crew.py, 
 
 The helper runs in the drain's Python environment and returns a JSON array
 of names. It checks both pane IDs and session names in one local snapshot.
-The emitter calls it at most once per run with a ten-second timeout or
+The emitter requests the roster at most once per run with a ten-second timeout or
 `timeout_s`, whichever is shorter. Missing configuration, failed reads,
 diagnostics and offline fixtures leave assigned items ineligible.
+Live emission also requires this helper for unassigned items. Install the
+matching script with the emitter. It receives `--reports` once per candidate
+batch and uses the drain's hot and archived task history, newest-report
+selection and retry predicate. A done or merged report suppresses the item.
+A blocked report requires the exact `retry-after:<job>:<ended>` label and a
+timezone-aware update later than the report. The helper has `timeout_s`
+seconds. Missing configuration, incomplete history or an invalid response
+suppresses affected candidates and logs `report_state_unknown` on stderr.
+Offline fixtures bypass this live read. Run the integration test with
+`ST_PYTHON` set to the drain's Python executable.
 Keep the drain's independent checks enabled to catch changes after emission.
 
 The example emitter uses `--emitter` to wrap each action in a READY verdict

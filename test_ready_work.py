@@ -1,6 +1,8 @@
 import datetime as dt
 import hashlib
 import json
+import os
+from pathlib import Path
 import subprocess
 from unittest.mock import patch
 
@@ -13,12 +15,16 @@ ROW = dict(id="demo-one.2", revision=3, status="open", labels=["project:org/repo
 NOW = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
 
 
+def offline_records(*args, **kwargs):
+    return rw.records(*args, offline=True, **kwargs)
+
+
 def test_revision_identity():
-    first, second = rw.records(CFG, [ROW, ROW, dict(ROW, revision=4)], NOW)
+    first, second = offline_records(CFG, [ROW, ROW, dict(ROW, revision=4)], NOW)
     eid = hashlib.sha256(b"chaski.ready-work/v1\ndemo-one.2|3|task").hexdigest()
     assert first["action"] == dict(item="demo-one.2", revision=3, event_id=eid, repo="org/repo", pr=None,
                                    reason="ready-work", job="task", observed_at="2026-01-01T00:00:00Z")
-    assert first["event_id"] == rw.records(CFG, [ROW], NOW + dt.timedelta(days=1))[0]["event_id"]
+    assert first["event_id"] == offline_records(CFG, [ROW], NOW + dt.timedelta(days=1))[0]["event_id"]
     assert second["event_id"] != eid and second["item"] != first["item"]
 
 
@@ -28,26 +34,26 @@ def test_revision_identity():
     dict(open_blockers=["demo-other"]),
 ])
 def test_no_fire(changes):
-    assert rw.records(CFG, [dict(ROW, **changes)], NOW) == []
+    assert offline_records(CFG, [dict(ROW, **changes)], NOW) == []
 
 
 @pytest.mark.parametrize("labels,repo", [([], None), (["repo:bad"], None), (["repo:a/b"], "a/b"),
                                          (["repo:a/b", "project:c/d"], None)])
 def test_parent_and_repo(labels, repo):
     row = dict(ROW, id="demo-other", parent="demo-one", labels=labels)
-    assert [r["action"]["repo"] for r in rw.records(CFG, [row], NOW)] == ([] if repo is None else [repo])
+    assert [r["action"]["repo"] for r in offline_records(CFG, [row], NOW)] == ([] if repo is None else [repo])
 
 
 @pytest.mark.parametrize("owner", ["live", "unknown", False, [], 1])
 def test_assigned_requires_positive_evidence(owner):
-    assert rw.records(CFG, [dict(ROW, assignee=owner)], NOW, stopped_crew=frozenset({"offline"})) == []
+    assert offline_records(CFG, [dict(ROW, assignee=owner)], NOW, stopped_crew=frozenset({"offline"})) == []
 
 
 def test_owner_change_without_revision_change():
     row = dict(ROW, assignee=" offline ")
-    assert rw.records(CFG, [row], NOW) == []
-    event, = rw.records(CFG, [row, row], NOW, stopped_crew=frozenset({"offline"}))
-    assert event == rw.records(CFG, [dict(ROW, assignee=None)], NOW)[0]
+    assert offline_records(CFG, [row], NOW) == []
+    event, = offline_records(CFG, [row, row], NOW, stopped_crew=frozenset({"offline"}))
+    assert event == offline_records(CFG, [dict(ROW, assignee=None)], NOW)[0]
 
 
 @pytest.fixture
@@ -63,10 +69,12 @@ FRESHNESS = b"sd: push read source tx 42, local tx 41, freshness bound <= 100 ms
 
 
 @pytest.mark.parametrize("stderr", [b"", PHASE, FRESHNESS, PHASE + b"\n" + FRESHNESS])
-def test_one_read(config, capsys, stderr):
+@patch("ready_work.report_verdicts", return_value=["clear", "clear"])
+def test_one_read(reports, config, capsys, stderr):
     with patch("ready_work.subprocess.run", return_value=subprocess.CompletedProcess(
             [], 0, json.dumps([ROW, dict(ROW, revision=4)]), stderr)) as run:
         assert rw.main(config) == 0
+    reports.assert_called_once()
     run.assert_called_once_with(["wrapper", "sd", "--quipu", "server", "--graph", "graph", "ready", "--json"],
                                 capture_output=True, timeout=60, check=True)
     assert [json.loads(line)["revision"] for line in capsys.readouterr().out.splitlines()] == [3, 4]
@@ -101,10 +109,12 @@ def test_single_crew_read(config, capsys, response, expected):
     rows = [ROW, dict(ROW, revision=4, assignee="live"), dict(ROW, revision=5, assignee="offline"),
             dict(ROW, revision=6, labels=[])]
     ready = subprocess.CompletedProcess([], 0, json.dumps(rows), b"")
-    with patch("ready_work.subprocess.run", side_effect=[ready, response]) as run:
+    reports = subprocess.CompletedProcess([], 0, json.dumps(["clear"] * len(expected)), b"")
+    with patch("ready_work.subprocess.run", side_effect=[ready, response, reports]) as run:
         assert rw.main([*config, "--emitter"]) == 0
-    assert run.call_count == 2
-    run.assert_called_with(("snapshot", "local"), capture_output=True, timeout=10, check=True)
+    assert run.call_count == 3
+    assert run.call_args_list[1].args == (("snapshot", "local"),)
+    assert run.call_args.args == (["snapshot", "local", "--reports"],)
     assert [r["action"]["revision"] for r in json.loads(capsys.readouterr().out)] == expected
 
 
@@ -123,3 +133,58 @@ def test_stopped_names_match_session_and_pane():
         run.return_value.stdout = "incomplete"
         with pytest.raises(ValueError):
             stopped_names(cards, panes)
+
+
+@pytest.mark.parametrize("reply", [
+    subprocess.TimeoutExpired("reports", 60),
+    subprocess.CalledProcessError(1, "reports"),
+    subprocess.CompletedProcess([], 0, '["clear"]', b"partial"),
+    subprocess.CompletedProcess([], 0, '[]', b""),
+    subprocess.CompletedProcess([], 0, '[null]', b""),
+])
+def test_unknown_reports(reply, capsys):
+    cfg = rw.Config("server", "graph", CFG.focus_epics, stopped_crew_command=("helper",))
+    with patch("ready_work.subprocess.run", side_effect=[reply]):
+        assert rw.records(cfg, [ROW], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err
+
+
+def test_report_filter():
+    rows = [dict(ROW, revision=i) for i in range(1, 4)]
+    with patch("ready_work.report_verdicts", return_value=["done-reported", "blocked-reported", "clear"]):
+        event, = rw.records(CFG, rows, NOW)
+    assert event["action"]["revision"] == 3
+
+
+@pytest.mark.skipif(not os.getenv("ST_PYTHON"), reason="needs the drain Python environment")
+def test_consumer_reports(tmp_path, capsys):
+    helper = Path(__file__).parent / "scripts" / "stopped_crew.py"
+    cfg = rw.Config("server", "graph", CFG.focus_epics,
+                    stopped_crew_command=(os.environ["ST_PYTHON"], str(helper), str(tmp_path)))
+    ledger = tmp_path / "ephemeral"
+    month = ledger / "archive" / "2026-01"
+    month.mkdir(parents=True)
+    done = dict(name="eph-task-aaaaaa", job="task", item=ROW["id"], state="done",
+                ended_at=10, result={"verdict": "merged"})
+    (month / "eph-task-aaaaaa.json").write_text(json.dumps(done))
+    (month.parent / "index.jsonl").write_text(json.dumps(dict(done, month=month.name)))
+    blocked = dict(done, name="eph-task-bbbbbb", item="demo-one.3", ended_at=20.125, result={"verdict": "blocked"})
+    path = ledger / "eph-task-bbbbbb.json"
+    path.write_text(json.dumps(blocked))
+    row = dict(ROW, id=blocked["item"], updated_at=NOW.isoformat())
+    retry = dict(row, revision=4, labels=[*ROW["labels"], "retry-after:eph-task-bbbbbb:20.125"])
+    stale = dict(retry, revision=5, updated_at="1970-01-01T00:00:20.125Z")
+    wrong = dict(retry, revision=6, labels=[*ROW["labels"], "retry-after:eph-task-bbbbbb:20"])
+    event, = rw.records(cfg, [ROW, row, retry, stale, wrong], NOW)
+    assert event["action"]["revision"] == 4
+    assert not capsys.readouterr().err
+    (month / "eph-task-aaaaaa.json").write_text("{")
+    event, = rw.records(cfg, [ROW, retry], NOW)
+    assert event["action"]["revision"] == 4
+    assert "report_state_unknown=1" in capsys.readouterr().err
+    path.write_text(json.dumps(dict(blocked, result={"verdict": "unknown"})))
+    assert rw.records(cfg, [retry], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err
+    path.write_text("{")
+    assert rw.records(cfg, [retry], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err

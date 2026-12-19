@@ -81,16 +81,33 @@ def read_ready(cfg: Config) -> list[dict]:
     return json.loads(result.stdout)
 
 
+def report_verdicts(cfg: Config, candidates: list[dict]) -> list[str]:
+    """Ask the drain environment once, requiring a verdict for every revision."""
+    unknown = ["unknown"] * len(candidates)
+    if not cfg.stopped_crew_command:
+        return unknown
+    try:
+        result = subprocess.run([*cfg.stopped_crew_command, "--reports"], input=json.dumps(candidates).encode(),
+                                capture_output=True, timeout=cfg.timeout_s, check=True)
+        verdicts = json.loads(result.stdout)
+        if result.stderr or not isinstance(verdicts, list) or len(verdicts) != len(candidates):
+            return unknown
+        return verdicts
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return unknown
+
+
 def event_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
 def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
-            stopped_crew: frozenset[str] = frozenset()) -> list[dict]:
+            stopped_crew: frozenset[str] = frozenset(), offline: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
     if not isinstance(rows, list):
         raise ValueError("expected a ready list")
     observed = now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    candidates = []
     out = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -124,10 +141,22 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
         if owner and owner not in stopped_crew:
             continue
         eid = event_id(item, revision)
+        candidates.append({"id": item, "updated_at": row.get("updated_at"), "event_id": eid,
+                           "labels": [s for s in labels if s.lower().startswith("retry-after:")], "repo": repo})
         action = {"event_id": eid, "item": item, "revision": revision, "repo": repo, "pr": None,
                   "job": "task", "reason": "ready-work", "observed_at": observed}
         out[eid] = {"item": f"{item}@{revision}:task", "verdict": "READY", "event_id": eid,
                     "work_kind": "task", "evidence": "ready-work", "action": action}
+    if offline or not candidates:
+        return list(out.values())
+    verdicts = report_verdicts(cfg, candidates)
+    unknown = 0
+    for candidate, verdict in zip(candidates, verdicts, strict=True):
+        if verdict != "clear":
+            unknown += verdict not in ("blocked-reported", "done-reported")
+            out.pop(candidate["event_id"], None)
+    if unknown:
+        print(f"ready-work: report_state_unknown={unknown}", file=sys.stderr)
     return list(out.values())
 
 
@@ -145,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         if (not args.fixture and cfg.stopped_crew_command and isinstance(rows, list)
                 and any(isinstance(row, dict) and row.get("assignee") for row in rows)):
             stopped = read_stopped(cfg)
-        out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped)
+        out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped, offline=bool(args.fixture))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"ready-work: {type(exc).__name__}: ready snapshot unavailable", file=sys.stderr)
         return 1
