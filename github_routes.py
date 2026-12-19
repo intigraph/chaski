@@ -221,14 +221,19 @@ def render_reviewers(doc: dict, roster: dict) -> dict:
         name = row.get("name") if isinstance(row, dict) else None
         if not isinstance(name, str) or name.lower() in roles:
             raise ConfigError("invalid or ambiguous crew identity")
-        roles[name.lower()] = row.get("tree_role")
+        roles[name.lower()] = (name, row.get("tree_role"))
     crew = doc.get("crew_reviews") if isinstance(doc, dict) else None
     if not isinstance(crew, dict) or crew.get("enabled") is not True:
         raise ConfigError("rendering requires enabled crew reviews")
     candidates = crew.get("reviewers")
     _validate_reviewers(candidates)
-    kept = [name for name in candidates if roles.get(name.lower()) != "lead"]
-    rendered = dict(crew, reviewers=kept, reviewer_roles={name: roles.get(name.lower()) for name in kept})
+    # The routing observation matches registry names exactly.
+    kept = {}
+    for candidate in candidates:
+        name, role = roles.get(candidate.lower(), (candidate, None))
+        if role != "lead":
+            kept[name] = role
+    rendered = dict(crew, reviewers=list(kept), reviewer_roles=kept)
     parse_config(dict(doc, crew_reviews=rendered))
     return rendered
 

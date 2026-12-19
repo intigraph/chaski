@@ -289,6 +289,16 @@ def test_render_reviewers_uses_tree_role(tmp_path):
         gr.render_reviewers(doc, roster)
 
 
+def test_rendered_worker_matches_routing_observation(tmp_path):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Reviewer'])
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='peer', tree_role='lead'), dict(name='reviewer', tree_role='worker')])
+    rendered = gr.render_reviewers(cfg_doc(tmp_path, crew_reviews=crew), roster)
+    assert rendered['reviewer_roles'] == {'reviewer': 'worker'}
+    now = ts(GREEN_AT)
+    assert gw.review_recipient(profile(now), 'author', SHA, now, SHA, rendered['reviewers']) == 'reviewer'
+
+
 @pytest.mark.parametrize('roles', [None, {}, {'peer': 'lead'}, {'peer': 'unknown'}])
 def test_enabled_reviewers_require_non_lead_roles(tmp_path, roles):
     crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['peer'], reviewer_roles=roles)
