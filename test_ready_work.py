@@ -178,6 +178,13 @@ def test_consumer_reports(tmp_path, capsys):
     event, = rw.records(cfg, [ROW, row, retry, stale, wrong], NOW)
     assert event["action"]["revision"] == 4
     assert not capsys.readouterr().err
+    (month / "eph-task-aaaaaa.json").write_text("{")
+    event, = rw.records(cfg, [ROW, retry], NOW)
+    assert event["action"]["revision"] == 4
+    assert "report_state_unknown=1" in capsys.readouterr().err
+    path.write_text(json.dumps(dict(blocked, result={"verdict": "unknown"})))
+    assert rw.records(cfg, [retry], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err
     path.write_text("{")
     assert rw.records(cfg, [retry], NOW) == []
     assert "report_state_unknown=1" in capsys.readouterr().err

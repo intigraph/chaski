@@ -1,4 +1,4 @@
-"""Read stopped local owners in the drain's environment, using its registry and socket."""
+"""Read local ownership and report evidence in the drain environment."""
 import json
 import math
 import subprocess
@@ -42,17 +42,20 @@ def report_verdicts(root, rows):
             if name not in index:
                 expected.add(name)
     records = eph.records(root, include_archive=True, where=relevant)
-    if expected.difference(rec["name"] for rec in records):
-        raise ValueError("incomplete job history")
-
     invalid = set()
+    for name in expected.difference(rec["name"] for rec in records):
+        if name not in index:
+            raise ValueError("unattributed gap in job history")
+        invalid.add(index[name]["item"])
+
     for rec in records:
         if not relevant(rec):
             continue
         ended = rec.get("ended_at")
         if rec["state"] == eph.DONE:
             if (type(ended) not in (float, int) or not math.isfinite(ended)
-                    or not isinstance(rec.get("result"), dict) or not rec["result"].get("verdict")):
+                    or not isinstance(rec.get("result"), dict)
+                    or rec["result"].get("verdict") not in eph.job_verdicts(rec)):
                 invalid.add(rec["item"])
         elif rec["state"] not in (eph.LAUNCHING, eph.LIVE, eph.ENDING):
             invalid.add(rec["item"])
