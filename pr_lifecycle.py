@@ -136,6 +136,9 @@ class Config:
     churn_bot_logins: frozenset[str] = frozenset()
     unbound_hours: int = 48
     unbound_triage: bool = False
+    merge_inbox: str | None = None
+    graph: str | None = None
+    sd: tuple[str, ...] = ("sd",)
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -229,7 +232,12 @@ def load_config(path: Path | str) -> Config:
             raise ConfigError(f"invalid {key} routing map")
         return mapping
 
-    return Config(unbound_hours=hours, unbound_triage=triage,
+    inbox = doc.get("merge_inbox")
+    graph = doc.get("graph")
+    if inbox is not None and (not isinstance(inbox, str) or not Path(inbox).is_absolute()
+                              or not quipu or not isinstance(graph, str) or not graph.strip()):
+        raise ConfigError("merge_inbox requires an absolute directory, quipu_url and graph")
+    return Config(merge_inbox=inbox, graph=graph, sd=command("sd", "sd"), unbound_hours=hours, unbound_triage=triage,
                   repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
                   churn_bot_logins=frozenset(strings("churn_bot_logins")),
                   repos=tuple(repos), verdict_logins=frozenset(strings("verdict_logins")),
@@ -1139,6 +1147,102 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
     return out
 
 
+POST_MERGE = re.compile(
+    r"^\s*(?:[-*#]+\s*)?(?:acceptance(?: criteria)?|after|post[- ]merge|deploy(?:ment)?|watch)\s*:"
+    r"|^\s*(?:proof|done)\s*:[^\n]*\b(?:watch|deploy(?:ment)?|receipt)\b"
+    r"|\b(?:after (?:the )?merge|post[- ]merge|natural receipt|watch for|deploy(?:ment)? required)\b",
+    re.I | re.M,
+)
+
+
+def merge_targets(cfg: Config, event: dict):
+    """Consume authenticated pull_request deliveries from the configured forge."""
+    if event.get("action") != "closed" or "pull_request" not in event:
+        return
+    pr = event["pull_request"]
+    repo = event["repository"]["full_name"]
+    if repo not in cfg.repos or pr.get("merged") is not True or pr.get("state") != "closed":
+        return
+    number, head, merge = pr["number"], pr["head"]["sha"], pr["merge_commit_sha"]
+    if (type(number) is not int or number <= 0 or not SHA_RE.fullmatch(head)
+            or not SHA_RE.fullmatch(merge) or pr["base"]["repo"]["full_name"] != repo):
+        raise ValueError("invalid merged PR identity")
+    author, branch = pr["user"], pr["head"]["ref"]
+    if skipped(cfg, {"author": author["login"], "head_ref": branch,
+                     "author_is_bot": author.get("type", "").lower() == "bot",
+                     "author_association": pr.get("author_association") if cfg.forge == "github" else None}):
+        return
+    refs = "\n".join((branch, pr["title"], (pr.get("body") or "")[:20000]))
+    for item in dict.fromkeys(cfg.item_re.findall(refs)):
+        key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
+        yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
+
+
+def tracker(cfg: Config, *args):
+    command = [*cfg.sd, "--quipu", cfg.quipu_url, "--graph", cfg.graph, *args, "--result-json"]
+    result = subprocess.run(command, capture_output=True, timeout=cfg.timeout_s, check=False)
+    if result.returncode or result.stderr.strip():
+        raise RuntimeError(f"tracker {args[0]} failed or returned diagnostics")
+    doc = json.loads(result.stdout)
+    if doc["ok"] is not True or doc["graph"] != cfg.graph:
+        raise RuntimeError("unverified tracker result")
+    return doc["data"]
+
+
+def merge_action(cfg: Config, item: str, evidence: str):
+    rows = tracker(cfg, "show", item)
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0]["id"] != item:
+        raise ValueError("unverified merge target")
+    row = rows[0]
+    if row["status"] not in ("open", "in_progress", "in_review"):
+        return None
+    if row["issue_type"] == "epic":
+        eligible = tracker(cfg, "epic", "status", "--eligible-only")
+        if not isinstance(eligible, list) or not any(e.get("id") == item for e in eligible):
+            return None
+    elif row["issue_type"] not in ("task", "bug", "feature", "chore"):
+        return None
+    if POST_MERGE.search("\n".join((row["description"] or "", row.get("notes") or ""))):
+        return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
+    return ("close", item, "--reason", evidence)
+
+
+def apply_merge(cfg: Config, receipts: Path, item: str, key: str, evidence: str):
+    done = receipts / key
+    pending = done.with_suffix(".pending")
+    if done.exists():
+        return
+    if pending.exists():
+        raise RuntimeError("merge receipt requires reconciliation")
+    action = merge_action(cfg, item, evidence)
+    with pending.open("x") as stream:
+        stream.write(f"{item} {evidence}\n")
+    if not done.exists() and action:
+        tracker(cfg, *action)
+    pending.replace(done)
+
+
+def drain_merges(cfg: Config):
+    """One trusted inbox per forge and graph. Never replay an uncertain write."""
+    inbox = Path(cfg.merge_inbox)
+    receipts = inbox / "receipts"
+    receipts.mkdir(exist_ok=True)
+    errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
+    for path in sorted(inbox.glob("*.json")):
+        try:
+            complete = True
+            for item, key, evidence in merge_targets(cfg, json.loads(path.read_bytes())):
+                try:
+                    apply_merge(cfg, receipts, item, key, evidence)
+                except errors as exc:
+                    complete = False
+                    print(f"pr-lifecycle: unresolved merge {path.name} {item}: {type(exc).__name__}", file=sys.stderr)
+            if complete:
+                path.unlink()
+        except errors as exc:
+            print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="chaski-pr-lifecycle", description=__doc__.splitlines()[0])
     add_version_argument(ap, "chaski-pr-lifecycle")
@@ -1148,6 +1252,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         inventory = None
+        if cfg.merge_inbox and not args.fixture:
+            drain_merges(cfg)
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
         elif cfg.forge == "forgejo":
