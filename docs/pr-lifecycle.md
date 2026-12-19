@@ -44,7 +44,8 @@ title, then the branch, then the body.
 
 Each tick reports a separate `WAIT` row keyed by `owner/repo#number:unbound`
 for trusted, same-repository PRs without a visible seed ID, including drafts.
-Bot and branch exclusions still apply. Inspect the emitter's tracked verdicts
+Bot and branch exclusions still apply, and GitHub Actions release candidates
+never appear here. Inspect the emitter's tracked verdicts
 for evidence `unbound-pr` or `unbound-triage-due`. The latter appears after
 `unbound_hours` (default 48) since GitHub's last update. Missing or invalid
 timestamps leave the PR in attention. A private binding may already exist.
@@ -60,7 +61,15 @@ cannot consume a later repair. Existing inventory limits still apply.
 
 Drafts (unless enabled below), bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
 `release-please--` branches and PRs by untrusted authors (see **Trust**) are
-skipped. In order, the first that applies:
+skipped. One exception allows the GitHub Actions bot on same-repository
+`release-please--`, `release-plz-` or `release-plz/` branches. The adapter
+requires a complete, nonempty list of added or modified files whose names
+appear in `RELEASE_FILES` in `pr_lifecycle.py`. It checks paths, not file
+contents. The branch and head must match across reads. Explicit author
+exclusions and additional branch exclusions still apply. This grants no
+reviewer trust and leaves repository review policy unchanged.
+
+In order, the first that applies:
 
 | state of the current head | job | reason |
 |---|---|---|
