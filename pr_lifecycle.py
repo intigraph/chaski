@@ -1240,11 +1240,12 @@ def check_merge_route(cfg: Config, *, required: bool):
 def drain_merges(cfg: Config):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
-    check_merge_route(cfg, required=False)
+    deliveries = sorted(inbox.glob("*.json"))
+    check_merge_route(cfg, required=any(p.name.startswith("webhook-") for p in deliveries))
     receipts = inbox / "receipts"
     receipts.mkdir(exist_ok=True)
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
-    for path in sorted(inbox.glob("*.json")):
+    for path in deliveries:
         try:
             complete = True
             for item, key, evidence in merge_targets(cfg, json.loads(path.read_bytes())):

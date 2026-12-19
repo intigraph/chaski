@@ -608,3 +608,73 @@ items continue. A pending receipt means the write outcome needs review.
 Check the item's history against the receipt before marking it complete
 by removing the pending suffix. Only remove the receipt for replay after
 confirming no write occurred and resolving any refusal.
+
+### Provision the optional merge webhook command
+
+The wheel includes a one-request stdin adapter. Installation starts no service,
+adds no hooks and enables no lifecycle writes. Attach it only to a reviewed
+ingress with TLS, bounded concurrency, request timeouts and access controls.
+Keep both routes disabled until the installed forge versions, credentials,
+directory custody, tracker permissions and offline tests have been verified.
+
+1. Prepare independent GitHub and Forgejo lifecycle configs with explicit
+   `forge`, exact `repos`, trusted authors, item prefixes, `graph`, `quipu_url`,
+   `sd` and different absolute `merge_inbox` paths. Set `forgejo_url` for
+   Forgejo. Use one stable service UID per route for both processes, umask
+   077 and private persistent local storage supporting flock, hard links and
+   directory fsync. Precreate each inbox as an empty 0700 directory under
+   trusted parents without symlinks. Write a private regular `.merge-route`
+   file containing the lowercase forge, LF, exact graph URI, LF. For example
+   use `printf '%s\n' github https://tracker.example/project` as its content.
+   Never reuse a directory for a different graph or forge. Only the adapter
+   and its matching lifecycle tick may write there.
+2. Use a separate high-entropy webhook secret for each route, independent
+   of API and tracker tokens. Mount outside the inbox as an absolute,
+   single-link regular file owned by the service UID, mode 0400 or 0600.
+   Use 32 to 4096 bytes including any terminal LF, with at least 32 bytes
+   after removing one optional LF. Keep command arguments and config paths
+   fixed by the supervisor. Do not pass secret values in arguments or logs.
+3. Accept only POST application/json pull request hooks. Reject repeated
+   headers, ambiguous framing, encoded bodies and requests over 1 MiB before
+   invoking the adapter. Pipe the exact body bytes to stdin through EOF.
+   Start with a clean environment and map only the three headers for the
+   fixed route to CGI variables (uppercase, replace hyphens by underscores
+   and prepend `HTTP_`). Never use a request to choose a route's config,
+   executable, environment names or credential.
+
+| Route | Event header | Delivery UUID header | HMAC-SHA256 over raw bytes |
+| --- | --- | --- | --- |
+| [GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) | X-GitHub-Event | X-GitHub-Delivery | X-Hub-Signature-256 with `sha256=` plus lowercase hex |
+| [Forgejo](https://forgejo.org/docs/latest/user/repository/webhooks/) | X-Forgejo-Event | X-Forgejo-Delivery | X-Forgejo-Signature with plain lowercase hex |
+
+Example fixed commands for the installed Python environment:
+
+```sh
+python -I -m merge_webhook --forge github --config /etc/chaski/github.yaml --secret-file /run/credentials/github-hook
+python -I -m merge_webhook --forge forgejo --config /etc/chaski/forgejo.yaml --secret-file /run/credentials/forgejo-hook
+```
+
+Require `pull_request`, a closed merged PR matching the tick's targeting
+policy and a signed `pull_request.merged_at` within five minutes past or
+30 seconds future. Keep clocks synchronized. No backfill. Confirm actual
+header and payload shapes before activation. Never substitute compatibility
+headers or relax signature verification. Suppress request, header, body,
+environment and credential logging. Exit 0 acknowledges durable admission,
+not tracker success. Exit 1 rejects input or policy. Exit 2 indicates input
+unavailability, duplicate or uncertain publication. Record only coarse
+outcome counts and reconcile uncertain results privately before any retry.
+
+The producer reserves `.delivery-*` and `.pr-*` before linking a synced
+temporary file as `webhook-*.json`. Preserve both sets of reservations,
+`.merge-route`, queued files and the consumer's entire `receipts/` together
+across upgrades and restarts. Monitor disk capacity. A crash can leave
+reservations without a queued file or an orphan `.incoming-*`. Stop both
+processes and compare reservations, receipts and tracker history before
+manual reconciliation. Never promote a temporary file or clear reservations
+automatically.
+
+For rollback, disable ingress first, stop both processes, preserve a private
+snapshot and remove `merge_inbox` from the active lifecycle config before
+restarting ordinary ticks. Revoke or rotate each hook credential separately
+with its route stopped. Review outstanding deliveries and pending receipts
+before any reactivation. Rolling back code does not undo tracker writes.

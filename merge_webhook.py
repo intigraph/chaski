@@ -75,7 +75,7 @@ def verify(cfg, secret, headers, raw):
     if not dt.timedelta(seconds=-30) <= age <= dt.timedelta(minutes=5):
         raise ValueError
     # Share the consumer's repo, base, author, commit and item policy.
-    if not list(lifecycle.merge_targets(cfg, event)):
+    if next(lifecycle.merge_targets(cfg, event), None) is None:
         raise ValueError
     identity = f'{event["repository"]["full_name"]}#{number}'
     return delivery, hashlib.sha256(identity.encode()).hexdigest()
@@ -101,7 +101,7 @@ def publish(inbox, delivery, identity, raw):
             stage.write(raw)
             stage.flush()
             os.fsync(stage.fileno())
-            os.link(stage.name, inbox / f"{identity}.json")
+            os.link(stage.name, inbox / f"webhook-{identity}.json")
         os.fsync(directory)
     finally:
         os.close(directory)

@@ -53,7 +53,8 @@ merge_inbox: {inbox}
         monkeypatch.setattr(hook.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw + suffix)))
         return hook.main(["--config", str(config), "--forge", source, "--secret-file", str(key)])
 
-    return SimpleNamespace(**locals())
+    return SimpleNamespace(forge=forge, inbox=inbox, key=key, config=config, prefix=prefix,
+                           event=event, pr=pr, send=send)
 
 
 def test_delivery_tick(route, monkeypatch):
@@ -102,6 +103,11 @@ def test_invalid(route, monkeypatch, capsys):
         with monkeypatch.context() as patch:
             patch.setitem(r.pr, field, value)
             assert r.send() != 0
+    with monkeypatch.context() as patch:
+        repo = {"full_name": "other/project"}
+        patch.setitem(r.event, "repository", repo)
+        patch.setitem(r.pr["base"], "repo", repo)
+        assert r.send() != 0
     monkeypatch.setenv(r.prefix + "EVENT", "push")
     assert r.send() != 0
     monkeypatch.setenv(r.prefix + "EVENT", "pull_request")
@@ -141,3 +147,21 @@ def test_failed_publication(route, monkeypatch):
     assert not list(route.inbox.glob("*.json"))
     assert not list(route.inbox.glob(".incoming-*"))
     assert route.send() == 2
+
+
+def test_duplicate_id_does_not_reserve_another_pr(route, monkeypatch):
+    assert route.send() == 0
+    route.pr["number"] += 1
+    assert route.send() == 2
+    monkeypatch.setenv(route.prefix + "DELIVERY", str(uuid.uuid4()))
+    assert route.send() == 0
+    assert len(list(route.inbox.glob("*.json"))) == 2
+
+
+def test_lost_binding_preserves_queued_event(route):
+    assert route.send() == 0
+    marker = route.inbox / ".merge-route"
+    marker.unlink()
+    with pytest.raises(FileNotFoundError):
+        pl.drain_merges(pl.load_config(route.config))
+    assert len(list(route.inbox.glob("*.json"))) == 1
