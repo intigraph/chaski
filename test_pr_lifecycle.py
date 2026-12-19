@@ -1654,3 +1654,45 @@ def test_unverified_merge_keeps_cursor(tmp_path, monkeypatch, change):
     pl.observe_merges(cfg, NOW + dt.timedelta(minutes=1))
     assert cursor.read_bytes() == before
     assert not list(tmp_path.glob("*.json"))
+
+
+def test_forgejo_full_inventory_with_overlapping_and_repeated_pages():
+    cfg = replace(FJ, repos=FJ.repos[:1])
+    get, _, detail = forgejo_api()
+    pages = [range(1, 26), range(1, 26), range(24, 48), []]
+
+    def inventory(cfg, path):
+        if "/pulls?" in path:
+            page = int(path.split("page=")[1])
+            return [{"number": n, "updated": page} for n in pages[page - 1]]
+        if path.split("/")[-1].isdigit():
+            return dict(detail, number=int(path.split("/")[-1]))
+        return get(cfg, path)
+
+    batches = [pl.forgejo_prs(cfg, inventory, tick=i) for i in range(2)]
+    assert [len(batch) for batch in batches] == [30, 17]
+    assert [p["number"] for batch in batches for p in batch] == list(range(1, 48))
+
+
+def test_forgejo_repeated_verdict_rows_and_unfinished_review_pages(capsys):
+    comment = {"id": 42, "user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
+               "created_at": "2026-01-01T00:00:00Z"}
+    get, calls, _ = forgejo_api(comments=[comment, comment])
+
+    def repeated(cfg, path):
+        if "/infra/pulls/7/reviews?" in path:
+            return [{"id": 1}]
+        return get(cfg, path)
+
+    pr, = pl.forgejo_prs(FJ, repeated)
+    assert pr["repo"] == "owner/config"
+    assert pl.head_verdicts(FJ, pr) == ["changes"]
+    assert len([path for path in calls if "/comments" in path]) == 1
+    assert "owner/infra#7: Forgejo pagination bound" in capsys.readouterr().err
+
+
+def test_forgejo_conflicting_comment_id_cannot_authorize_merge():
+    comment = {"id": 42, "user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
+               "created_at": "2026-01-01T00:00:00Z"}
+    assert fj_jobs(comments=[comment, dict(comment, body=f"APPROVE at head {H1}")],
+                   statuses=[{"id": 1, "context": "ci", "status": "success"}]) == []

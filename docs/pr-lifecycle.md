@@ -347,11 +347,17 @@ for each context wins. All reported contexts are considered, since this
 source does not read branch-protection requiredness. Approvals are tied to
 the exact head; GitHub's base-merge carry proof is not used for Forgejo.
 
-Lists use bounded pagination (50 requested rows per page, at most 11 pages,
-including an empty terminal page). Reaching that bound or failing a detail
-read exits nonzero with no events. At most `max_prs_per_repo` open PRs per
-repository are judged; larger lists produce a truncation diagnostic. A final
-PR read rejects closed, merged, changed-head or changed-draft PRs.
+Open PRs, reviews and statuses use at most 11 pages of 50 rows, including
+an empty terminal page. Overlapping pages are deduplicated by PR number or
+record ID. Issue comments are read once under the response size cap because
+the endpoint repeats the thread for page parameters. Conflicting verdict or
+status IDs skip that PR. A missing terminal page skips the affected repository
+for open lists or the affected PR for details. Other read failures abort the run.
+
+The reader sorts the full open inventory by PR number and rotates through
+groups of at most `max_prs_per_repo` per repository every two minutes
+(UTC epoch time). Run on the two-minute schedule to visit every group.
+A final PR read rejects closed, merged, changed-head or changed-draft PRs.
 
 Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
 Instead, a head whose every reported status context is terminal success (none
