@@ -128,6 +128,8 @@ def test_an_item_costing_more_than_the_burst_retries_at_the_whole_burst_without_
 def test_transient_one_item_failures_do_not_strand_the_kind(tmp_path, monkeypatch, caplog, call_requests):
     # Review of #105: a Quipu 5xx or timeout on a one-item call exits nonzero just like
     # cap exhaustion. It must not be read as "this item costs more than the burst".
+    # Cost learning, not cadence, is under test: hold the UNKNOWN back-off at 60 s.
+    monkeypatch.setattr(inc, "UNKNOWN_BACKOFF_MAX_S", 60)
     conn, budget, r, adapters = runner(tmp_path, monkeypatch, 3, call_requests=call_requests,
                                        transient=60)
     budget.tokens, budget.updated = 40.0, 0.0

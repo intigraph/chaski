@@ -40,6 +40,23 @@ One JSONL line per needed action:
 `item` is the first seed id (`item_prefixes`, default `aegis`) in the PR
 title, then the branch, then the body.
 
+### GitHub PRs without a visible work item
+
+Each tick reports a separate `WAIT` row keyed by `owner/repo#number:unbound`
+for trusted, same-repository PRs without a visible seed ID, including drafts.
+Bot and branch exclusions still apply, and GitHub Actions release candidates
+never appear here. Inspect the emitter's tracked verdicts
+for evidence `unbound-pr` or `unbound-triage-due`. The latter appears after
+`unbound_hours` (default 48) since GitHub's last update. Missing or invalid
+timestamps leave the PR in attention. A private binding may already exist.
+
+Reporting alone leaves job selection unchanged. Set `unbound_triage: true`
+after the consumer accepts the `unbound-triage` task reason. For an idle,
+unheld, ready PR with complete history the task asks for a private binding
+check before review or merge. Change requests, failed checks and lead
+interventions retain priority. Triage has its own event ID per head so it
+cannot consume a later repair. Existing inventory limits still apply.
+
 ## Rules, per open PR and its current head
 
 Drafts (unless enabled below), bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
@@ -167,7 +184,9 @@ replace the independent review.
 commit by a trusted login other than the PR author, or a comment by a
 `verdict_logins` login whose first line is `APPROVE at head <40-hex>` or
 `REQUEST CHANGES at head <40-hex>`, which is how crew review jobs record their
-verdicts under the shared operator login. A verdict for an older head does
+verdicts under the shared operator login. On GitHub an explicit
+`trusted_logins` entry also permits a structured change request. Comment
+approval still requires `verdict_logins`. A verdict for an older head does
 not count, except across a main sync (below).
 
 **Main moving does not re-arm review.** Stiwi 2026-11-28: "Stop re reviewing
@@ -570,3 +589,88 @@ paces the jobs, and the rest wait in its queue. Backlog actions do not count
 against the hourly tick cap. Raise `max_prs_per_repo` in the forge configs
 for a backlog run so the census covers every open PR; a truncated list is
 reported on stderr.
+
+## Close tracked work on merge
+
+### Deployment admission contract
+
+Use the existing lifecycle tick and its existing service identity. Set the
+following keys in each forge's adapter YAML. Substitute the actual repository
+allowlist, project graph, endpoint, command paths and trusted logins.
+
+```yaml
+forge: github
+repos: [example/project]
+gh: [gh]
+quipu_url: https://tracker.example
+graph: https://tracker.example/project/demo
+sd: [sd]
+merge_inbox: /var/lib/chaski/merges/github/demo
+item_prefixes: [demo]
+trusted_logins: [maintainer]
+hold_labels: [hold]
+max_prs_per_repo: 30
+timeout_s: 60
+```
+
+For Forgejo set `forge: forgejo`, `forgejo_url: https://git.example`,
+`forgejo_token_env: FORGEJO_TOKEN` and a **different** directory such as
+`/var/lib/chaski/merges/forgejo/demo`. Supply the read token in the named
+environment variable. Only explicit trusted or verdict logins qualify there.
+GitHub uses the runner's authenticated `gh api --hostname github.com`
+and also honors `trusted_associations`. Admit read access to the configured
+repositories' closed pull lists and individual pulls on that origin.
+Forgejo uses the existing non-redirecting client under `/api/v1`.
+
+Provision one persistent, absolute, service-owned directory (0700) per
+forge and graph. Grant the service read/write access including under any
+filesystem sandbox. Serialize ticks and keep clocks synchronized. Protect
+the directory as tracker write authority. No webhook, new service or second
+flag is needed. Removing `merge_inbox` disables both polling and draining.
+Fixture mode skips both. Keep state when disabling the tick, as restoring
+the same directory resumes the gap.
+
+Admit the existing tracker command with the configured endpoint and graph,
+using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
+reads are `show ITEM`, `list --deferred --limit 0` (all active children)
+and `epic status --eligible-only`. Writes are `close ITEM --reason TEXT`
+and `comments add ITEM TEXT`. Require a successful result for that graph
+with no stderr diagnostics.
+
+### Observation and recovery
+
+The first tick records a local UTC starting point per origin, graph and
+repository in a hidden `*.cursor` file. It imports no historical merges.
+Subsequent ticks scan closed pulls by descending update time, including a
+two-minute overlap bounded by that starting point. The actual merge time
+must be after enrollment and no later than tick start. Each scan requests
+at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
+repository. Allow for these calls in the tick timeout and API budget.
+A failed, inconsistent or incomplete scan keeps its previous cursor and
+logs `unresolved merge scan`. Existing deliveries and open PRs still run.
+Investigate repeated warnings, especially gaps exceeding the page or
+detail bounds. Resolve the read error or raise the detail budget (up to
+100) where applicable. A gap beyond the page bound needs manual review.
+Deleting a cursor would discard coverage of the gap.
+
+The tick verifies closed and merged detail, head and merge commits, trusted
+author and matching head and base repositories. It skips drafts, held PRs,
+unreadable labels and excluded authors or branches. Distinct item references
+come from the branch and first 20,000 body characters only. A title alone
+cannot close an item. The tick atomically publishes private (0600) JSON
+deliveries before advancing the cursor, then drains them before listing
+open PRs. Existing authenticated deliveries must include head and base
+repository names and a complete labels array.
+
+Held or blocked items and parents with active children stay open. Epics
+also need tracker eligibility. An acceptance or after line, or explicit
+post-merge proof, gets a comment. The close reason or comment records the
+PR, head and merge commit.
+
+Successful processing removes the delivery. Keep the receipts directory
+across restarts to suppress redelivery even if an item is reopened.
+An unresolved delivery stays in the inbox and logs to stderr while other
+items continue. A pending receipt means the write outcome needs review.
+Check the item's history against the receipt before marking it complete
+by removing the pending suffix. Only remove the receipt for replay after
+confirming no write occurred and resolving any refusal.

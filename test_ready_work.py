@@ -45,9 +45,15 @@ def config(tmp_path):
     return ["--config", str(path)]
 
 
-def test_one_read(config, capsys):
+PHASE = (b"sd read-stream: phase_span side=client category=ready "
+         b"connect_ms=0 connect_to_reply_ms=12 observed_ms=13 failed=false\n")
+FRESHNESS = b"sd: push read source tx 42, local tx 41, freshness bound <= 100 ms\n"
+
+
+@pytest.mark.parametrize("stderr", [b"", PHASE, FRESHNESS, PHASE + b"\n" + FRESHNESS])
+def test_one_read(config, capsys, stderr):
     with patch("ready_work.subprocess.run", return_value=subprocess.CompletedProcess(
-            [], 0, json.dumps([ROW, dict(ROW, revision=4)]), "")) as run:
+            [], 0, json.dumps([ROW, dict(ROW, revision=4)]), stderr)) as run:
         assert rw.main(config) == 0
     run.assert_called_once_with(["wrapper", "sd", "--quipu", "server", "--graph", "graph", "ready", "--json"],
                                 capture_output=True, timeout=60, check=True)
@@ -56,11 +62,14 @@ def test_one_read(config, capsys):
 
 @pytest.mark.parametrize("result", [
     subprocess.TimeoutExpired("sd", 60), subprocess.CalledProcessError(1, "sd"),
-    subprocess.CompletedProcess([], 0, json.dumps([ROW]), "partial"),
-    subprocess.CompletedProcess([], 0, "[", ""),
-    subprocess.CompletedProcess([], 0, json.dumps({"items": [ROW], "partial": True}), ""),
-    subprocess.CompletedProcess([], 0, json.dumps([ROW, {}]), ""),
-    subprocess.CompletedProcess([], 0, json.dumps([ROW, dict(ROW, revision=True)]), ""),
+    subprocess.CompletedProcess([], 0, json.dumps([ROW]), PHASE + b"partial\n" + FRESHNESS),
+    subprocess.CompletedProcess([], 0, json.dumps([ROW]), PHASE.replace(b"false", b"true")),
+    subprocess.CompletedProcess([], 0, json.dumps([ROW]), PHASE.replace(b"ready", b"list")),
+    subprocess.CompletedProcess([], 0, json.dumps([ROW]), FRESHNESS.rstrip() + b" partial"),
+    subprocess.CompletedProcess([], 0, "[", b""),
+    subprocess.CompletedProcess([], 0, json.dumps({"items": [ROW], "partial": True}), b""),
+    subprocess.CompletedProcess([], 0, json.dumps([ROW, {}]), b""),
+    subprocess.CompletedProcess([], 0, json.dumps([ROW, dict(ROW, revision=True)]), b""),
 ])
 def test_unknown_is_atomic(config, capsys, result):
     with patch("ready_work.subprocess.run", side_effect=[result]):
