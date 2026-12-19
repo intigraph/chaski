@@ -1055,7 +1055,29 @@ def _forgejo_get(cfg: Config, path: str):
         raise RuntimeError(f"Forgejo read failed ({type(exc).__name__}); no events") from None
 
 
-def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
+class IncompleteInventory(RuntimeError):
+    """A bounded Forgejo list could not be reconciled."""
+
+
+def _unique_rows(rows, key):
+    seen = {}
+    for row in rows:
+        value = row.get(key)
+        if value is None and key == "id":
+            # Never collapse distinct verdicts by text when IDs are absent.
+            yield row
+            continue
+        if type(value) is not int or value < 1:
+            raise ValueError(f"invalid Forgejo {key}")
+        if value in seen:
+            if key != "number" and seen[value] != row:
+                raise IncompleteInventory(f"conflicting Forgejo {key} {value}")
+            continue
+        seen[value] = row
+        yield row
+
+
+def _forgejo_pages(cfg: Config, path: str, get, *, key="id") -> list[dict]:
     """Bounded pagination, including an empty terminal page. A cap is UNKNOWN."""
     rows = []
     sep = "&" if "?" in path else "?"
@@ -1064,9 +1086,9 @@ def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
         if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
             raise ValueError("Forgejo list unreadable")
         if not batch:
-            return rows
+            return list(_unique_rows(rows, key))
         rows.extend(batch)
-    raise RuntimeError("Forgejo pagination bound reached; no events")
+    raise IncompleteInventory("Forgejo pagination bound reached")
 
 
 def _rest_labels(p: dict) -> list[str] | None:
@@ -1078,7 +1100,7 @@ def _rest_labels(p: dict) -> list[str] | None:
     return [lb["name"] for lb in labels]
 
 
-def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> list[dict]:
+def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tick: int | None = None) -> list[dict]:
     """Normalize Forgejo REST PRs to the shared judge's input contract.
 
     Forgejo has no GitHub authorAssociation: only explicit trusted/verdict
@@ -1091,13 +1113,22 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
     out = []
     for repo in cfg.repos:
         root = f"repos/{repo}"
-        pulls = _forgejo_pages(cfg, root + "/pulls?state=open&sort=recentupdate", get)
-        if len(pulls) > cfg.max_prs_per_repo:
-            print(f"pr-lifecycle: {repo}: open PR limit reached (truncated)", file=sys.stderr)
-        for listed in pulls[:cfg.max_prs_per_repo]:
+        try:
+            pulls = _forgejo_pages(cfg, root + "/pulls?state=open&sort=oldest", get, key="number")
+        except IncompleteInventory as exc:
+            print(f"pr-lifecycle: {repo}: {exc}", file=sys.stderr)
+            continue
+        if not pulls:
+            continue
+        # Rotate the detail budget over the complete inventory on the two-minute schedule.
+        pulls.sort(key=lambda row: row["number"])
+        limit = cfg.max_prs_per_repo
+        if tick is None:
+            tick = int(dt.datetime.now(dt.timezone.utc).timestamp()) // 120
+        windows = (len(pulls) + limit - 1) // limit
+        start = (tick % windows) * limit
+        for listed in pulls[start:start + limit]:
             number = listed["number"]
-            if type(number) is not int or number < 1:
-                raise ValueError("invalid Forgejo PR number")
             path = f"{root}/pulls/{number}"
             p = get(cfg, path)
             head = p["head"]["sha"]
@@ -1118,13 +1149,18 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
             if cfg.stale_drafts and normalized["draft"]:
                 commit = get(cfg, f"{root}/git/commits/{head}")
                 normalized["last_commit_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date")
-            reviews = _forgejo_pages(cfg, path + "/reviews", get)
-            # Issue comments support since/before only. Page parameters repeat
-            # the entire thread, so read it once under the response size cap.
-            comments = get(cfg, f"{root}/issues/{number}/comments")
-            if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
-                raise ValueError("Forgejo comments unreadable")
-            statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
+            try:
+                reviews = _forgejo_pages(cfg, path + "/reviews", get)
+                # Issue comments support since/before only. Page parameters repeat
+                # the entire thread, so read it once under the response size cap.
+                comments = get(cfg, f"{root}/issues/{number}/comments")
+                if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
+                    raise ValueError("Forgejo comments unreadable")
+                statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
+                comments = list(_unique_rows(comments, "id"))
+            except IncompleteInventory as exc:
+                print(f"pr-lifecycle: {repo}#{number}: {exc}", file=sys.stderr)
+                continue
             # API status IDs are monotonic. Collapse reruns before judging.
             statuses.sort(key=lambda c: c["id"])
             normalized.update(
