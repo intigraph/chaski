@@ -1148,7 +1148,8 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
 
 
 POST_MERGE = re.compile(
-    r"^\s*(?:[-*#]+\s*)?(?:acceptance(?: criteria)?|after|post[- ]merge)\s*:"
+    r"^\s*(?:[-*#]+\s*)?(?:acceptance(?: criteria)?|after|post[- ]merge|deploy(?:ment)?|watch)\s*:"
+    r"|^\s*(?:proof|done)\s*:[^\n]*\b(?:watch|deploy(?:ment)?|receipt)\b"
     r"|\b(?:after (?:the )?merge|post[- ]merge|natural receipt|watch for|deploy(?:ment)? required)\b",
     re.I | re.M,
 )
@@ -1206,29 +1207,39 @@ def merge_action(cfg: Config, item: str, evidence: str):
     return ("close", item, "--reason", evidence)
 
 
+def apply_merge(cfg: Config, receipts: Path, item: str, key: str, evidence: str):
+    done = receipts / key
+    pending = done.with_suffix(".pending")
+    if done.exists():
+        return
+    if pending.exists():
+        raise RuntimeError("merge receipt requires reconciliation")
+    action = merge_action(cfg, item, evidence)
+    with pending.open("x") as stream:
+        stream.write(f"{item} {evidence}\n")
+    if not done.exists() and action:
+        tracker(cfg, *action)
+    pending.replace(done)
+
+
 def drain_merges(cfg: Config):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
     receipts = inbox / "receipts"
     receipts.mkdir(exist_ok=True)
+    errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
     for path in sorted(inbox.glob("*.json")):
         try:
+            complete = True
             for item, key, evidence in merge_targets(cfg, json.loads(path.read_bytes())):
-                done = receipts / key
-                pending = done.with_suffix(".pending")
-                if done.exists():
-                    continue
-                if pending.exists():
-                    raise RuntimeError("merge receipt requires reconciliation")
-                action = merge_action(cfg, item, evidence)
-                with pending.open("x") as stream:
-                    stream.write(f"{item} {evidence}\n")
-                if not done.exists() and action:
-                    tracker(cfg, *action)
-                pending.replace(done)
-            path.rename(receipts / path.name)
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
-                subprocess.TimeoutExpired) as exc:
+                try:
+                    apply_merge(cfg, receipts, item, key, evidence)
+                except errors as exc:
+                    complete = False
+                    print(f"pr-lifecycle: unresolved merge {path.name} {item}: {type(exc).__name__}", file=sys.stderr)
+            if complete:
+                path.unlink()
+        except errors as exc:
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
 
 

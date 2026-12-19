@@ -580,3 +580,31 @@ paces the jobs, and the rest wait in its queue. Backlog actions do not count
 against the hourly tick cap. Raise `max_prs_per_repo` in the forge configs
 for a backlog run so the census covers every open PR; a truncated list is
 reported on stderr.
+
+## Close tracked work on merge
+
+To enable tracker writes, set `merge_inbox` to an existing absolute directory
+alongside `quipu_url`, `graph` and the optional `sd` command in the adapter
+configuration. Use a separate persistent directory per forge and graph.
+Without this setting, and in fixture mode, the adapter makes no tracker writes.
+
+The webhook receiver must authenticate the delivery and verify its forge
+and repository before atomically placing the GitHub or Forgejo pull request
+payload in the directory as a unique `*.json` file. Restrict writes to the
+receiver and lifecycle service. Anyone who can add files can authorize
+tracker changes. The adapter does not expose an HTTP endpoint.
+
+Each tick drains the inbox before listing open PRs. Only closed, merged PRs
+from configured repos and trusted authors qualify. All distinct configured
+item references in the branch, title and first 20,000 body characters count.
+The close reason records the PR, head and merge commit. An acceptance or
+after line, or explicit post-merge proof, gets a comment instead. Epics
+must appear in the tracker's eligible-only list.
+
+Successful processing removes the delivery. Keep the receipts directory
+across restarts to suppress redelivery even if an item is reopened.
+An unresolved delivery stays in the inbox and logs to stderr while other
+items continue. A pending receipt means the write outcome needs review.
+Check the item's history against the receipt before marking it complete
+by removing the pending suffix. Only remove the receipt for replay after
+confirming no write occurred and resolving any refusal.

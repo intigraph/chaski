@@ -1495,13 +1495,14 @@ def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
         calls.append(args[0])
         if args[0] == "show":
             return [{"id": args[1], "status": "open", "issue_type": "task", "description": "Acceptance: watch"}]
-        raise RuntimeError("lost reply")
+        if args[2] == "demo-aa.2":
+            raise RuntimeError("lost reply")
 
     monkeypatch.setattr(pl, "tracker", uncertain)
     (tmp_path / "event.json").write_text(json.dumps(merged_event()))
     pl.drain_merges(cfg)
     pl.drain_merges(cfg)
-    assert calls == ["show", "comments"]
+    assert calls == ["show", "comments"] * 3
     assert "unresolved merge" in capsys.readouterr().err
 
 
@@ -1513,3 +1514,10 @@ def test_merge_requires_trusted_author_and_proven_merge():
     assert len(list(pl.merge_targets(cfg, event))) == 3
     event["pull_request"]["merged"] = False
     assert not list(pl.merge_targets(cfg, event))
+
+
+@pytest.mark.parametrize("proof", ["Acceptance: receipt", "AFTER: check", "Proof: deploy and watch", "natural receipt"])
+def test_post_merge_proof_prevents_close(proof, monkeypatch):
+    row = {"id": "demo-aa", "status": "open", "issue_type": "task", "description": proof}
+    monkeypatch.setattr(pl, "tracker", lambda *args: [row])
+    assert pl.merge_action(CFG, row["id"], H2)[:3] == ("comments", "add", row["id"])
