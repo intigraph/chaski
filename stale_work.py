@@ -16,7 +16,7 @@ from chaski import parse_emitters
 from chaski_version import add_version_argument
 from external_event import MAX_BYTES
 from pr_lifecycle import REPO_RE, SHA_RE
-from ready_work import ITEM_RE
+from ready_work import EXCLUDED, ITEM_RE
 from stale_blocker import timestamp
 
 EXPIRES = "https://quipu.dev/ontology/expiresAt"
@@ -81,6 +81,26 @@ def owner(cfg, row):
     return cfg["leads"][lane]
 
 
+HOLD_LABELS = EXCLUDED | {"desk", "needs-stiwi", "operator-hold"}
+
+
+def recruitable(cfg, row):
+    """Require fresh, explicit clearance even when the source is trusted."""
+    if cfg.get("recruit_enabled") is not True or row["kind"] == "label":
+        return False
+    if row.get("held") is not False or row.get("operator_hold") is not False:
+        return False
+    if any(row.get(key, False) is not False for key in ("hold", "item_hold", "pr_hold", "blocked")):
+        return False
+    if row.get("held_by") is not None:
+        return False
+    labels = row.get("labels")
+    return isinstance(labels, list) and all(
+        isinstance(label, str) and label.strip() and label.partition(":")[0].strip().casefold() not in HOLD_LABELS
+        for label in labels
+    )
+
+
 def plan(cfg, source, now):
     row = source["current"]
     if source["complete"] is not True or not re.fullmatch(r"\S{1,1024}", row["subject"]):
@@ -131,6 +151,8 @@ def plan(cfg, source, now):
         elif route == "brief":
             action["audience"] = "operator" if tier == 3 else "lead"
         else:
+            if not recruitable(cfg, row):
+                continue
             if type(row["trusted"]) is not bool:
                 raise ValueError("unknown trust")
             if not row["trusted"]:
@@ -147,8 +169,6 @@ def plan(cfg, source, now):
                     action["branch"] = row["branch"]
                 else:
                     action["pr"] = row["pr"]
-                    if row["kind"] == "label":
-                        action["label"] = row["label"]
         actions.append((route, action))
     return receipt, actions
 

@@ -1,4 +1,5 @@
 stale_work:
+  recruit_enabled: false
   hours: [24, 72, 168, 336]
   leads: {product: product-lead, ops: ops-lead}
   escalation: coordinator

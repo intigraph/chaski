@@ -34,7 +34,7 @@ def conn(tmp_path):
 def row():
     return dict(kind="pr", subject="urn:test:pr:42", repo="example/service", pr=42, state="open",
                 forge="github", draft=True, last_activity=START.isoformat(), labels=[],
-                head="a" * 40, trusted=True)
+                head="a" * 40, trusted=True, held=False, operator_hold=False)
 
 
 def lapse(row, hours, tx=1):
@@ -49,6 +49,7 @@ def events(conn):
 
 @pytest.mark.parametrize("forge,draft", [("github", True), ("forgejo", False)])
 def test_progression_and_replay(conn, cfg, row, forge, draft, tmp_path):
+    cfg["stale_work"]["recruit_enabled"] = True
     row.update(forge=forge, draft=draft)
     result = sw.receive(conn, cfg, dict(type="activity", complete=True, current=row), START)
     assert not events(conn)
@@ -118,6 +119,7 @@ def test_late_delivery_only_current_tier(conn, cfg, row):
 
 
 def test_untrusted_never_recruits(conn, cfg, row):
+    cfg["stale_work"]["recruit_enabled"] = True
     row["trusted"] = False
     assert sw.receive(conn, cfg, lapse(row, 24), at(24))["expires_at"] == at(72).isoformat()
     assert not events(conn)
@@ -139,6 +141,7 @@ def test_unknown(conn, tmp_path, monkeypatch, capsys, raw):
 
 
 def test_lost_receipt_across_tiers(conn, cfg, row):
+    cfg["stale_work"]["recruit_enabled"] = True
     source = lapse(row, 24)
     receipt = sw.receive(conn, cfg, source, at(24))
     assert sw.receive(conn, cfg, source, at(337)) == receipt
@@ -159,3 +162,69 @@ def test_incomplete_current_fails_closed(conn, cfg, row, field, value):
     with pytest.raises(ValueError):
         sw.receive(conn, cfg, lapse(row, 72), at(72))
     assert not events(conn)
+
+
+@pytest.mark.parametrize("flags", [
+    dict(held=True), dict(operator_hold=True), dict(hold=True), dict(item_hold=True),
+    dict(pr_hold=True), dict(held_by="owner"), dict(labels=["hold"]), dict(labels=[" Hold:review "]),
+    dict(labels=["blocked"]), dict(labels=["desk"]), dict(labels=["needs-stiwi"]),
+    dict(kind="label", label="hold", applied=True, labeled_at=START.isoformat()),
+    dict(kind="label", label="blocked", applied=True, labeled_at=START.isoformat()),
+    dict(held=None), dict(operator_hold="false"), dict(held=0), dict(labels=None), dict(labels=[None]),
+])
+def test_hold_veto(conn, cfg, row, flags):
+    cfg["stale_work"]["recruit_enabled"] = True
+    row.update(flags)
+    assert sw.receive(conn, cfg, lapse(row, 24), at(24))["expires_at"] == at(72).isoformat()
+    assert not events(conn)
+
+
+@pytest.mark.parametrize("field", ["held", "operator_hold", "labels"])
+def test_missing_clearance(conn, cfg, row, field):
+    cfg["stale_work"]["recruit_enabled"] = True
+    del row[field]
+    sw.receive(conn, cfg, lapse(row, 24), at(24))
+    assert not events(conn)
+
+
+@pytest.mark.parametrize("kind", ["item", "branch"])
+@pytest.mark.parametrize("held", [True, False])
+def test_non_pr_clearance(conn, cfg, row, kind, held):
+    cfg["stale_work"]["recruit_enabled"] = True
+    row.update(kind=kind, held=held, item="task-1", status="in_progress", updated_at=START.isoformat(),
+               branch="topic", deleted=False, merged=False, has_open_pr=False)
+    sw.receive(conn, cfg, lapse(row, 24), at(24))
+    assert [e["event"] for e in events(conn)] == ([] if held else ["stale.recruit"])
+
+
+@pytest.mark.parametrize("enabled", [False, None, "true", 1])
+def test_alert_only(conn, cfg, row, enabled):
+    if enabled is None:
+        del cfg["stale_work"]["recruit_enabled"]
+    else:
+        cfg["stale_work"]["recruit_enabled"] = enabled
+    sw.receive(conn, cfg, lapse(row, 24), at(24))
+    sw.receive(conn, cfg, lapse(row, 72, 2), at(72))
+    alert, = events(conn)
+    assert alert["event"] == "stale.alert" and alert["recipient"] == "product-lead"
+
+
+@pytest.mark.parametrize("age,tier,following", [(72, 72, 168), (100, 72, 168), (180, 168, 336), (350, 336, None)])
+@pytest.mark.parametrize("kind", ["pr", "label", "item"])
+def test_delayed_hold_routes(conn, cfg, row, age, tier, following, kind):
+    cfg["stale_work"]["recruit_enabled"] = True
+    row.update(kind=kind, operator_hold=True, labels=["lane:ops"], label="hold", applied=True,
+               labeled_at=START.isoformat(), item="task-1", status="in_progress", updated_at=START.isoformat())
+    source = lapse(row, 24)
+    before = json.dumps(source)
+    receipt = sw.receive(conn, cfg, source, at(age))
+    assert receipt["expires_at"] == (at(following).isoformat() if following else None)
+    assert sw.receive(conn, cfg, source, at(360)) == receipt
+    assert json.dumps(source) == before
+    records = events(conn)
+    assert [(e["event"], e["action"].get("recipient"), e["action"].get("audience")) for e in records] == {
+        72: [("stale.alert", "ops-lead", None)],
+        168: [("stale.alert", "coordinator", None), ("stale.brief", None, "lead")],
+        336: [("stale.brief", None, "operator")],
+    }[tier]
+    assert all(e["action"]["tier_hours"] == tier for e in records)
