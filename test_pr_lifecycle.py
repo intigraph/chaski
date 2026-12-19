@@ -1442,8 +1442,9 @@ def merged_event():
     repo = {"full_name": "example/project"}
     return {"action": "closed", "repository": repo, "pull_request": {
         "state": "closed", "merged": True, "number": 12, "merge_commit_sha": H2,
-        "base": {"repo": repo}, "head": {"ref": "fix/demo-aa.2", "sha": H1},
-        "user": {"login": "dev"}, "title": "Finish demo-bb", "body": "demo-cc and demo-aa.2"}}
+        "base": {"repo": repo}, "head": {"ref": "fix/demo-aa.2", "sha": H1, "repo": repo},
+        "labels": [],
+        "user": {"login": "dev"}, "title": "Finish demo-dd", "body": "demo-bb demo-cc and demo-aa.2"}}
 
 
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
@@ -1462,6 +1463,7 @@ merge_inbox: {inbox}
 """)
     monkeypatch.setattr(pl, "list_open", lambda cfg: [])
     monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: [])
     writes = []
 
     def run(cmd, **kwargs):
@@ -1472,6 +1474,8 @@ merge_inbox: {inbox}
         if args[0] == "show":
             data = [{"id": args[1], "status": "open", "issue_type": "epic" if args[1] == "demo-cc" else "task",
                      "description": "After: verify deployment" if args[1] == "demo-bb" else ""}]
+        elif args[0] == "list":
+            assert args == ["list", "--deferred", "--limit", "0"]
         elif args[0] == "epic":
             assert args == ["epic", "status", "--eligible-only"]
         else:
@@ -1521,3 +1525,58 @@ def test_post_merge_proof_prevents_close(proof, monkeypatch):
     row = {"id": "demo-aa", "status": "open", "issue_type": "task", "description": proof}
     monkeypatch.setattr(pl, "tracker", lambda *args: [row])
     assert pl.merge_action(CFG, row["id"], H2)[:3] == ("comments", "add", row["id"])
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_observe_between_ticks(tmp_path, monkeypatch, forge):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    forge=forge, merge_inbox=str(tmp_path))
+    pr = merged_event()["pull_request"]
+    pr.update(merged_at=(NOW + dt.timedelta(seconds=5)).isoformat(), updated_at=NOW.isoformat())
+    paths = []
+    partial = True
+
+    def read(config, path):
+        assert config.forge == forge
+        paths.append(path)
+        if path.endswith("/12"):
+            return pr
+        if path.endswith("page=1"):
+            assert "state=closed" in path
+            return [pr, dict(pr, number=11, merged_at=(NOW - dt.timedelta(days=1)).isoformat())]
+        if partial:
+            raise RuntimeError("partial")
+        return []
+
+    monkeypatch.setattr(pl, "_merge_get", read)
+    pl.observe_merges(cfg, NOW)
+    assert not paths
+    cursor, = tmp_path.glob("*.cursor")
+    baseline = cursor.read_bytes()
+    pl.observe_merges(cfg, NOW + dt.timedelta(minutes=5))
+    assert cursor.read_bytes() == baseline and not list(tmp_path.glob("*.json"))
+    partial = False
+    pl.observe_merges(cfg, NOW + dt.timedelta(hours=1))
+    delivery, = tmp_path.glob("*.json")
+    assert delivery.stat().st_mode & 0o777 == 0o600
+    assert json.loads(delivery.read_bytes())["pull_request"] == pr
+    assert cursor.read_bytes() != baseline
+    assert paths.count("repos/example/project/pulls/12") == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"labels": [{"name": "hold"}]}, {"labels": None}, {"user": {"login": "stranger"}},
+    {"head": {"ref": "demo-aa", "sha": H1, "repo": {"full_name": "other/fork"}}},
+    {"head": {"ref": "fix", "sha": H1, "repo": {"full_name": "example/project"}}, "body": ""},
+])
+def test_merge_binding(change):
+    event = merged_event()
+    event["pull_request"].update(change)
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"})
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_merge_open_child(monkeypatch):
+    row = {"id": "demo-aa", "status": "open", "issue_type": "task", "description": ""}
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: [row] if cmd == "show" else [{"id": "demo-aa.1"}])
+    assert pl.merge_action(CFG, row["id"], H2) is None

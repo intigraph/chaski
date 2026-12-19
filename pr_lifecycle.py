@@ -75,6 +75,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import urllib.parse
 from dataclasses import dataclass, field
@@ -1147,6 +1148,107 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
     return out
 
 
+def _merge_get(cfg: Config, path: str):
+    if cfg.forge == "forgejo":
+        if not os.environ.get(cfg.forgejo_token_env, "").strip():
+            raise RuntimeError("merge observation requires Forgejo authentication")
+        return _forgejo_get(cfg, path)
+    result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
+                            capture_output=True, timeout=cfg.timeout_s, check=False)
+    if result.returncode or len(result.stdout) > 4_000_000:
+        raise RuntimeError("GitHub merge read failed")
+    return json.loads(result.stdout)
+
+
+def _publish_json(path: Path, value: dict):
+    # Temporary files must never match the delivery glob.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(json.dumps(value).encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime):
+    root = f"repos/{repo}/pulls"
+    sort = "sort=updated&direction=desc&per_page=50" if cfg.forge == "github" else "sort=recentupdate&limit=50"
+    previous = None
+    details = 0
+    seen = set()
+    for page in range(1, 12):
+        rows = _merge_get(cfg, f"{root}?state=closed&{sort}&page={page}")
+        if not isinstance(rows, list) or len(rows) > 50:
+            raise ValueError("invalid closed PR page")
+        if not rows:
+            return
+        for row in rows:
+            updated = timestamp(row["updated_at"])
+            number = row["number"]
+            if (type(number) is not int or number < 1 or number in seen
+                    or (previous and updated > previous) or row["state"] != "closed"):
+                raise ValueError("unstable closed PR inventory")
+            previous = updated
+            seen.add(number)
+            if updated < since:
+                continue
+            if row["merged_at"] is None:
+                continue
+            merged = timestamp(row["merged_at"])
+            if not since <= merged <= until:
+                continue
+            details += 1
+            if details > cfg.max_prs_per_repo:
+                raise RuntimeError("merge detail bound reached")
+            pr = _merge_get(cfg, f"{root}/{number}")
+            if (pr["number"] != number or pr["merged"] is not True or pr["state"] != "closed"
+                    or timestamp(pr["merged_at"]) != merged or pr["base"]["repo"]["full_name"] != repo
+                    or pr["head"]["sha"] != row["head"]["sha"] or _forgejo_labels(pr) is None):
+                raise ValueError("inconsistent merge detail")
+            yield {"action": "closed", "repository": {"full_name": repo}, "pull_request": pr}
+        if previous < since:
+            return
+    raise RuntimeError("closed PR page bound reached")
+
+
+def observe_merges(cfg: Config, now: dt.datetime):
+    """Commit each repository watermark only after a complete scan and durable delivery."""
+    inbox = Path(cfg.merge_inbox)
+    for repo in cfg.repos:
+        source = [cfg.forge, cfg.forgejo_url if cfg.forge == "forgejo" else "github.com", cfg.graph, repo]
+        key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
+        cursor = inbox / f".{key}.cursor"
+        try:
+            if not cursor.exists():
+                _publish_json(cursor, {"start": now.isoformat(), "through": now.isoformat()})
+                continue
+            state = json.loads(cursor.read_bytes())
+            start, through = timestamp(state["start"]), timestamp(state["through"])
+            if not start <= through <= now:
+                raise ValueError("invalid merge cursor")
+            since = max(start, through - dt.timedelta(minutes=2))
+            deliveries = []
+            for event in _recent_merges(cfg, repo, since, now):
+                if list(merge_targets(cfg, event)):
+                    number = event["pull_request"]["number"]
+                    deliveries.append((inbox / f"{key}-{number}.json", event))
+            for path, event in deliveries:
+                if not path.exists():
+                    _publish_json(path, event)
+            _publish_json(cursor, {"start": start.isoformat(), "through": now.isoformat()})
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
+                subprocess.TimeoutExpired) as exc:
+            print(f"pr-lifecycle: unresolved merge scan {repo}: {type(exc).__name__}", file=sys.stderr)
+
+
 POST_MERGE = re.compile(
     r"^\s*(?:[-*#]+\s*)?(?:acceptance(?: criteria)?|after|post[- ]merge|deploy(?:ment)?|watch)\s*:"
     r"|^\s*(?:proof|done)\s*:[^\n]*\b(?:watch|deploy(?:ment)?|receipt)\b"
@@ -1172,7 +1274,11 @@ def merge_targets(cfg: Config, event: dict):
                      "author_is_bot": author.get("type", "").lower() == "bot",
                      "author_association": pr.get("author_association") if cfg.forge == "github" else None}):
         return
-    refs = "\n".join((branch, pr["title"], (pr.get("body") or "")[:20000]))
+    labels = _forgejo_labels(pr)
+    if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
+            or (pr["head"].get("repo") or {}).get("full_name") != repo):
+        return
+    refs = "\n".join((branch, (pr.get("body") or "")[:20000]))
     for item in dict.fromkeys(cfg.item_re.findall(refs)):
         key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
@@ -1196,6 +1302,10 @@ def merge_action(cfg: Config, item: str, evidence: str):
     row = rows[0]
     if row["status"] not in ("open", "in_progress", "in_review"):
         return None
+    if (row.get("blocker_kind") or row.get("open_blockers") or row.get("defer_until")
+            or row.get("hold") or row.get("held") or row.get("open_children")
+            or held(cfg, row)):
+        return None
     if row["issue_type"] == "epic":
         eligible = tracker(cfg, "epic", "status", "--eligible-only")
         if not isinstance(eligible, list) or not any(e.get("id") == item for e in eligible):
@@ -1204,6 +1314,11 @@ def merge_action(cfg: Config, item: str, evidence: str):
         return None
     if POST_MERGE.search("\n".join((row["description"] or "", row.get("notes") or ""))):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
+    active = tracker(cfg, "list", "--deferred", "--limit", "0")
+    if not isinstance(active, list):
+        raise ValueError("unknown child status")
+    if any(child.get("parent") == item or child["id"].startswith(item + ".") for child in active):
+        return None
     return ("close", item, "--reason", evidence)
 
 
@@ -1253,6 +1368,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         inventory = None
         if cfg.merge_inbox and not args.fixture:
+            observe_merges(cfg, dt.datetime.now(dt.timezone.utc))
             drain_merges(cfg)
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
