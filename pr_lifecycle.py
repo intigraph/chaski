@@ -1222,9 +1222,25 @@ def apply_merge(cfg: Config, receipts: Path, item: str, key: str, evidence: str)
     pending.replace(done)
 
 
+def check_merge_route(cfg: Config, *, required: bool):
+    """Bind provisioned inboxes to one forge and tracker graph."""
+    route = Path(cfg.merge_inbox) / ".merge-route"
+    if route.is_symlink():
+        raise ValueError("invalid merge route")
+    try:
+        binding = route.read_text()
+    except FileNotFoundError:
+        if required:
+            raise
+        return  # Existing manually supplied inboxes have no route file.
+    if binding != f"{cfg.forge}\n{cfg.graph}\n":
+        raise ValueError("merge route mismatch")
+
+
 def drain_merges(cfg: Config):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
+    check_merge_route(cfg, required=False)
     receipts = inbox / "receipts"
     receipts.mkdir(exist_ok=True)
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)

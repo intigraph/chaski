@@ -47,6 +47,7 @@ chaski-source-epoch-migrate = "source_epoch_migration:main"
 
 [tool.setuptools]
 py-modules = [
+    "merge_webhook",
     "adapter_process", "adapter_stderr", "chaski_version", "chaski_prime", "chaski_prime_state", "chaski_primer",
     "alertmanager_sink", "async_scheduled_sink", "camayoc_command_sink", "change_frames", "change_stream", "chaski", "command_sink",
     "consumer_lease", "deadline_heap", "definition_governance", "runtime_definitions", "demo", "emitter", "external_event", "failure_family_adapter",
