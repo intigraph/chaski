@@ -47,7 +47,7 @@ quipu_url: http://quipu.svc
 gh: [gh]
 timeout_s: 60
 sd: [sd]
-# Optional authenticated pull request webhook inbox (see docs/pr-lifecycle.md).
+# Optional persistent directory for merge polling and tracker writes (see docs/pr-lifecycle.md).
 # merge_inbox: /var/lib/chaski/merge-events
 graph: https://seeds.example/project/demo
 focus_epics: [demo-launch, demo-tools]

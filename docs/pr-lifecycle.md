@@ -583,23 +583,80 @@ reported on stderr.
 
 ## Close tracked work on merge
 
-To enable tracker writes, set `merge_inbox` to an existing absolute directory
-alongside `quipu_url`, `graph` and the optional `sd` command in the adapter
-configuration. Use a separate persistent directory per forge and graph.
-Without this setting, and in fixture mode, the adapter makes no tracker writes.
+### Deployment admission contract
 
-The webhook receiver must authenticate the delivery and verify its forge
-and repository before atomically placing the GitHub or Forgejo pull request
-payload in the directory as a unique `*.json` file. Restrict writes to the
-receiver and lifecycle service. Anyone who can add files can authorize
-tracker changes. The adapter does not expose an HTTP endpoint.
+Use the existing lifecycle tick and its existing service identity. Set the
+following keys in each forge's adapter YAML. Substitute the actual repository
+allowlist, project graph, endpoint, command paths and trusted logins.
 
-Each tick drains the inbox before listing open PRs. Only closed, merged PRs
-from configured repos and trusted authors qualify. All distinct configured
-item references in the branch, title and first 20,000 body characters count.
-The close reason records the PR, head and merge commit. An acceptance or
-after line, or explicit post-merge proof, gets a comment instead. Epics
-must appear in the tracker's eligible-only list.
+```yaml
+forge: github
+repos: [example/project]
+gh: [gh]
+quipu_url: https://tracker.example
+graph: https://tracker.example/project/demo
+sd: [sd]
+merge_inbox: /var/lib/chaski/merges/github/demo
+item_prefixes: [demo]
+trusted_logins: [maintainer]
+hold_labels: [hold]
+max_prs_per_repo: 30
+timeout_s: 60
+```
+
+For Forgejo set `forge: forgejo`, `forgejo_url: https://git.example`,
+`forgejo_token_env: FORGEJO_TOKEN` and a **different** directory such as
+`/var/lib/chaski/merges/forgejo/demo`. Supply the read token in the named
+environment variable. Only explicit trusted or verdict logins qualify there.
+GitHub uses the runner's authenticated `gh api --hostname github.com`
+and also honors `trusted_associations`. Admit read access to the configured
+repositories' closed pull lists and individual pulls on that origin.
+Forgejo uses the existing non-redirecting client under `/api/v1`.
+
+Provision one persistent, absolute, service-owned directory (0700) per
+forge and graph. Grant the service read/write access including under any
+filesystem sandbox. Serialize ticks and keep clocks synchronized. Protect
+the directory as tracker write authority. No webhook, new service or second
+flag is needed. Removing `merge_inbox` disables both polling and draining.
+Fixture mode skips both. Keep state when disabling the tick, as restoring
+the same directory resumes the gap.
+
+Admit the existing tracker command with the configured endpoint and graph,
+using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
+reads are `show ITEM`, `list --deferred --limit 0` (all active children)
+and `epic status --eligible-only`. Writes are `close ITEM --reason TEXT`
+and `comments add ITEM TEXT`. Require a successful result for that graph
+with no stderr diagnostics.
+
+### Observation and recovery
+
+The first tick records a local UTC starting point per origin, graph and
+repository in a hidden `*.cursor` file. It imports no historical merges.
+Subsequent ticks scan closed pulls by descending update time, including a
+two-minute overlap bounded by that starting point. The actual merge time
+must be after enrollment and no later than tick start. Each scan requests
+at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
+repository. Allow for these calls in the tick timeout and API budget.
+A failed, inconsistent or incomplete scan keeps its previous cursor and
+logs `unresolved merge scan`. Existing deliveries and open PRs still run.
+Investigate repeated warnings, especially gaps exceeding the page or
+detail bounds. Resolve the read error or raise the detail budget (up to
+100) where applicable. A gap beyond the page bound needs manual review.
+Deleting a cursor would discard coverage of the gap.
+
+The tick verifies closed and merged detail, head and merge commits, trusted
+author and matching head and base repositories. It skips drafts, held PRs,
+unreadable labels and excluded authors or branches. Distinct item references
+come from the branch and first 20,000 body characters only. A title alone
+cannot close an item. The tick atomically publishes private (0600) JSON
+deliveries before advancing the cursor, then drains them before listing
+open PRs. Existing authenticated deliveries must include head and base
+repository names and a complete labels array.
+
+Held or blocked items and parents with active children stay open. Epics
+also need tracker eligibility. An acceptance or after line, or explicit
+post-merge proof, gets a comment. The close reason or comment records the
+PR, head and merge commit.
 
 Successful processing removes the delivery. Keep the receipts directory
 across restarts to suppress redelivery even if an item is reopened.
