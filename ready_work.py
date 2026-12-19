@@ -30,6 +30,7 @@ class Config:
     focus_epics: tuple[str, ...]
     sd: tuple[str, ...] = ("sd",)
     timeout_s: int = 60
+    stopped_crew_command: tuple[str, ...] = ()
 
 
 def load_config(path: Path | str) -> Config:
@@ -51,7 +52,25 @@ def load_config(path: Path | str) -> Config:
     timeout = doc.get("timeout_s", 60)
     if type(timeout) is not int or not 1 <= timeout <= 600:
         raise ValueError("timeout_s must be an integer 1..600")
-    return Config(quipu, graph, tuple(epics), tuple(sd), timeout)
+    command = doc.get("stopped_crew_command", [])
+    if not isinstance(command, list) or not all(isinstance(s, str) and s.strip() for s in command):
+        raise ValueError("stopped_crew_command must be an argv list")
+    return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command))
+
+
+def read_stopped(cfg: Config) -> frozenset[str]:
+    """Only positive local evidence can release an assigned item."""
+    try:
+        result = subprocess.run(cfg.stopped_crew_command, capture_output=True, timeout=min(10, cfg.timeout_s),
+                                check=True)
+        names = json.loads(result.stdout)
+        if result.stderr or not isinstance(names, list) or not all(
+                isinstance(name, str) and name and name == name.strip() for name in names):
+            raise ValueError("invalid stopped roster")
+        return frozenset(names)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ready-work: {type(exc).__name__}: skipping assigned items", file=sys.stderr)
+        return frozenset()
 
 
 def read_ready(cfg: Config) -> list[dict]:
@@ -66,7 +85,8 @@ def event_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
-def records(cfg: Config, rows: list[dict], now: dt.datetime) -> list[dict]:
+def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
+            stopped_crew: frozenset[str] = frozenset()) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
     if not isinstance(rows, list):
         raise ValueError("expected a ready list")
@@ -94,7 +114,15 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime) -> list[dict]:
         if any(s.strip().lower().split(":")[0] in EXCLUDED for s in labels):
             continue
         repos = [s.split(":", 1)[1] for s in labels if s.startswith(("repo:", "project:"))]
-        repo = repos[0] if len(repos) == 1 and REPO_RE.fullmatch(repos[0]) else None
+        if len(repos) != 1 or not REPO_RE.fullmatch(repos[0]):
+            continue
+        repo = repos[0]
+        assignee = row.get("assignee")
+        if assignee is not None and not isinstance(assignee, str):
+            continue
+        owner = (assignee or "").strip()
+        if owner and owner not in stopped_crew:
+            continue
         eid = event_id(item, revision)
         action = {"event_id": eid, "item": item, "revision": revision, "repo": repo, "pr": None,
                   "job": "task", "reason": "ready-work", "observed_at": observed}
@@ -113,7 +141,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)
-        out = records(cfg, rows, dt.datetime.now(dt.UTC))
+        stopped = frozenset()
+        if (not args.fixture and cfg.stopped_crew_command and isinstance(rows, list)
+                and any(isinstance(row, dict) and row.get("assignee") for row in rows)):
+            stopped = read_stopped(cfg)
+        out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"ready-work: {type(exc).__name__}: ready snapshot unavailable", file=sys.stderr)
         return 1

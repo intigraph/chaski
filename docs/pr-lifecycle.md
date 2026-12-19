@@ -391,7 +391,25 @@ to replay a JSON list offline.
 
 An open item qualifies by dotted epic prefix or exact parent. Holds, blockers,
 parked work and decision labels suppress it. A single valid `repo:owner/name`
-or `project:owner/name` supplies the repository. Otherwise it is null.
+or `project:owner/name` is required. Missing, invalid or ambiguous routes
+produce no event.
+
+Unassigned items pass the ownership check. Assigned items require a fresh
+list of stopped local owners. Configure the optional `stopped_crew_command`
+as an argv list in the ready-work config. For example, on the drain host
+with the same registry and socket access, use
+
+```yaml
+stopped_crew_command: [/path/to/drain/python, /path/to/scripts/stopped_crew.py, /path/to/fleet/root]
+```
+
+The helper runs in the drain's Python environment and returns a JSON array
+of names. It checks both pane IDs and session names in one local snapshot.
+The emitter calls it at most once per run with a ten-second timeout or
+`timeout_s`, whichever is shorter. Missing configuration, failed reads,
+diagnostics and offline fixtures leave assigned items ineligible.
+Keep the drain's independent checks enabled to catch changes after emission.
+
 The example emitter uses `--emitter` to wrap each action in a READY verdict
 keyed by item and revision. Its sink projects the action to JSONL.
 Repeated reads yield the same event ID for the same item revision, even

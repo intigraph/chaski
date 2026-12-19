@@ -35,7 +35,19 @@ def test_no_fire(changes):
                                          (["repo:a/b", "project:c/d"], None)])
 def test_parent_and_repo(labels, repo):
     row = dict(ROW, id="demo-other", parent="demo-one", labels=labels)
-    assert rw.records(CFG, [row], NOW)[0]["action"]["repo"] == repo
+    assert [r["action"]["repo"] for r in rw.records(CFG, [row], NOW)] == ([] if repo is None else [repo])
+
+
+@pytest.mark.parametrize("owner", ["live", "unknown", False, [], 1])
+def test_assigned_requires_positive_evidence(owner):
+    assert rw.records(CFG, [dict(ROW, assignee=owner)], NOW, stopped_crew=frozenset({"offline"})) == []
+
+
+def test_owner_change_without_revision_change():
+    row = dict(ROW, assignee=" offline ")
+    assert rw.records(CFG, [row], NOW) == []
+    event, = rw.records(CFG, [row, row], NOW, stopped_crew=frozenset({"offline"}))
+    assert event == rw.records(CFG, [dict(ROW, assignee=None)], NOW)[0]
 
 
 @pytest.fixture
@@ -75,3 +87,39 @@ def test_unknown_is_atomic(config, capsys, result):
     with patch("ready_work.subprocess.run", side_effect=[result]):
         assert rw.main(config) != 0
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("response,expected", [
+    (subprocess.CompletedProcess([], 0, '["offline"]', b""), [3, 5]),
+    (subprocess.CompletedProcess([], 0, '["offline", null]', b""), [3]),
+    (subprocess.CompletedProcess([], 0, '["offline"]', b"partial"), [3]),
+    (subprocess.TimeoutExpired("snapshot", 10), [3]),
+])
+def test_single_crew_read(config, capsys, response, expected):
+    with open(config[1], "a") as stream:
+        stream.write("stopped_crew_command: [snapshot, local]\n")
+    rows = [ROW, dict(ROW, revision=4, assignee="live"), dict(ROW, revision=5, assignee="offline"),
+            dict(ROW, revision=6, labels=[])]
+    ready = subprocess.CompletedProcess([], 0, json.dumps(rows), b"")
+    with patch("ready_work.subprocess.run", side_effect=[ready, response]) as run:
+        assert rw.main([*config, "--emitter"]) == 0
+    assert run.call_count == 2
+    run.assert_called_with(("snapshot", "local"), capture_output=True, timeout=10, check=True)
+    assert [r["action"]["revision"] for r in json.loads(capsys.readouterr().out)] == expected
+
+
+def test_stopped_names_match_session_and_pane():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from scripts.stopped_crew import stopped_names
+
+    cards = [SimpleNamespace(name=name, pane=pane) for name, pane in
+             [("one", "%1"), ("two", "session"), ("three", None), ("four", "%4")]]
+    panes = Mock()
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "%1\tsession\n", "")) as run:
+        assert stopped_names(cards, panes) == ["three", "four"]
+        run.assert_called_once()
+        run.return_value.stdout = "incomplete"
+        with pytest.raises(ValueError):
+            stopped_names(cards, panes)
