@@ -1355,14 +1355,31 @@ def apply_merge(cfg: Config, receipts: Path, item: str, key: str, evidence: str)
     pending.replace(done)
 
 
+def check_merge_route(cfg: Config, *, required: bool):
+    """Bind provisioned inboxes to one forge and tracker graph."""
+    route = Path(cfg.merge_inbox) / ".merge-route"
+    if route.is_symlink():
+        raise ValueError("invalid merge route")
+    try:
+        binding = route.read_text()
+    except FileNotFoundError:
+        if required:
+            raise
+        return  # Existing manually supplied inboxes have no route file.
+    if binding != f"{cfg.forge}\n{cfg.graph}\n":
+        raise ValueError("merge route mismatch")
+
+
 def drain_merges(cfg: Config):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
+    deliveries = sorted(inbox.glob("*.json"))
+    check_merge_route(cfg, required=any(p.name.startswith("webhook-") for p in deliveries))
     receipts = inbox / "receipts"
     receipts.mkdir(mode=0o700, exist_ok=True)
     _sync_dir(inbox)
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
-    for path in sorted(inbox.glob("*.json")):
+    for path in deliveries:
         try:
             complete = True
             for item, key, evidence in merge_targets(cfg, json.loads(path.read_bytes())):

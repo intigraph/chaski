@@ -148,6 +148,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |
 | github_work | --config deliver or lane status --repo --json or lane release --request --outcome |
 | pr_lifecycle / main_red | --config --fixture (PR or head rows respectively) |
+| merge_webhook | --forge (github or forgejo), --config (lifecycle configuration) and --secret-file (path to the webhook secret) are required. Read the raw request body from stdin. See the [webhook setup](../pr-lifecycle.md#provision-the-optional-merge-webhook-command) for signature headers and inbox requirements. |
 | ready_work | --config --fixture (ready rows) --emitter |
 | stale_blocker | --config --emitter |
 | stale_work | --config --state |
