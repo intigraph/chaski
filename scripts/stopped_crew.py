@@ -1,5 +1,6 @@
 """Read stopped local owners in the drain's environment, using its registry and socket."""
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,55 @@ def stopped_names(cards, panes):
     return [card.name for card in cards if not card.pane or card.pane not in live]
 
 
+def report_verdicts(root, rows):
+    """Use the drain's report history and predicate, excluding unrelated gates."""
+    from shantytown import ephemeral as eph, ephemeral_archive as archive, recruit
+
+    items = {row["id"] for row in rows}
+
+    def relevant(rec):
+        return rec["job"] == "task" and rec["item"] in items
+
+    def unreadable(reason):
+        raise ValueError(reason)
+
+    # records() skips unreadable files. Check coverage against the ledger
+    # inventory, including archived files missing from the lookup index.
+    index = archive.index_rows(root)
+    expected = {name for name, rec in index.items() if relevant(rec)}
+    for _, filename in eph.ledger_entries(eph.ledger_dir(root), on_error=unreadable):
+        if filename and filename.startswith(eph.PREFIX) and filename.endswith(".json"):
+            name = filename[:-5]
+            if name not in index:
+                expected.add(name)
+    records = eph.records(root, include_archive=True, where=relevant)
+    if expected.difference(rec["name"] for rec in records):
+        raise ValueError("incomplete job history")
+
+    invalid = set()
+    for rec in records:
+        if not relevant(rec):
+            continue
+        ended = rec.get("ended_at")
+        if rec["state"] == eph.DONE:
+            if (type(ended) not in (float, int) or not math.isfinite(ended)
+                    or not isinstance(rec.get("result"), dict) or not rec["result"].get("verdict")):
+                invalid.add(rec["item"])
+        elif rec["state"] not in (eph.LAUNCHING, eph.LIVE, eph.ENDING):
+            invalid.add(rec["item"])
+    done, blocked = recruit._latest_reports(records)
+    state = recruit.State(done=frozenset(done), blocked_reports=blocked,
+                          pr_heads={row["repo"]: [] for row in rows})
+    verdicts = []
+    for row in rows:
+        reason = recruit.skip_reason(row, state)
+        if row["id"] in invalid:
+            verdicts.append("unknown")
+        else:
+            verdicts.append(reason or "clear")
+    return verdicts
+
+
 def main(root):
     from shantytown.files import FilesRegistry
     from shantytown.tmux import Tmux, declared_socket
@@ -29,4 +79,7 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    if sys.argv[2:] == ["--reports"]:
+        print(json.dumps(report_verdicts(Path(sys.argv[1]), json.load(sys.stdin))))
+    else:
+        main(Path(sys.argv[1]))
