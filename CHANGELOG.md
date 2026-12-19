@@ -1,5 +1,64 @@
 # Changelog
 
+## [0.22.0](https://github.com/intigraph/chaski/compare/v0.21.1...v0.22.0) (2026-12-19)
+
+
+### Features
+
+* **adapters:** opt-in triage hints for overdue unacknowledged alerts ([#166](https://github.com/intigraph/chaski/issues/166)) ([7a91e11](https://github.com/intigraph/chaski/commit/7a91e11fdc1c827a473a427d0225cc4dd67c9735))
+* **changes:** add an init-only mode that creates an absent change inbox at the head ([#171](https://github.com/intigraph/chaski/issues/171)) ([78a97e1](https://github.com/intigraph/chaski/commit/78a97e19416d2754212541f142bed0f53c397bb7))
+* **config:** verify linked graph firing transactions and document cutover ([#190](https://github.com/intigraph/chaski/issues/190)) ([7e32dca](https://github.com/intigraph/chaski/commit/7e32dcaddda911d982e71fc1bd47049f2ca841de))
+* **github:** deliver the issue inbox through Alertmanager ([#162](https://github.com/intigraph/chaski/issues/162)) ([d2eeab3](https://github.com/intigraph/chaski/commit/d2eeab3e6141f1846d51be52da46b31f2e2c89d9))
+* **governance:** present replay evidence before acknowledging a definition ([#186](https://github.com/intigraph/chaski/issues/186)) ([2655942](https://github.com/intigraph/chaski/commit/2655942d09984ff81cf2a2f246bcfe2f3a142c9e))
+* **lifecycle:** close tracked work on verified pull request merges ([5aa797e](https://github.com/intigraph/chaski/commit/5aa797eaa5811794a313df0bc1560dd1cca803c6))
+* **lifecycle:** isolate merge receipts and document tracker closure ([2052b51](https://github.com/intigraph/chaski/commit/2052b5193464a05dde7be88ad999424b15496270))
+* **lifecycle:** isolate merge receipts and document tracker closure ([4a16d6e](https://github.com/intigraph/chaski/commit/4a16d6ea543b838000cc3a1802c4840adf7fbf20))
+* **lifecycle:** observe recent merges on both forges before draining receipts ([#197](https://github.com/intigraph/chaski/issues/197)) ([398db3f](https://github.com/intigraph/chaski/commit/398db3fcb6b32439f5d81e14601d2eac6fa0320f))
+* **pr-lifecycle:** give every open PR one next action through a state backstop ([#167](https://github.com/intigraph/chaski/issues/167)) ([95b2868](https://github.com/intigraph/chaski/commit/95b28685a440ff1ba88821cf3162dd2ccf24377d))
+* **pr-lifecycle:** offer a bounded finisher task for stale drafts ([#180](https://github.com/intigraph/chaski/issues/180)) ([9cf61e3](https://github.com/intigraph/chaski/commit/9cf61e372b1865740c03b7847dd867cba4822178))
+* **pr-lifecycle:** recruit the pr-risk merge lane for completely green Forgejo heads ([#173](https://github.com/intigraph/chaski/issues/173)) ([aed75ab](https://github.com/intigraph/chaski/commit/aed75ab14fded30e6862f2c2fcef7c78ae64883e))
+* **pr-lifecycle:** route repeated change requests and comments to the owning lead ([#184](https://github.com/intigraph/chaski/issues/184)) ([40389e4](https://github.com/intigraph/chaski/commit/40389e4a6dd8298f6fca384df920767d961bfabe))
+* **reactions:** recruit a revert job on verified default-branch CI red ([#169](https://github.com/intigraph/chaski/issues/169)) ([cf6bc5b](https://github.com/intigraph/chaski/commit/cf6bc5b0d7f9f9839d951c994bbaf408416e0d6c))
+* **reactor:** preserve stale work decisions across retries and isolate paging routes ([#198](https://github.com/intigraph/chaski/issues/198)) ([dfca095](https://github.com/intigraph/chaski/commit/dfca0956379f317bb252946e00e41ea9d3d1394b))
+* **sinks:** call a declared Camayoc command with bound event fields ([c9eeace](https://github.com/intigraph/chaski/commit/c9eeace5b4300021158da69baee5b3e75e80e37e))
+* **sinks:** call a declared Camayoc command with bound event fields ([#174](https://github.com/intigraph/chaski/issues/174)) ([abd215e](https://github.com/intigraph/chaski/commit/abd215e49010abcfbeef85b9fca9fedfe78f684c))
+* **stale-work:** produce forge observations and conditional expiry facts ([#199](https://github.com/intigraph/chaski/issues/199)) ([1428789](https://github.com/intigraph/chaski/commit/14287892e1bdbd4a0499baec85a1bd3f82c5c92f))
+
+
+### Bug Fixes
+
+* **budget:** defer feed only for the oldest floor turn and bound the floor share exactly ([#182](https://github.com/intigraph/chaski/issues/182)) ([d88363e](https://github.com/intigraph/chaski/commit/d88363e78324285509a1b9f410e35bf330d2df29))
+* **budget:** keep an admission floor for change emitters while reconcile drains ([#181](https://github.com/intigraph/chaski/issues/181)) ([6e09b60](https://github.com/intigraph/chaski/commit/6e09b60ba1b0fa4faf2af7ed1266c2268212ab27))
+* **config:** anonymize deployment details and validate the register in CI ([#179](https://github.com/intigraph/chaski/issues/179)) ([4513e4f](https://github.com/intigraph/chaski/commit/4513e4f537d2d4d3b0023fdf3371d3eb80d75636))
+* **emitters:** suspend one emitter whose --describe fails instead of exiting ([#177](https://github.com/intigraph/chaski/issues/177)) ([9c7ca8f](https://github.com/intigraph/chaski/commit/9c7ca8f8618a4b9ad46a7361811c697bdbe984d6))
+* **github-routes:** bound and attribute Quipu reads, back off on UNKNOWN ([0567876](https://github.com/intigraph/chaski/commit/0567876a21869086be643fbb36f5cba089e29378))
+* **github-routes:** bound and attribute Quipu reads, back off on UNKNOWN ([558a0d4](https://github.com/intigraph/chaski/commit/558a0d43da8b26331e3bcfcdd8267cf57deb5a81))
+* **github:** per-issue items prefer the opening on a timestamp tie ([#164](https://github.com/intigraph/chaski/issues/164)) ([103784b](https://github.com/intigraph/chaski/commit/103784bfae46096da6c0fcd60a6a2a1be4278e61))
+* **github:** scope routing lookups and narrow red-check snapshots ([87a0e0b](https://github.com/intigraph/chaski/commit/87a0e0bc701e83a35b4b5d6f9c74b1ade1ad6891))
+* **github:** scope routing lookups and narrow red-check snapshots ([3832474](https://github.com/intigraph/chaski/commit/38324748df604e0ee5a56dcfecf0299b7f4fbcec))
+* **knowledge:** refresh the installation reference source witness ([#172](https://github.com/intigraph/chaski/issues/172)) ([c90c174](https://github.com/intigraph/chaski/commit/c90c174ad089d7c9608008459f743898a15c0809))
+* **lifecycle:** rotate bounded Forgejo reads and reconcile repeated rows ([#203](https://github.com/intigraph/chaski/issues/203)) ([77e39f8](https://github.com/intigraph/chaski/commit/77e39f827ced11c4b3be3f15d79f0bebcc2fe03f))
+* **pr-lifecycle:** a failing required status recruits a fix even when a same-name check passed ([#165](https://github.com/intigraph/chaski/issues/165)) ([b7b128e](https://github.com/intigraph/chaski/commit/b7b128ecdf2b8306096c2af85886a275768d805c))
+* **pr-lifecycle:** recheck inactivity before dispatching unbound triage ([#192](https://github.com/intigraph/chaski/issues/192)) ([5506b63](https://github.com/intigraph/chaski/commit/5506b631385ba652d1c1302049bf3b5e60140c3c))
+* **pr-lifecycle:** refuse backstop dispatch on incomplete evidence ([#168](https://github.com/intigraph/chaski/issues/168)) ([271cc59](https://github.com/intigraph/chaski/commit/271cc597ecff44cd703e36be2d39d5770f9c7355))
+* read Forgejo issue comments once per PR (aegis-fh6.21) ([#176](https://github.com/intigraph/chaski/issues/176)) ([cd7de3d](https://github.com/intigraph/chaski/commit/cd7de3d14c1da72ea77615a9005790f39d5d7d26))
+* **ready-work:** accept successful sd timing and freshness diagnostics ([#196](https://github.com/intigraph/chaski/issues/196)) ([c061868](https://github.com/intigraph/chaski/commit/c06186889cad778423b88f931b4f744d7c3f2284))
+* **ready-work:** filter reported tasks with the drain predicate ([c5cd4c2](https://github.com/intigraph/chaski/commit/c5cd4c20cbcf00d2b94d78c22d44daf6cc9bc820))
+* **ready-work:** isolate incomplete report history by item ([c426daa](https://github.com/intigraph/chaski/commit/c426daa2e7916520d44828ce9c514bb14cfc987b))
+* **ready-work:** isolate incomplete report history by item ([d23ef82](https://github.com/intigraph/chaski/commit/d23ef822d0359af12917517be0136bedf6e591ce))
+* **ready-work:** require a repository and evidence of a stopped owner for assigned tasks ([7cb5609](https://github.com/intigraph/chaski/commit/7cb5609666dd0cbcf78d70423c318fa338a5c310))
+* **ready-work:** require a repository and evidence of a stopped owner for assigned tasks ([8e78be6](https://github.com/intigraph/chaski/commit/8e78be64d5eaaaebf69cb12803fddd902d97b0f4))
+* **reconcile:** leave time for refill and queued drain work ([#185](https://github.com/intigraph/chaski/issues/185)) ([1aaa406](https://github.com/intigraph/chaski/commit/1aaa406d8ef69c0f88c2fdea1403eba6e0e8cbf8))
+* **sinks:** pin cy at configuration load and deduplicate by event identity ([2ae34c8](https://github.com/intigraph/chaski/commit/2ae34c8159aef23d3148982dc96a9737c7cf0383))
+* **sinks:** pin cy at configuration load and deduplicate by event identity ([84f82ef](https://github.com/intigraph/chaski/commit/84f82ef0296c701af546bc9be18da19a37763265))
+* **stale-blocker:** exclude icebox items before emitting recruitment events ([#183](https://github.com/intigraph/chaski/issues/183)) ([e3eeef2](https://github.com/intigraph/chaski/commit/e3eeef2abc845ef36b8a63dafb0679bf32a2bffc))
+
+
+### Documentation
+
+* **config:** verify option coverage and clarify host state ownership ([#178](https://github.com/intigraph/chaski/issues/178)) ([661ed51](https://github.com/intigraph/chaski/commit/661ed51d0afaa7ed256b8ef76212d991ea51e55d))
+* **github-routes:** register Quipu timeout and operation options ([c82c74d](https://github.com/intigraph/chaski/commit/c82c74d6de7ce7d74c178e4c86cfb2b5c4e9bb90))
+
 ## [0.21.1](https://github.com/intigraph/chaski/compare/v0.21.0...v0.21.1) (2026-12-13)
 
 
