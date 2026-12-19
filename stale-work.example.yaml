@@ -9,7 +9,7 @@ emitters:
     label: stale-recruit
     trigger: external
     baseline_emits: true
-    schedule: 1m
+    schedule: PT1M
     owner: automation
     event: stale.recruit
     sink:
