@@ -7,8 +7,8 @@ The four increasing positive hour thresholds select these routes in order.
 
 | Example age | Delivery |
 | --- | --- |
-| 24h | A trusted finish-or-close candidate for capped admission |
-| 72h | Alertmanager with the lane lead as keeper |
+| 24h | Optional finish-or-close candidate for capped admission |
+| 72h | Alertmanager to the owning lane lead only |
 | 168h | Alertmanager with the escalation keeper, plus a lead brief line |
 | 336h | Operator brief line only |
 
@@ -31,7 +31,7 @@ On activity, send a complete, current observation. For example
   "kind":"pr","subject":"urn:example:pr:42","forge":"github",
   "repo":"example/service","pr":42,"state":"open","draft":true,
   "last_activity":"2026-01-01T00:00:00Z","labels":["lane:product"],
-  "trusted":false}}
+  "trusted":false,"held":false,"operator_hold":false}}
 ```
 
 Replace the subject's ROOT `https://quipu.dev/ontology/expiresAt` fact with
@@ -63,11 +63,40 @@ deadline only if the current fact still matches if_fact_tx and the observed
 object is unchanged. Acknowledge the push after that conditional replacement
 or confirmed supersession. Retry on UNKNOWN (nonzero exit) or lost receipt.
 
+## Hold and activation contract
+
+Start with `stale_work.recruit_enabled: false` as in the example. Only
+boolean true enables candidate creation. Missing or malformed settings
+leave recruitment off. The first lapse still advances to the owner deadline
+without a job. This switch leaves alerts and briefs enabled and does not
+cancel previously queued work. Keep downstream admission disabled during
+alert-only operation.
+
+Before opting in, verify that each fresh snapshot supplies all of the following.
+
+* `held: false` confirms that the subject and any linked PR or item are clear
+  under current policy, including custom hold labels and active rulings.
+* `operator_hold: false` separately confirms operator clearance. Omit either
+  field or send null when its source is unknown. Never default it to false.
+* `labels` is the complete list of nonempty label strings. Hold, held,
+  blocked, parked, decision, desk, needs-stiwi and operator-hold labels
+  veto recruitment even with explicit clearance. Matching ignores case,
+  surrounding whitespace and suffixes after a colon. A non-null `held_by`
+  or any supplied `hold`, `item_hold`, `pr_hold` or `blocked` flag other
+  than boolean false also vetoes recruitment.
+
+Label subjects never recruit. No tier removes a hold. With the example
+thresholds a first delivery at 100h sends only the owner alert, even for
+a held subject. At 180h it sends only the escalation alert and lead brief.
+At 336h or later it sends only the operator brief. Replaying the same fact
+returns the original receipt without adding actions. Verify the Alertmanager
+keeper route reaches only the intended owner before enabling delivery.
+
 ## Deployment boundary
 
 The adapter queues candidates and brief lines. Connect the candidate file
 to the existing recruitment admission step, including live job exclusion,
-per-tick and rolling hour caps and current head and eligibility checks.
+per-tick and rolling hour caps and current head and hold eligibility checks.
 Keep it separate from admitted jobs. Consumers deduplicate by event_id.
 Render the brief's summary for its audience and remove resolved or superseded
 entries using current observations. The deployment owns the subscription,
