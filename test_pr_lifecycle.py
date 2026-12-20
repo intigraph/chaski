@@ -1529,7 +1529,7 @@ merge_inbox: {inbox}
         assert writes == [["close", "demo-aa.2", "--reason", evidence]]
 
 
-@pytest.mark.parametrize("body", ["demo-bb", "x" * 20000 + " demo-bb"])
+@pytest.mark.parametrize("body", ["demo-bb demo-cc demo-dd demo-ee demo-ff", "x" * 20000 + " demo-bb"])
 def test_merge_ambiguous_retained(tmp_path, monkeypatch, capsys, body):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
     event = merged_event()
@@ -1541,6 +1541,49 @@ def test_merge_ambiguous_retained(tmp_path, monkeypatch, capsys, body):
     assert json.loads(delivery.read_text()) == event
     assert "ambiguous" in capsys.readouterr().err
     assert not list((tmp_path / "receipts").iterdir())
+
+
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize("failure", [None, "search", "close"])
+def test_linked_merge_budget(tmp_path, monkeypatch, capsys, count, failure):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    items = ["demo-aa.2", "demo-bb", "demo-cc", "demo-dd", "demo-ee"][:count]
+    event = merged_event()
+    event["pull_request"]["body"] = " ".join(items + items)
+    calls = []
+
+    def track(cfg, cmd, *args):
+        item = args[1] if cmd == "list" else args[0]
+        calls.append((cmd, item))
+        if item == items[-1] and cmd == failure:
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        if cmd != "close":
+            return merge_reads(merge_row(item))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    delivery = tmp_path / "event.json"
+    for _ in range(2):
+        delivery.write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        assert delivery.exists() == bool(failure)
+    expected = [(cmd, item) for item in items for cmd in ("show", "list", "search")]
+    if failure != "search":
+        expected.extend(("close", item) for item in items)
+    assert calls == expected
+    receipts = tmp_path / "receipts"
+    assert len(list(receipts.glob("*.pending"))) == int(failure == "close")
+    if failure == "close":
+        for _, key, _ in list(pl.merge_targets(cfg, event))[:-1]:
+            assert (receipts / key).exists()
+    if failure:
+        assert "unresolved merge" in capsys.readouterr().err
+
+    # A changed delivery for the same merge cannot start a new budget.
+    event["pull_request"]["body"] = "demo-zz"
+    delivery.write_text(json.dumps(event))
+    pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert calls == expected
 
 
 @pytest.mark.parametrize("failure", ["full", "partial", "paging", "timeout", "epic", "exact"])

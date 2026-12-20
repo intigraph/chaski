@@ -1460,20 +1460,28 @@ def _reserve_receipt(path: Path, item: str, evidence: str):
     _sync_dir(path.parent)
 
 
-def apply_merge(cfg: Config, receipts: Path, read_key: str, item: str, key: str, evidence: str):
-    done = receipts / key
-    pending = done.with_suffix(".pending")
-    if done.exists():
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets):
+    remaining = []
+    for item, key, evidence in targets:
+        done = receipts / key
+        if done.exists():
+            continue
+        if done.with_suffix(".pending").exists():
+            raise RuntimeError("merge receipt requires reconciliation")
+        remaining.append((item, done, evidence))
+    if not remaining:
         return
-    if pending.exists():
-        raise RuntimeError("merge receipt requires reconciliation")
-    # Reserve the budget before show, even across crashes or edited PR bodies.
-    _reserve_receipt(receipts / f"{read_key}.read", item, evidence)
-    action = merge_action(cfg, item, evidence)
-    _reserve_receipt(pending, item, evidence)
-    if not done.exists() and action:
-        tracker(cfg, *action)
-    pending.replace(done)
+
+    # Reserve once per merge, even across crashes or edited PR bodies.
+    _reserve_receipt(receipts / f"{read_key}.read", " ".join(row[0] for row in remaining), remaining[0][2])
+    # Finish every bounded lookup before writing anything.
+    actions = [(done, item, evidence, merge_action(cfg, item, evidence)) for item, done, evidence in remaining]
+    for done, item, evidence, action in actions:
+        pending = done.with_suffix(".pending")
+        _reserve_receipt(pending, item, evidence)
+        if not done.exists() and action:
+            tracker(cfg, *action)
+        pending.replace(done)
 
 
 def drain_merges(cfg: Config):
@@ -1489,13 +1497,13 @@ def drain_merges(cfg: Config):
             targets = list(merge_targets(cfg, event))
             if targets:
                 pr = event["pull_request"]
-                if len(targets) != 1 or len(pr.get("body") or "") >= 20000:
+                if len(targets) > 5 or len(pr.get("body") or "") >= 20000:
                     print(f"pr-lifecycle: unresolved merge {path.name}: ambiguous or incomplete references",
                           file=sys.stderr)
                     continue
                 read_key = event_id(event["repository"]["full_name"], pr["number"], pr["head"]["sha"],
                                     f"{cfg.forge}:merged")
-                apply_merge(cfg, receipts, read_key, *targets[0])
+                apply_merge(cfg, receipts, read_key, targets)
             path.unlink()
         except errors as exc:
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)

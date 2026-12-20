@@ -660,7 +660,8 @@ using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
 reads are `show ITEM`, `list --id ITEM --deferred --limit 1` for the reverse
 edge count, and `search ITEM --full --deferred --limit 100` for implicit
 dotted descendants. Remote search requires a ready substring index. Each
-merge uses at most two exact reads (budget ten) and one indexed search.
+linked item uses at most two exact reads and one indexed search. Across
+five items this uses ten of the 25 allowed exact reads and all five searches.
 A timeout, unavailable index, partial or paged response, or 100 search hits
 even with `has_more=false` leaves the delivery unresolved. The exact list
 must return one matching row. Writes are `close ITEM --reason TEXT`
@@ -686,8 +687,8 @@ Deleting a cursor would discard coverage of the gap.
 The tick verifies closed and merged detail, head and merge commits, trusted
 author and matching head and base repositories. It skips drafts, held PRs,
 unreadable labels and excluded authors or branches. Distinct item references
-come from the branch and body. Only one distinct item qualifies. Multiple
-items or a linked delivery at the 20,000-character body cutoff are logged
+come from the branch and body. One to five distinct items qualify. More than
+five items or a linked delivery at the 20,000-character body cutoff are logged
 and retained before any tracker access. A title alone
 cannot close an item. The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
@@ -698,6 +699,11 @@ Held or blocked items and parents with active children stay open. Epics
 stay unresolved because the bounded reads cannot prove eligibility. An acceptance or after line, or explicit
 post-merge proof, gets a comment. The close reason or comment records the
 PR, head and merge commit.
+
+All linked items must finish their eligibility checks before the first
+write. An incomplete read leaves the whole delivery unresolved. Writes
+have separate receipts, so a later write failure preserves completed
+siblings and leaves the uncertain write pending for reconciliation.
 
 Successful processing removes the delivery. Keep the receipts directory
 across restarts to suppress redelivery even if an item is reopened.
