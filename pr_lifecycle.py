@@ -69,11 +69,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -138,6 +140,7 @@ class Config:
     churn_bot_logins: frozenset[str] = frozenset()
     unbound_hours: int = 48
     unbound_triage: bool = False
+    publication_dir: str | None = None
     merge_inbox: str | None = None
     graph: str | None = None
     sd: tuple[str, ...] = ("sd",)
@@ -185,6 +188,9 @@ def load_config(path: Path | str) -> Config:
         raise ConfigError("unbound_hours must be a positive integer")
     if type(triage) is not bool:
         raise ConfigError("unbound_triage must be true or false")
+    publications = doc.get("publication_dir")
+    if publications is not None and (not isinstance(publications, str) or not Path(publications).is_absolute()):
+        raise ConfigError("publication_dir must be an absolute path")
     drafts = doc.get("stale_drafts", False)
     snapshot = doc.get("draft_jobs")
     if type(drafts) is not bool:
@@ -239,7 +245,8 @@ def load_config(path: Path | str) -> Config:
     if inbox is not None and (not isinstance(inbox, str) or not Path(inbox).is_absolute()
                               or not quipu or not isinstance(graph, str) or not graph.strip()):
         raise ConfigError("merge_inbox requires an absolute directory, quipu_url and graph")
-    return Config(merge_inbox=inbox, graph=graph, sd=command("sd", "sd"), unbound_hours=hours, unbound_triage=triage,
+    return Config(publication_dir=publications, merge_inbox=inbox, graph=graph, sd=command("sd", "sd"),
+                  unbound_hours=hours, unbound_triage=triage,
                   repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
                   churn_bot_logins=frozenset(strings("churn_bot_logins")),
                   repos=tuple(repos), verdict_logins=frozenset(strings("verdict_logins")),
@@ -259,13 +266,82 @@ def event_id(repo: str, pr: int, head: str, job: str) -> str:
     return hashlib.sha256(f"{repo}|{pr}|{head}|{job}".encode()).hexdigest()
 
 
-def seed_item(cfg: Config, pr: dict) -> str | None:
+def explicit_item(cfg: Config, pr: dict) -> str | None:
     """The seed id from the PR title, then branch, then body, or None."""
     for text in (pr.get("title"), pr.get("head_ref"), (pr.get("body") or "")[:20000]):
         m = cfg.item_re.search(text or "")
         if m:
             return m.group(1)
     return None
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate publication field")
+    return fields
+
+
+def _publication(cfg, repo, number, branch, head):
+    """Read only the controller's final record for this exact publication."""
+    if not cfg.publication_dir or cfg.forge != "github":
+        return None
+    match = re.fullmatch(r"wt/(eph-task-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]{1,20})?))", branch)
+    if not match:
+        return None
+    name = match[1]
+    path = Path(cfg.publication_dir) / f"{name}.json"
+    limit = 1024 * 1024
+    try:
+        directory = path.parent.lstat()
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o022:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_size > limit
+                    or info.st_uid != directory.st_uid):
+                return None
+            data = stream.read(limit + 1)
+        if len(data) != info.st_size:
+            return None
+        row = json.loads(data, object_pairs_hook=_unique_fields)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    receipt = row.get("publication")
+    binding = row.get("publication_binding")
+    outcome = row.get("end_publication")
+    item = row.get("item")
+    if (row.get("name") != name or row.get("job") != "task" or row.get("state") != "done"
+            or row.get("forge") != cfg.forge or row.get("repo") != repo or row.get("publication_refusal")
+            or not isinstance(item, str) or not cfg.item_re.fullmatch(item)
+            or not all(isinstance(r, dict) and type(r.get("pr")) is int and r["pr"] == number
+                       for r in (row, receipt, binding, outcome))
+            or any(r.get("head") != head for r in (receipt, binding, outcome))
+            or any(r.get("branch") != branch or r.get("repo") != repo for r in (receipt, binding))
+            or receipt.get("verified") is not True or receipt.get("final") is not True
+            or outcome.get("state") != "published" or outcome.get("final") is not True):
+        return None
+    return item
+
+
+def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
+    """Explicit references win. A job branch only selects a private receipt."""
+    item = explicit_item(cfg, pr)
+    if item or not cfg.publication_dir or cfg.forge != "github":
+        return item
+    repo, number = pr.get("repo"), pr.get("number")
+    head, branch = pr.get("head_ref_oid"), pr.get("head_ref")
+    if (repo not in cfg.repos or type(number) is not int or number < 1
+            or not isinstance(head, str) or not SHA_RE.fullmatch(head) or pr.get("head", head) != head
+            or not isinstance(branch, str) or pr.get("cross_repository") is not False
+            or skipped(cfg, {**pr, "draft": False})):
+        return None
+    if lookup is None:
+        return _publication(cfg, repo, number, branch, head)
+    return lookup(repo, number, branch, head)
 
 
 def trusted(cfg: Config, login: str | None, association: str | None) -> bool:
@@ -599,9 +675,8 @@ class DraftJobs:
                 raise ValueError("unknown job state or target")
         return jobs
 
-    def admit(self, cfg: Config, pr: dict, now: dt.datetime, eid: str) -> bool:
+    def admit(self, cfg: Config, pr: dict, now: dt.datetime, eid: str, item: str | None) -> bool:
         key = pr["repo"], pr["number"]
-        item = seed_item(cfg, pr)
         if not stale_draft(pr, now, author_ended=(*key, pr["head"]) in self.ended,
                            busy=key in self.busy_prs or item in self.busy_items):
             return False
@@ -615,7 +690,7 @@ class DraftJobs:
         return True
 
 
-def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime) -> list[dict]:
+def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime, *, lookup=None) -> list[dict]:
     """Keep inventory observations separate from the projected action stream."""
     rows = []
     if cfg.forge != "github":
@@ -623,7 +698,7 @@ def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime) -> l
     for pr in inventory:
         if (pr.get("state", "OPEN") not in ("OPEN", "open") or pr.get("merged")
                 or pr.get("cross_repository") or release_candidate(cfg, pr)
-                or skipped(cfg, {**pr, "draft": False}) or seed_item(cfg, pr)):
+                or skipped(cfg, {**pr, "draft": False}) or seed_item(cfg, pr, lookup=lookup)):
             continue
         try:
             idle = (now - timestamp(pr.get("updated_at"))).total_seconds()
@@ -640,7 +715,8 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             inventory: list[dict] | None = None) -> list[dict]:
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
-    attention = unbound_attention(cfg, prs if inventory is None else inventory, now)
+    lookup = functools.cache(functools.partial(_publication, cfg))
+    attention = unbound_attention(cfg, prs if inventory is None else inventory, now, lookup=lookup)
     due = {row["item"] for row in attention if row["work_kind"] == "triage"}
     interventions = set()
     drafts = None
@@ -653,7 +729,8 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
         if queued(pr) and not skipped(cfg, pr):
             print(f"pr-lifecycle: {pr['repo']}#{pr['number']}@{str(pr.get('head'))[:8]}: "
                   f"skipped, in merge queue ({queued(pr)})", file=sys.stderr)
-        triage = (cfg.unbound_triage and pr.get("cross_repository") is False
+        item = seed_item(cfg, pr, lookup=lookup)
+        triage = (cfg.unbound_triage and not item and pr.get("cross_repository") is False
                   and f"{pr['repo']}#{pr['number']}:unbound" in due)
         actions = judge(cfg, pr, triage=triage)
         if drafts and pr.get("draft") is True and not held(cfg, pr) and not queued(pr):
@@ -669,10 +746,10 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             event_head = "" if job == "lead" else pr["head"]
             scope = f"@{event_head}" if event_head else ""
             eid = event_id(identity, pr["number"], event_head, kind)
-            if reason == "stale-draft" and not drafts.admit(cfg, pr, now, eid):
+            if reason == "stale-draft" and not drafts.admit(cfg, pr, now, eid, item):
                 continue
             action = {"event_id": eid, "repo": pr["repo"], "pr": pr["number"], "head": pr["head"],
-                      "job": job, "item": seed_item(cfg, pr), "reason": reason, "observed_at": observed}
+                      "job": job, "item": item, "reason": reason, "observed_at": observed}
             if reason == "stale-draft":
                 action["task"] = FINISH_TASK
             if reason == "unbound-triage":
@@ -1033,7 +1110,12 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
             node = ((data.get(f"p{i}") or {}).get("pullRequest")) or None
             if not node:
                 continue  # unreadable PR: unknown, no record
-            if cfg.unbound_triage and not seed_item(cfg, p) and (
+            if (cfg.publication_dir and p.get("head_ref", "").startswith("wt/eph-task-")
+                    and not explicit_item(cfg, p) and (node.get("headRefName") != p["head_ref"]
+                    or node.get("headRefOid") != p.get("head_ref_oid")
+                    or node.get("isCrossRepository") is not p.get("cross_repository"))):
+                continue  # The inventory identity no longer proves the detailed PR.
+            if cfg.unbound_triage and not explicit_item(cfg, p) and (
                     node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]
                     or node.get("updatedAt") != p.get("updated_at")):
                 continue  # Activity between inventory and detail reads invalidates the idle interval.
@@ -1304,6 +1386,8 @@ def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetim
                            head={"sha": pr["head"]["sha"], "ref": pr["head"]["ref"],
                                  "repo": {"full_name": (pr["head"]["repo"] or {}).get("full_name")}},
                            body=(pr["body"] or "")[:20000])
+            if cfg.publication_dir and cfg.item_re.search(pr.get("title") or ""):
+                payload["title_has_item"] = True
             yield {"action": "closed", "repository": {"full_name": repo}, "pull_request": payload}
         if previous < since:
             return
@@ -1370,7 +1454,14 @@ def merge_targets(cfg: Config, event: dict):
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
         return
     refs = "\n".join((branch, (pr.get("body") or "")[:20000]))
-    for item in dict.fromkeys(cfg.item_re.findall(refs)):
+    items = dict.fromkeys(cfg.item_re.findall(refs))
+    # A title alone cannot authorize closure or be displaced by a private item.
+    if (not items and cfg.publication_dir and not pr.get("title_has_item")
+            and not cfg.item_re.search(pr.get("title") or "")):
+        item = _publication(cfg, repo, number, branch, head)
+        if item:
+            items[item] = None
+    for item in items:
         key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
 

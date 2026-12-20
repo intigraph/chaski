@@ -40,10 +40,27 @@ One JSONL line per needed action:
 `item` is the first seed id (`item_prefixes`, default `aegis`) in the PR
 title, then the branch, then the body.
 
+### Private publication records
+
+For GitHub, optionally set `publication_dir` to the absolute path of the
+controller's trusted, read-only task ledger directory. Leave it unset unless
+the reader already has access to records for the configured project. The
+directory and files must share an owner and deny group and other writes.
+Use a separate directory from the merge inbox. Keep the action stream private.
+
+When the title, branch and body have no item, a trusted same-repository
+`wt/eph-task-…` branch selects one `<job>.json` file (at most 1 MiB).
+The completed task must name one valid item. Its verified final `publication`,
+`publication_binding` and published `end_publication` must agree with the
+observed PR identity, including repository, number, branch and full head.
+A new head invalidates the match. Missing, archived, conflicting or unreadable
+records leave the PR unbound. The reader never enumerates jobs or searches
+the board to infer a binding.
+
 ### GitHub PRs without a visible work item
 
 Each tick reports a separate `WAIT` row keyed by `owner/repo#number:unbound`
-for trusted, same-repository PRs without a visible seed ID, including drafts.
+for trusted, same-repository PRs without a visible or privately verified seed ID, including drafts.
 Bot and branch exclusions still apply, and GitHub Actions release candidates
 never appear here. Inspect the emitter's tracked verdicts
 for evidence `unbound-pr` or `unbound-triage-due`. The latter appears after
@@ -699,7 +716,9 @@ unreadable labels and excluded authors or branches. Distinct item references
 come from the branch and body. One to five distinct items qualify. More than
 five items or a linked delivery at the 20,000-character body cutoff are logged
 and retained before any tracker access. A title alone
-cannot close an item. The tick atomically publishes private (0600) JSON
+cannot close an item. When no explicit reference exists, the same optional
+private lookup can supply one merge target under the existing closure rules.
+The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base
 repository names and a complete labels array.
