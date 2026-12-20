@@ -657,8 +657,11 @@ the same directory resumes the gap.
 
 Admit the existing tracker command with the configured endpoint and graph,
 using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
-reads are `show ITEM`, `list --deferred --limit 0` (all active children)
-and `epic status --eligible-only`. Writes are `close ITEM --reason TEXT`
+reads are `show ITEM`, `list --id ITEM --deferred --limit 1` for the reverse
+edge count, and `search ITEM. --full --deferred --limit 100` for implicit
+dotted descendants. Remote search requires a ready substring index. An
+unavailable index or incomplete page leaves the delivery unresolved. Epics
+also require `epic status --eligible-only`. Writes are `close ITEM --reason TEXT`
 and `comments add ITEM TEXT`. Require a successful result for that graph
 with no stderr diagnostics.
 

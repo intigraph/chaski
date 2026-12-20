@@ -1341,34 +1341,122 @@ def tracker(cfg: Config, *args):
     if result.returncode or result.stderr.strip():
         raise RuntimeError(f"tracker {args[0]} failed or returned diagnostics")
     doc = json.loads(result.stdout)
-    if doc["ok"] is not True or doc["graph"] != cfg.graph:
+    op = " ".join(args[:2]) if args[0] in ("comments", "epic") else args[0]
+    write = op in ("close", "comments add")
+    item = args[2] if op == "comments add" else args[1]
+    if (doc["schema"] != "tracker-result/v1" or doc["ok"] is not True or doc["graph"] != cfg.graph
+            or doc["operation"] != op or doc["error"] is not None or doc["exit_code"] != 0
+            or doc["phase"] != ("WRITE" if write else "READ")
+            or doc["mutation_outcome"] != ("COMMITTED" if write else "NOT_APPLICABLE")
+            or doc["tasks"] != ([item] if write or op == "show" else [])
+            or doc.get("partial") or doc.get("truncated")):
         raise RuntimeError("unverified tracker result")
-    return doc["data"]
+    data = doc["data"]
+    if op == "close" and _single_issue(data, item)["status"] != "closed":
+        raise RuntimeError("unverified close")
+    if op == "comments add" and (data["issue_id"] != item or data["text"] != args[3]):
+        raise RuntimeError("unverified comment")
+    return data
+
+
+def _single_issue(rows, item):
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0]["id"] != item:
+        raise ValueError("unverified merge target")
+    return rows[0]
+
+
+def _count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid tracker count")
+    return value
+
+
+def _complete_page(page, limit):
+    rows = page["issues"]
+    if (not isinstance(rows, list) or page["has_more"] is not False or _count(page["offset"]) != 0
+            or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or len(rows) > limit
+            or page.get("partial") or page.get("truncated") or len({r["id"] for r in rows}) != len(rows)):
+        raise ValueError("incomplete tracker page")
+    return rows
+
+
+def _active(row):
+    if not isinstance(row["id"], str) or not row["id"].strip() or row["status"] not in (
+            "open", "hooked", "in_progress", "in_review", "awaiting_acceptance", "blocked", "deferred", "closed"):
+        raise ValueError("unknown tracker issue")
+    return row["status"] != "closed"
+
+
+def _eligible_epic(cfg, item):
+    entries = tracker(cfg, "epic", "status", "--eligible-only")
+    if not isinstance(entries, list):
+        raise ValueError("invalid epic status")
+    eligible = set()
+    for entry in entries:
+        epic = entry["epic"]
+        if (not _active(epic) or epic["issue_type"] != "epic" or epic["id"] in eligible
+                or entry["eligible_for_close"] is not True
+                or _count(entry["total_children"]) != _count(entry["closed_children"])):
+            raise ValueError("inconsistent epic eligibility")
+        eligible.add(epic["id"])
+    return item in eligible
+
+
+def _clear_relations(cfg, row):
+    item = row["id"]
+    deps, dependents = row["dependencies"], row["dependents"]
+    if not isinstance(deps, list) or not isinstance(dependents, list) or _count(row["dependency_count"]) != len(deps):
+        raise ValueError("incomplete dependencies")
+    for edge in deps:
+        if _active(edge) and edge["dependency_type"] == "blocks":
+            return False
+    for edge in dependents:
+        if _active(edge) and edge["dependency_type"] == "parent-child":
+            return False
+
+    # Check reverse-edge coverage against the exact target, including closed dependents.
+    page = tracker(cfg, "list", "--id", item, "--deferred", "--limit", "1")
+    target = _single_issue(_complete_page(page, 1), item)
+    if (_count(target["dependent_count"]) != len(dependents) or target["revision"] != row["revision"]
+            or target["status"] != row["status"]):
+        raise ValueError("inconsistent target snapshot")
+
+    # Imported dotted descendants can lack a parent edge. Full search includes IDs.
+    prefix = item + "."
+    page = tracker(cfg, "search", prefix, "--full", "--deferred", "--limit", "100")
+    _count(page["hidden_closed_count"])
+    for child in _complete_page(page, 100):
+        if not _active(child) or (child["parent"] is not None and not isinstance(child["parent"], str)):
+            raise ValueError("invalid active issue")
+        if child["parent"] == item or child["id"].startswith(prefix):
+            return False
+    return True
 
 
 def merge_action(cfg: Config, item: str, evidence: str):
-    rows = tracker(cfg, "show", item)
-    if not isinstance(rows, list) or len(rows) != 1 or rows[0]["id"] != item:
-        raise ValueError("unverified merge target")
-    row = rows[0]
-    if row["status"] not in ("open", "in_progress", "in_review"):
+    row = _single_issue(tracker(cfg, "show", item), item)
+    if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
         return None
-    if (row.get("blocker_kind") or row.get("open_blockers") or row.get("defer_until")
+    if not isinstance(row["labels"], list) or not all(isinstance(v, str) and v.strip() for v in row["labels"]):
+        raise ValueError("invalid target labels")
+    if (row.get("blocker_kind") or row.get("open_blockers") or row["defer_until"]
             or row.get("hold") or row.get("held") or row.get("open_children")
             or row.get("unreadable_deps") or held(cfg, row)):
         return None
+    for field, key in (("external_blockers", "blockers"), ("gates", "gates")):
+        if row[field]["status"] != "exact" or not isinstance(row[field][key], list):
+            raise ValueError("unknown tracker blockers")
+        if row[field][key]:
+            return None
     if row["issue_type"] == "epic":
-        eligible = tracker(cfg, "epic", "status", "--eligible-only")
-        if not isinstance(eligible, list) or not any(e.get("id") == item for e in eligible):
+        if not _eligible_epic(cfg, item):
             return None
     elif row["issue_type"] not in ("task", "bug", "feature", "chore"):
         return None
-    active = tracker(cfg, "list", "--deferred", "--limit", "0")
-    if not isinstance(active, list):
-        raise ValueError("unknown child status")
-    if any(child.get("parent") == item or child["id"].startswith(item + ".") for child in active):
+    if not _clear_relations(cfg, row):
         return None
-    if POST_MERGE.search("\n".join((row["description"] or "", row.get("notes") or ""))):
+    proof = [row[key] for key in ("description", "notes", "acceptance_criteria")]
+    if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
     return ("close", item, "--reason", evidence)
 
