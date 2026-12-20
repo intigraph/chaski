@@ -1524,7 +1524,9 @@ def merge_reads(row, children=()):
 
 
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
-def test_merge_tick(tmp_path, monkeypatch, forge):
+@pytest.mark.parametrize("read_phase", ["PREPARE", "READ"])
+@pytest.mark.parametrize("proof", [None, "After: verify rollout"])
+def test_merge_tick(tmp_path, monkeypatch, forge, read_phase, proof):
     config = tmp_path / "config.yaml"
     inbox = tmp_path / "events"
     inbox.mkdir()
@@ -1554,7 +1556,7 @@ merge_inbox: {inbox}
         write = op in ("comments", "close")
         if op == "show":
             tasks = [args[1]]
-            data = [merge_row(args[1])]
+            data = [merge_row(args[1], description=proof)]
         elif op == "list":
             assert args == ["list", "--id", args[2], "--deferred", "--limit", "1"]
             data = merge_reads(merge_row(args[2]))["list"]
@@ -1564,15 +1566,16 @@ merge_inbox: {inbox}
         elif op == "close":
             tasks = [args[1]]
             writes.append(args)
-            data = [merge_row(args[1], status="closed")]
+            data = [merge_row(args[1], status="closed", tx=2)]
         else:
             assert args[:2] == ["comments", "add"]
             op = "comments add"
             tasks = [args[2]]
             writes.append(args)
-            data = dict(issue_id=args[2], text=args[3])
+            data = dict(issue_id=args[2], text=args[3], tx=2)
         doc = dict(schema="tracker-result/v1", ok=True, graph=cmd[4], data=data, operation=op, tasks=tasks,
-                   exit_code=0, error=None, phase="WRITE" if write else "READ",
+                   operation_id="a" * 32, recovery=None, reconcile="No automatic retry or store/credential change",
+                   exit_code=0, error=None, phase="WRITE" if write else read_phase,
                    mutation_outcome="COMMITTED" if write else "NOT_APPLICABLE")
         return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc), "")
 
@@ -1583,8 +1586,49 @@ merge_inbox: {inbox}
         assert pl.main(["--config", str(config)]) == 0
         evidence = f"{forge} example/project#12 head {H1} -> merged {H2}"
         assert not delivery.exists()
-        assert calls == ["show", "list", "search", "close"]
-        assert writes == [["close", "demo-aa.2", "--reason", evidence]]
+        expected = (["comments", "add", "demo-aa.2", f"{evidence}. Awaiting post-merge acceptance."]
+                    if proof else ["close", "demo-aa.2", "--reason", evidence])
+        assert calls == ["show", "list", "search", expected[0]]
+        assert writes == [expected]
+
+
+@pytest.mark.parametrize("changes", [
+    {"phase": "WRITE"}, {"phase": "INPUT"}, {"phase": None}, {"ok": False},
+    {"mutation_outcome": "COMMITTED"}, {"graph": "https://other.example"},
+    {"tasks": []}, {"operation": "search"}, {"exit_code": 1}, {"error": {}},
+    {"partial": True}, {"truncated": True},
+    {"phase": "PREPARE", "operation": "close", "mutation_outcome": "COMMITTED"},
+    {"phase": "PREPARE", "operation": "comments add", "mutation_outcome": "COMMITTED"},
+    {"phase": "WRITE", "operation": "close", "mutation_outcome": "UNKNOWN"},
+])
+def test_tracker_rejects_unverified_envelope(monkeypatch, changes):
+    item = "demo-aa"
+    cfg = replace(CFG, graph="https://tracker.example/project")
+    args = ("show", item)
+    data = [merge_row(item)]
+    if changes.get("operation") == "close":
+        args = ("close", item, "--reason", "merged")
+        data = [merge_row(item, status="closed")]
+    elif changes.get("operation") == "comments add":
+        args = ("comments", "add", item, "merged")
+        data = dict(issue_id=item, text="merged")
+    doc = dict(schema="tracker-result/v1", ok=True, graph=cfg.graph, data=data, operation="show",
+               tasks=[item], exit_code=0, error=None, phase="PREPARE", mutation_outcome="NOT_APPLICABLE")
+    doc.update(changes)
+    result = pl.subprocess.CompletedProcess([], 0, json.dumps(doc), "")
+    monkeypatch.setattr(pl.subprocess, "run", lambda *a, **kw: result)
+    with pytest.raises(RuntimeError, match="unverified tracker result"):
+        pl.tracker(cfg, *args)
+
+
+@pytest.mark.parametrize("rc, stderr, error", [
+    (0, "", json.JSONDecodeError), (1, "", RuntimeError), (0, "diagnostic", RuntimeError),
+])
+def test_tracker_rejects_bad_output(monkeypatch, rc, stderr, error):
+    result = pl.subprocess.CompletedProcess([], rc, "{", stderr)
+    monkeypatch.setattr(pl.subprocess, "run", lambda *a, **kw: result)
+    with pytest.raises(error):
+        pl.tracker(CFG, "show", "demo-aa")
 
 
 @pytest.mark.parametrize("body", ["demo-bb demo-cc demo-dd demo-ee demo-ff", "x" * 20000 + " demo-bb"])
