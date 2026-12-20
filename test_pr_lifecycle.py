@@ -1447,6 +1447,24 @@ def merged_event():
         "user": {"login": "dev"}, "title": "Finish demo-dd", "body": "demo-bb demo-cc and demo-aa.2"}}
 
 
+def merge_row(item, **changes):
+    row = dict(id=item, status="open", issue_type="task", revision=1, labels=[], defer_until=None,
+               description=None, notes=None, acceptance_criteria=None, dependencies=[], dependents=[],
+               dependency_count=0, gates=dict(status="exact", gates=[]),
+               external_blockers=dict(status="exact", blockers=[]))
+    return {**row, **changes}
+
+
+def merge_reads(row, children=()):
+    return {
+        "show": [row],
+        "list": dict(issues=[dict(row, dependent_count=len(row["dependents"]))],
+                     total=1, limit=1, offset=0, has_more=False),
+        "search": dict(issues=list(children), total=len(children), limit=100, offset=0,
+                       has_more=False, hidden_closed_count=0),
+    }
+
+
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
 def test_merge_tick(tmp_path, monkeypatch, forge):
     config = tmp_path / "config.yaml"
@@ -1466,29 +1484,60 @@ merge_inbox: {inbox}
     monkeypatch.setattr(pl, "_merge_get", lambda *args: [])
     writes = []
 
+    partial = True
+
     def run(cmd, **kwargs):
         assert cmd[:5] == ["sd", "--quipu", "https://tracker.example", "--graph", "https://tracker.example/project"]
         assert cmd[-1] == "--result-json"
         args = cmd[5:-1]
-        data = []
-        if args[0] == "show":
-            data = [{"id": args[1], "status": "open", "issue_type": "epic" if args[1] == "demo-cc" else "task",
-                     "description": "After: verify deployment" if args[1] == "demo-bb" else ""}]
-        elif args[0] == "list":
-            assert args == ["list", "--deferred", "--limit", "0"]
-        elif args[0] == "epic":
+        op = args[0]
+        tasks = []
+        write = op in ("comments", "close")
+        if op == "show":
+            tasks = [args[1]]
+            data = [merge_row(args[1], issue_type="epic" if args[1] == "demo-cc" else "task",
+                              description="After: verify deployment" if args[1] == "demo-bb" else "")]
+        elif op == "list":
+            assert args == ["list", "--id", args[2], "--deferred", "--limit", "1"]
+            data = merge_reads(merge_row(args[2]))["list"]
+            data["has_more"] = partial and args[2] == "demo-aa.2"
+        elif op == "search":
+            assert args == ["search", args[1], "--full", "--deferred", "--limit", "100"]
+            assert args[1] in ("demo-aa.2.", "demo-bb.")
+            data = merge_reads(merge_row(args[1][:-1]))["search"]
+        elif op == "epic":
             assert args == ["epic", "status", "--eligible-only"]
-        else:
+            op = "epic status"
+            data = []
+        elif op == "close":
+            tasks = [args[1]]
             writes.append(args)
-        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "graph": cmd[4], "data": data}), "")
+            data = [merge_row(args[1], status="closed")]
+        else:
+            assert args[:2] == ["comments", "add"]
+            op = "comments add"
+            tasks = [args[2]]
+            writes.append(args)
+            data = dict(issue_id=args[2], text=args[3])
+        doc = dict(schema="tracker-result/v1", ok=True, graph=cmd[4], data=data, operation=op, tasks=tasks,
+                   exit_code=0, error=None, phase="WRITE" if write else "READ",
+                   mutation_outcome="COMMITTED" if write else "NOT_APPLICABLE")
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc), "")
 
     monkeypatch.setattr(pl.subprocess, "run", run)
-    for i in range(2):
-        (inbox / f"{i}.json").write_text(json.dumps(merged_event()))
+    delivery = inbox / "event.json"
+    delivery.write_text(json.dumps(merged_event()))
+    assert pl.main(["--config", str(config)]) == 0
+    assert delivery.exists() and not list((inbox / "receipts").glob("*.pending"))
+    assert [w[0] for w in writes] == ["comments"]
+    partial = False
+    for _ in range(2):
         assert pl.main(["--config", str(config)]) == 0
         evidence = f"{forge} example/project#12 head {H1} -> merged {H2}"
-        assert writes == [["close", "demo-aa.2", "--reason", evidence],
-                          ["comments", "add", "demo-bb", f"{evidence}. Awaiting post-merge acceptance."]]
+        assert not delivery.exists()
+        assert writes == [["comments", "add", "demo-bb", f"{evidence}. Awaiting post-merge acceptance."],
+                          ["close", "demo-aa.2", "--reason", evidence]]
+        delivery.write_text(json.dumps(merged_event()))
 
 
 def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
@@ -1497,10 +1546,9 @@ def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
 
     def uncertain(cfg, *args):
         calls.append(args[0])
-        if args[0] == "show":
-            return [{"id": args[1], "status": "open", "issue_type": "task", "description": "Acceptance: watch"}]
-        if args[0] == "list":
-            return []
+        if args[0] in ("show", "list", "search"):
+            item = args[2] if args[0] == "list" else args[1]
+            return merge_reads(merge_row(item, description="Acceptance: watch"))[args[0]]
         if args[2] == "demo-aa.2":
             raise RuntimeError("lost reply")
 
@@ -1508,7 +1556,7 @@ def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
     (tmp_path / "event.json").write_text(json.dumps(merged_event()))
     pl.drain_merges(cfg)
     pl.drain_merges(cfg)
-    assert calls == ["show", "list", "comments"] * 3
+    assert calls == ["show", "list", "search", "comments"] * 3
     assert "unresolved merge" in capsys.readouterr().err
 
 
@@ -1524,8 +1572,8 @@ def test_merge_requires_trusted_author_and_proven_merge():
 
 @pytest.mark.parametrize("proof", ["Acceptance: receipt", "AFTER: check", "Proof: deploy and watch", "natural receipt"])
 def test_post_merge_proof_prevents_close(proof, monkeypatch):
-    row = {"id": "demo-aa", "status": "open", "issue_type": "task", "description": proof}
-    monkeypatch.setattr(pl, "tracker", lambda *args: [row])
+    row = merge_row("demo-aa", description=proof)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
     assert pl.merge_action(CFG, row["id"], H2)[:3] == ("comments", "add", row["id"])
 
 
@@ -1580,10 +1628,69 @@ def test_merge_binding(change):
     assert not list(pl.merge_targets(cfg, event))
 
 
-def test_merge_open_child(monkeypatch):
-    row = {"id": "demo-aa", "status": "open", "issue_type": "task", "description": ""}
-    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: [row] if cmd == "show" else [{"id": "demo-aa.1"}])
+@pytest.mark.parametrize("child", [
+    dict(id="demo-aa.1.2", parent=None, status="deferred"),
+    dict(id="demo-zz", parent="demo-aa", status="blocked"),
+])
+def test_merge_open_child(monkeypatch, child):
+    row = merge_row("demo-aa")
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row, [child])[cmd])
     assert pl.merge_action(CFG, row["id"], H2) is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(labels=["hold"]), dict(defer_until="tomorrow"), dict(status="deferred"),
+    dict(dependents=[dict(id="demo-zz", status="deferred", dependency_type="parent-child")]),
+    dict(dependency_count=1, dependencies=[dict(id="demo-zz", status="open", dependency_type="blocks")]),
+])
+def test_merge_guard(monkeypatch, change):
+    row = merge_row("demo-aa", **change)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
+    assert pl.merge_action(CFG, row["id"], H2) is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(has_more=True), dict(total=1), dict(offset=1), dict(limit=0), dict(total=False),
+    dict(truncated=True), dict(issues=[{}], total=1), dict(issues=None),
+])
+def test_merge_partial_page(monkeypatch, change):
+    reads = merge_reads(merge_row("demo-aa"))
+    reads["search"].update(change)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
+    with pytest.raises((ValueError, KeyError)):
+        pl.merge_action(CFG, "demo-aa", H2)
+
+
+@pytest.mark.parametrize("change", [
+    dict(labels_complete=False), dict(dependents=None), dict(dependency_count=1),
+    dict(dependents=[dict(id="demo-zz", dependency_type="unknown", status="open")]),
+    dict(gates=dict(status="unknown")), dict(status="unknown"),
+])
+def test_merge_unknown_target(monkeypatch, change):
+    row = merge_row("demo-aa", **change)
+    monkeypatch.setattr(pl, "tracker", lambda *args: [row])
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, row["id"], H2)
+
+
+def test_merge_missing_dependent(monkeypatch):
+    reads = merge_reads(merge_row("demo-aa"))
+    reads["list"]["issues"][0]["dependent_count"] = 1
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, "demo-aa", H2)
+
+
+def test_merge_eligible_epic(monkeypatch):
+    row = merge_row("demo-aa", issue_type="epic",
+                    dependents=[dict(id="demo-aa.1", status="closed", dependency_type="parent-child")])
+    reads = merge_reads(row)
+    reads["epic"] = [dict(epic=row, eligible_for_close=True, closed_children=1, total_children=1)]
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
+    assert pl.merge_action(CFG, row["id"], H2)[0] == "close"
+    reads["epic"][0]["closed_children"] = 0
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, row["id"], H2)
 
 
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
@@ -1612,11 +1719,11 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge):
         return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(read(cmd[-1])).encode())
 
     def tracker(config, cmd, *args):
-        if cmd == "show":
-            return [dict(id=args[0], status="open", issue_type="task", labels=["hold"] if args[0] == "demo-cc" else [],
-                         description="Acceptance: verify" if args[0] == "demo-bb" else "")]
-        if cmd == "list":
-            return []
+        if cmd in ("show", "list", "search"):
+            item = args[1] if cmd == "list" else args[0]
+            row = merge_row(item, labels=["hold"] if item == "demo-cc" else [],
+                            description="Acceptance: verify" if item == "demo-bb" else "")
+            return merge_reads(row)[cmd]
         writes.append((cmd, args[0] if cmd == "close" else args[1]))
 
     monkeypatch.setattr(pl, "tracker", tracker)
