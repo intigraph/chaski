@@ -1407,17 +1407,22 @@ def _clear_relations(cfg, row):
     deps, dependents = row["dependencies"], row["dependents"]
     if not isinstance(deps, list) or not isinstance(dependents, list) or _count(row["dependency_count"]) != len(deps):
         raise ValueError("incomplete dependencies")
-    for edge in deps:
-        if _active(edge) and edge["dependency_type"] == "blocks":
-            return False
-    for edge in dependents:
-        if _active(edge) and edge["dependency_type"] == "parent-child":
-            return False
+    for edges, blocking_type in ((deps, "blocks"), (dependents, "parent-child")):
+        seen = set()
+        for edge in edges:
+            kind = edge["dependency_type"]
+            identity = (edge["id"], kind)
+            if kind not in ("blocks", "parent-child", "related", "discovered-from") or identity in seen:
+                raise ValueError("invalid dependency")
+            seen.add(identity)
+            if _active(edge) and kind == blocking_type:
+                return False
 
     # Check reverse-edge coverage against the exact target, including closed dependents.
     page = tracker(cfg, "list", "--id", item, "--deferred", "--limit", "1")
     target = _single_issue(_complete_page(page, 1), item)
-    if (_count(target["dependent_count"]) != len(dependents) or target["revision"] != row["revision"]
+    if (_count(target["dependent_count"]) != len(dependents)
+            or _count(target["revision"]) != _count(row["revision"])
             or target["status"] != row["status"]):
         raise ValueError("inconsistent target snapshot")
 
@@ -1437,16 +1442,17 @@ def merge_action(cfg: Config, item: str, evidence: str):
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
         return None
-    if not isinstance(row["labels"], list) or not all(isinstance(v, str) and v.strip() for v in row["labels"]):
+    if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
+            or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
         raise ValueError("invalid target labels")
     if (row.get("blocker_kind") or row.get("open_blockers") or row["defer_until"]
             or row.get("hold") or row.get("held") or row.get("open_children")
             or row.get("unreadable_deps") or held(cfg, row)):
         return None
-    for field, key in (("external_blockers", "blockers"), ("gates", "gates")):
-        if row[field]["status"] != "exact" or not isinstance(row[field][key], list):
+    for section, key in (("external_blockers", "blockers"), ("gates", "gates")):
+        if row[section]["status"] != "exact" or not isinstance(row[section][key], list):
             raise ValueError("unknown tracker blockers")
-        if row[field][key]:
+        if row[section][key]:
             return None
     if row["issue_type"] == "epic":
         if not _eligible_epic(cfg, item):

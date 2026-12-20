@@ -1661,6 +1661,26 @@ def test_merge_partial_page(monkeypatch, change):
         pl.merge_action(CFG, "demo-aa", H2)
 
 
+@pytest.mark.parametrize("change", [
+    dict(labels_complete=False), dict(dependents=None), dict(dependency_count=1),
+    dict(dependents=[dict(id="demo-zz", dependency_type="unknown", status="open")]),
+    dict(gates=dict(status="unknown")), dict(status="unknown"),
+])
+def test_merge_unknown_target(monkeypatch, change):
+    row = merge_row("demo-aa", **change)
+    monkeypatch.setattr(pl, "tracker", lambda *args: [row])
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, row["id"], H2)
+
+
+def test_merge_missing_dependent(monkeypatch):
+    reads = merge_reads(merge_row("demo-aa"))
+    reads["list"]["issues"][0]["dependent_count"] = 1
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, "demo-aa", H2)
+
+
 def test_merge_eligible_epic(monkeypatch):
     row = merge_row("demo-aa", issue_type="epic",
                     dependents=[dict(id="demo-aa.1", status="closed", dependency_type="parent-child")])
