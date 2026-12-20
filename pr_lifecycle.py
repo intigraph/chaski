@@ -1341,7 +1341,7 @@ def tracker(cfg: Config, *args):
     if result.returncode or result.stderr.strip():
         raise RuntimeError(f"tracker {args[0]} failed or returned diagnostics")
     doc = json.loads(result.stdout)
-    op = " ".join(args[:2]) if args[0] in ("comments", "epic") else args[0]
+    op = " ".join(args[:2]) if args[0] == "comments" else args[0]
     write = op in ("close", "comments add")
     item = args[2] if op == "comments add" else args[1]
     if (doc["schema"] != "tracker-result/v1" or doc["ok"] is not True or doc["graph"] != cfg.graph
@@ -1371,10 +1371,11 @@ def _count(value):
     return value
 
 
-def _complete_page(page, limit):
+def _complete_page(page, limit, *, reject_full=False):
     rows = page["issues"]
     if (not isinstance(rows, list) or page["has_more"] is not False or _count(page["offset"]) != 0
             or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or len(rows) > limit
+            or (reject_full and len(rows) == limit)
             or page.get("partial") or page.get("truncated") or len({r["id"] for r in rows}) != len(rows)):
         raise ValueError("incomplete tracker page")
     return rows
@@ -1385,21 +1386,6 @@ def _active(row):
             "open", "hooked", "in_progress", "in_review", "awaiting_acceptance", "blocked", "deferred", "closed"):
         raise ValueError("unknown tracker issue")
     return row["status"] != "closed"
-
-
-def _eligible_epic(cfg, item):
-    entries = tracker(cfg, "epic", "status", "--eligible-only")
-    if not isinstance(entries, list):
-        raise ValueError("invalid epic status")
-    eligible = set()
-    for entry in entries:
-        epic = entry["epic"]
-        if (not _active(epic) or epic["issue_type"] != "epic" or epic["id"] in eligible
-                or entry["eligible_for_close"] is not True
-                or _count(entry["total_children"]) != _count(entry["closed_children"])):
-            raise ValueError("inconsistent epic eligibility")
-        eligible.add(epic["id"])
-    return item in eligible
 
 
 def _clear_relations(cfg, row):
@@ -1428,9 +1414,9 @@ def _clear_relations(cfg, row):
 
     # Imported dotted descendants can lack a parent edge. Full search includes IDs.
     prefix = item + "."
-    page = tracker(cfg, "search", prefix, "--full", "--deferred", "--limit", "100")
+    page = tracker(cfg, "search", item, "--full", "--deferred", "--limit", "100")
     _count(page["hidden_closed_count"])
-    for child in _complete_page(page, 100):
+    for child in _complete_page(page, 100, reject_full=True):
         if not _active(child) or (child["parent"] is not None and not isinstance(child["parent"], str)):
             raise ValueError("invalid active issue")
         if child["parent"] == item or child["id"].startswith(prefix):
@@ -1455,8 +1441,7 @@ def merge_action(cfg: Config, item: str, evidence: str):
         if row[section][key]:
             return None
     if row["issue_type"] == "epic":
-        if not _eligible_epic(cfg, item):
-            return None
+        raise ValueError("epic eligibility requires unbounded reads")
     elif row["issue_type"] not in ("task", "bug", "feature", "chore"):
         return None
     if not _clear_relations(cfg, row):
@@ -1467,22 +1452,36 @@ def merge_action(cfg: Config, item: str, evidence: str):
     return ("close", item, "--reason", evidence)
 
 
-def apply_merge(cfg: Config, receipts: Path, item: str, key: str, evidence: str):
-    done = receipts / key
-    pending = done.with_suffix(".pending")
-    if done.exists():
-        return
-    if pending.exists():
-        raise RuntimeError("merge receipt requires reconciliation")
-    action = merge_action(cfg, item, evidence)
-    with os.fdopen(os.open(pending, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
+def _reserve_receipt(path: Path, item: str, evidence: str):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
         stream.write(f"{item} {evidence}\n")
         stream.flush()
         os.fsync(stream.fileno())
-    _sync_dir(receipts)
-    if not done.exists() and action:
-        tracker(cfg, *action)
-    pending.replace(done)
+    _sync_dir(path.parent)
+
+
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets):
+    remaining = []
+    for item, key, evidence in targets:
+        done = receipts / key
+        if done.exists():
+            continue
+        if done.with_suffix(".pending").exists():
+            raise RuntimeError("merge receipt requires reconciliation")
+        remaining.append((item, done, evidence))
+    if not remaining:
+        return
+
+    # Reserve once per merge, even across crashes or edited PR bodies.
+    _reserve_receipt(receipts / f"{read_key}.read", " ".join(row[0] for row in remaining), remaining[0][2])
+    # Finish every bounded lookup before writing anything.
+    actions = [(done, item, evidence, merge_action(cfg, item, evidence)) for item, done, evidence in remaining]
+    for done, item, evidence, action in actions:
+        pending = done.with_suffix(".pending")
+        _reserve_receipt(pending, item, evidence)
+        if not done.exists() and action:
+            tracker(cfg, *action)
+        pending.replace(done)
 
 
 def drain_merges(cfg: Config):
@@ -1494,15 +1493,18 @@ def drain_merges(cfg: Config):
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
     for path in sorted(inbox.glob("*.json")):
         try:
-            complete = True
-            for item, key, evidence in merge_targets(cfg, json.loads(path.read_bytes())):
-                try:
-                    apply_merge(cfg, receipts, item, key, evidence)
-                except errors as exc:
-                    complete = False
-                    print(f"pr-lifecycle: unresolved merge {path.name} {item}: {type(exc).__name__}", file=sys.stderr)
-            if complete:
-                path.unlink()
+            event = json.loads(path.read_bytes())
+            targets = list(merge_targets(cfg, event))
+            if targets:
+                pr = event["pull_request"]
+                if len(targets) > 5 or len(pr.get("body") or "") >= 20000:
+                    print(f"pr-lifecycle: unresolved merge {path.name}: ambiguous or incomplete references",
+                          file=sys.stderr)
+                    continue
+                read_key = event_id(event["repository"]["full_name"], pr["number"], pr["head"]["sha"],
+                                    f"{cfg.forge}:merged")
+                apply_merge(cfg, receipts, read_key, targets)
+            path.unlink()
         except errors as exc:
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
 

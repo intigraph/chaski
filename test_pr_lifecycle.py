@@ -1444,7 +1444,7 @@ def merged_event():
         "state": "closed", "merged": True, "number": 12, "merge_commit_sha": H2,
         "base": {"repo": repo}, "head": {"ref": "fix/demo-aa.2", "sha": H1, "repo": repo},
         "labels": [],
-        "user": {"login": "dev"}, "title": "Finish demo-dd", "body": "demo-bb demo-cc and demo-aa.2"}}
+        "user": {"login": "dev"}, "title": "Finish demo-dd", "body": "demo-aa.2 and demo-aa.2"}}
 
 
 def merge_row(item, **changes):
@@ -1484,31 +1484,25 @@ merge_inbox: {inbox}
     monkeypatch.setattr(pl, "_merge_get", lambda *args: [])
     writes = []
 
-    partial = True
+    calls = []
 
     def run(cmd, **kwargs):
         assert cmd[:5] == ["sd", "--quipu", "https://tracker.example", "--graph", "https://tracker.example/project"]
         assert cmd[-1] == "--result-json"
         args = cmd[5:-1]
         op = args[0]
+        calls.append(op)
         tasks = []
         write = op in ("comments", "close")
         if op == "show":
             tasks = [args[1]]
-            data = [merge_row(args[1], issue_type="epic" if args[1] == "demo-cc" else "task",
-                              description="After: verify deployment" if args[1] == "demo-bb" else "")]
+            data = [merge_row(args[1])]
         elif op == "list":
             assert args == ["list", "--id", args[2], "--deferred", "--limit", "1"]
             data = merge_reads(merge_row(args[2]))["list"]
-            data["has_more"] = partial and args[2] == "demo-aa.2"
         elif op == "search":
-            assert args == ["search", args[1], "--full", "--deferred", "--limit", "100"]
-            assert args[1] in ("demo-aa.2.", "demo-bb.")
-            data = merge_reads(merge_row(args[1][:-1]))["search"]
-        elif op == "epic":
-            assert args == ["epic", "status", "--eligible-only"]
-            op = "epic status"
-            data = []
+            assert args == ["search", "demo-aa.2", "--full", "--deferred", "--limit", "100"]
+            data = merge_reads(merge_row(args[1]))["search"]
         elif op == "close":
             tasks = [args[1]]
             writes.append(args)
@@ -1526,18 +1520,98 @@ merge_inbox: {inbox}
 
     monkeypatch.setattr(pl.subprocess, "run", run)
     delivery = inbox / "event.json"
-    delivery.write_text(json.dumps(merged_event()))
-    assert pl.main(["--config", str(config)]) == 0
-    assert delivery.exists() and not list((inbox / "receipts").glob("*.pending"))
-    assert [w[0] for w in writes] == ["comments"]
-    partial = False
     for _ in range(2):
+        delivery.write_text(json.dumps(merged_event()))
         assert pl.main(["--config", str(config)]) == 0
         evidence = f"{forge} example/project#12 head {H1} -> merged {H2}"
         assert not delivery.exists()
-        assert writes == [["comments", "add", "demo-bb", f"{evidence}. Awaiting post-merge acceptance."],
-                          ["close", "demo-aa.2", "--reason", evidence]]
-        delivery.write_text(json.dumps(merged_event()))
+        assert calls == ["show", "list", "search", "close"]
+        assert writes == [["close", "demo-aa.2", "--reason", evidence]]
+
+
+@pytest.mark.parametrize("body", ["demo-bb demo-cc demo-dd demo-ee demo-ff", "x" * 20000 + " demo-bb"])
+def test_merge_ambiguous_retained(tmp_path, monkeypatch, capsys, body):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    event = merged_event()
+    event["pull_request"]["body"] = body
+    delivery = tmp_path / "event.json"
+    delivery.write_text(json.dumps(event))
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    pl.drain_merges(cfg)
+    assert json.loads(delivery.read_text()) == event
+    assert "ambiguous" in capsys.readouterr().err
+    assert not list((tmp_path / "receipts").iterdir())
+
+
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize("failure", [None, "search", "close"])
+def test_linked_merge_budget(tmp_path, monkeypatch, capsys, count, failure):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    items = ["demo-aa.2", "demo-bb", "demo-cc", "demo-dd", "demo-ee"][:count]
+    event = merged_event()
+    event["pull_request"]["body"] = " ".join(items + items)
+    calls = []
+
+    def track(cfg, cmd, *args):
+        item = args[1] if cmd == "list" else args[0]
+        calls.append((cmd, item))
+        if item == items[-1] and cmd == failure:
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        if cmd != "close":
+            return merge_reads(merge_row(item))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    delivery = tmp_path / "event.json"
+    for _ in range(2):
+        delivery.write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        assert delivery.exists() == bool(failure)
+    expected = [(cmd, item) for item in items for cmd in ("show", "list", "search")]
+    if failure != "search":
+        expected.extend(("close", item) for item in items)
+    assert calls == expected
+    receipts = tmp_path / "receipts"
+    assert len(list(receipts.glob("*.pending"))) == int(failure == "close")
+    if failure == "close":
+        for _, key, _ in list(pl.merge_targets(cfg, event))[:-1]:
+            assert (receipts / key).exists()
+    if failure:
+        assert "unresolved merge" in capsys.readouterr().err
+
+    # A changed delivery for the same merge cannot start a new budget.
+    event["pull_request"]["body"] = "demo-zz"
+    delivery.write_text(json.dumps(event))
+    pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert calls == expected
+
+
+@pytest.mark.parametrize("failure", ["full", "partial", "paging", "timeout", "epic", "exact"])
+def test_merge_read_budget(tmp_path, monkeypatch, capsys, failure):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    calls = []
+    row = merge_row("demo-aa.2", issue_type="epic" if failure == "epic" else "task")
+    reads = merge_reads(row, [dict(id=f"other-{i}", status="open", parent=None) for i in range(100)]
+                        if failure == "full" else [])
+    reads["search"].update(partial=failure == "partial", has_more=failure == "paging")
+    reads["list"]["has_more"] = failure == "exact"
+
+    def read(cfg, cmd, *args):
+        calls.append(cmd)
+        if cmd == "search" and failure == "timeout":
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        return reads[cmd]
+
+    monkeypatch.setattr(pl, "tracker", read)
+    for name in ("first.json", "duplicate.json"):
+        (tmp_path / name).write_text(json.dumps(merged_event()))
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    expected = {"epic": ["show"], "exact": ["show", "list"]}
+    assert calls == expected.get(failure, ["show", "list", "search"])
+    assert len(list(tmp_path.glob("*.json"))) == 2
+    assert not list((tmp_path / "receipts").glob("*.pending"))
+    assert "unresolved merge" in capsys.readouterr().err
 
 
 def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
@@ -1556,7 +1630,9 @@ def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
     (tmp_path / "event.json").write_text(json.dumps(merged_event()))
     pl.drain_merges(cfg)
     pl.drain_merges(cfg)
-    assert calls == ["show", "list", "search", "comments"] * 3
+    assert calls == ["show", "list", "search", "comments"]
+    assert list((tmp_path / "receipts").glob("*.pending"))
+    assert (tmp_path / "event.json").exists()
     assert "unresolved merge" in capsys.readouterr().err
 
 
@@ -1565,7 +1641,7 @@ def test_merge_requires_trusted_author_and_proven_merge():
     event = merged_event()
     assert not list(pl.merge_targets(cfg, event))
     event["pull_request"]["author_association"] = "MEMBER"
-    assert len(list(pl.merge_targets(cfg, event))) == 3
+    assert len(list(pl.merge_targets(cfg, event))) == 1
     event["pull_request"]["merged"] = False
     assert not list(pl.merge_targets(cfg, event))
 
@@ -1681,20 +1757,9 @@ def test_merge_missing_dependent(monkeypatch):
         pl.merge_action(CFG, "demo-aa", H2)
 
 
-def test_merge_eligible_epic(monkeypatch):
-    row = merge_row("demo-aa", issue_type="epic",
-                    dependents=[dict(id="demo-aa.1", status="closed", dependency_type="parent-child")])
-    reads = merge_reads(row)
-    reads["epic"] = [dict(epic=row, eligible_for_close=True, closed_children=1, total_children=1)]
-    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
-    assert pl.merge_action(CFG, row["id"], H2)[0] == "close"
-    reads["epic"][0]["closed_children"] = 0
-    with pytest.raises(ValueError):
-        pl.merge_action(CFG, row["id"], H2)
-
-
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
-def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge):
+@pytest.mark.parametrize("proof, action", [("", "close"), ("Acceptance: verify", "comments")])
+def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, proof, action):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     forge=forge, merge_inbox=str(tmp_path))
     monkeypatch.setattr(pl, "load_config", lambda path: cfg)
@@ -1721,8 +1786,7 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge):
     def tracker(config, cmd, *args):
         if cmd in ("show", "list", "search"):
             item = args[1] if cmd == "list" else args[0]
-            row = merge_row(item, labels=["hold"] if item == "demo-cc" else [],
-                            description="Acceptance: verify" if item == "demo-bb" else "")
+            row = merge_row(item, description=proof)
             return merge_reads(row)[cmd]
         writes.append((cmd, args[0] if cmd == "close" else args[1]))
 
@@ -1734,7 +1798,7 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge):
         monkeypatch.setattr(pl.subprocess, "run", github)
     for _ in range(2):
         assert pl.main(["--config", "fixture.yaml"]) == 0
-        assert writes == [("close", "demo-aa.2"), ("comments", "demo-bb")]
+        assert writes == [(action, "demo-aa.2")]
         assert not list(tmp_path.glob("*.json"))
 
 
