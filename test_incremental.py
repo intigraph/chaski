@@ -707,3 +707,24 @@ def test_adapter_budget_is_shared_across_change_emitters(tmp_path, monkeypatch):
     assert len(drains) == 2                           # t=10 and t=610, across ALL four emitters
     assert all(r.next_wakeup(1190) >= 1210 for r in runners)
     conn.close()
+
+
+def test_poll_catch_up_is_bounded_to_ten_pages_of_100_and_reports_lag(setup):
+    conn, _, runner, _ = setup
+    conn.execute("INSERT INTO change_cursor VALUES (1,0)")
+    pages = [{"records": [change(tx)], "next_tx": tx, "watermark_tx": 50} for tx in range(1, 51)]
+    q = Feed(pages)
+    seen = []
+    original = q._request
+    def request(method, path):
+        seen.append(parse_qs(urlparse(path).query)["limit"])
+        return original(method, path)
+    q._request = request
+    feed = inc.ChangeFeed(q, [runner])
+    feed.poll()
+    assert seen == [["100"]] * 10
+    assert q.since == list(range(10))
+    assert conn.execute("SELECT tx FROM change_cursor").fetchone()[0] == 10
+    assert feed.lag == 40 and feed.lag_report() == 40
+    feed.poll()
+    assert conn.execute("SELECT tx FROM change_cursor").fetchone()[0] == 20

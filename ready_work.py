@@ -18,6 +18,9 @@ ITEM_RE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 READY_INFO = re.compile(
     rb"sd read-stream: phase_span side=client category=ready "
     rb"connect_ms=\d+ connect_to_reply_ms=\d+ observed_ms=\d+ failed=false"
+    # Seeds admits typed links through 300 seconds inclusive and prints unsigned decimal ages.
+    rb"|sd: ready: typed operator Directive links are from a cached side-read "
+    rb"(?:0|[1-9][0-9]?|[12][0-9]{2}|300) s old"
     rb"|sd: push read source tx \d+, local tx \d+, freshness bound <= \d+ ms"
 )
 EXCLUDED = {"hold", "held", "blocked", "parked", "decision"}
@@ -30,6 +33,7 @@ class Config:
     focus_epics: tuple[str, ...]
     sd: tuple[str, ...] = ("sd",)
     timeout_s: int = 60
+    stopped_crew_command: tuple[str, ...] = ()
 
 
 def load_config(path: Path | str) -> Config:
@@ -51,7 +55,25 @@ def load_config(path: Path | str) -> Config:
     timeout = doc.get("timeout_s", 60)
     if type(timeout) is not int or not 1 <= timeout <= 600:
         raise ValueError("timeout_s must be an integer 1..600")
-    return Config(quipu, graph, tuple(epics), tuple(sd), timeout)
+    command = doc.get("stopped_crew_command", [])
+    if not isinstance(command, list) or not all(isinstance(s, str) and s.strip() for s in command):
+        raise ValueError("stopped_crew_command must be an argv list")
+    return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command))
+
+
+def read_stopped(cfg: Config) -> frozenset[str]:
+    """Only positive local evidence can release an assigned item."""
+    try:
+        result = subprocess.run(cfg.stopped_crew_command, capture_output=True, timeout=min(10, cfg.timeout_s),
+                                check=True)
+        names = json.loads(result.stdout)
+        if result.stderr or not isinstance(names, list) or not all(
+                isinstance(name, str) and name and name == name.strip() for name in names):
+            raise ValueError("invalid stopped roster")
+        return frozenset(names)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"ready-work: {type(exc).__name__}: skipping assigned items", file=sys.stderr)
+        return frozenset()
 
 
 def read_ready(cfg: Config) -> list[dict]:
@@ -62,15 +84,33 @@ def read_ready(cfg: Config) -> list[dict]:
     return json.loads(result.stdout)
 
 
+def report_verdicts(cfg: Config, candidates: list[dict]) -> list[str]:
+    """Ask the drain environment once, requiring a verdict for every revision."""
+    unknown = ["unknown"] * len(candidates)
+    if not cfg.stopped_crew_command:
+        return unknown
+    try:
+        result = subprocess.run([*cfg.stopped_crew_command, "--reports"], input=json.dumps(candidates).encode(),
+                                capture_output=True, timeout=cfg.timeout_s, check=True)
+        verdicts = json.loads(result.stdout)
+        if result.stderr or not isinstance(verdicts, list) or len(verdicts) != len(candidates):
+            return unknown
+        return verdicts
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return unknown
+
+
 def event_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
-def records(cfg: Config, rows: list[dict], now: dt.datetime) -> list[dict]:
+def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
+            stopped_crew: frozenset[str] = frozenset(), offline: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
     if not isinstance(rows, list):
         raise ValueError("expected a ready list")
     observed = now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    candidates = []
     out = {}
     for row in rows:
         if not isinstance(row, dict):
@@ -85,7 +125,8 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime) -> list[dict]:
             raise ValueError("invalid labels")
         if any(type(row.get(k, False)) is not bool for k in EXCLUDED):
             raise ValueError("invalid item flag")
-        if row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated"):
+        if (row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated")
+                or "directive_ordering" in row):
             raise ValueError("incomplete ready item")
         if status != "open" or not any(item.startswith(e + ".") or parent == e for e in cfg.focus_epics):
             continue
@@ -94,12 +135,32 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime) -> list[dict]:
         if any(s.strip().lower().split(":")[0] in EXCLUDED for s in labels):
             continue
         repos = [s.split(":", 1)[1] for s in labels if s.startswith(("repo:", "project:"))]
-        repo = repos[0] if len(repos) == 1 and REPO_RE.fullmatch(repos[0]) else None
+        if len(repos) != 1 or not REPO_RE.fullmatch(repos[0]):
+            continue
+        repo = repos[0]
+        assignee = row.get("assignee")
+        if assignee is not None and not isinstance(assignee, str):
+            continue
+        owner = (assignee or "").strip()
+        if owner and owner not in stopped_crew:
+            continue
         eid = event_id(item, revision)
+        candidates.append({"id": item, "updated_at": row.get("updated_at"), "event_id": eid,
+                           "labels": [s for s in labels if s.lower().startswith("retry-after:")], "repo": repo})
         action = {"event_id": eid, "item": item, "revision": revision, "repo": repo, "pr": None,
                   "job": "task", "reason": "ready-work", "observed_at": observed}
         out[eid] = {"item": f"{item}@{revision}:task", "verdict": "READY", "event_id": eid,
                     "work_kind": "task", "evidence": "ready-work", "action": action}
+    if offline or not candidates:
+        return list(out.values())
+    verdicts = report_verdicts(cfg, candidates)
+    unknown = 0
+    for candidate, verdict in zip(candidates, verdicts, strict=True):
+        if verdict != "clear":
+            unknown += verdict not in ("blocked-reported", "done-reported")
+            out.pop(candidate["event_id"], None)
+    if unknown:
+        print(f"ready-work: report_state_unknown={unknown}", file=sys.stderr)
     return list(out.values())
 
 
@@ -113,7 +174,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)
-        out = records(cfg, rows, dt.datetime.now(dt.UTC))
+        stopped = frozenset()
+        if (not args.fixture and cfg.stopped_crew_command and isinstance(rows, list)
+                and any(isinstance(row, dict) and row.get("assignee") for row in rows)):
+            stopped = read_stopped(cfg)
+        out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped, offline=bool(args.fixture))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"ready-work: {type(exc).__name__}: ready snapshot unavailable", file=sys.stderr)
         return 1

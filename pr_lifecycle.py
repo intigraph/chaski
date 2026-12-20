@@ -1095,7 +1095,29 @@ def _forgejo_get(cfg: Config, path: str):
         raise RuntimeError(f"Forgejo read failed ({type(exc).__name__}); no events") from None
 
 
-def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
+class IncompleteInventory(RuntimeError):
+    """A bounded Forgejo list could not be reconciled."""
+
+
+def _unique_rows(rows, key):
+    seen = {}
+    for row in rows:
+        value = row.get(key)
+        if value is None and key == "id":
+            # Never collapse distinct verdicts by text when IDs are absent.
+            yield row
+            continue
+        if type(value) is not int or value < 1:
+            raise ValueError(f"invalid Forgejo {key}")
+        if value in seen:
+            if key != "number" and seen[value] != row:
+                raise IncompleteInventory(f"conflicting Forgejo {key} {value}")
+            continue
+        seen[value] = row
+        yield row
+
+
+def _forgejo_pages(cfg: Config, path: str, get, *, key="id") -> list[dict]:
     """Bounded pagination, including an empty terminal page. A cap is UNKNOWN."""
     rows = []
     sep = "&" if "?" in path else "?"
@@ -1104,9 +1126,9 @@ def _forgejo_pages(cfg: Config, path: str, get) -> list[dict]:
         if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
             raise ValueError("Forgejo list unreadable")
         if not batch:
-            return rows
+            return list(_unique_rows(rows, key))
         rows.extend(batch)
-    raise RuntimeError("Forgejo pagination bound reached; no events")
+    raise IncompleteInventory("Forgejo pagination bound reached")
 
 
 def _rest_labels(p: dict) -> list[str] | None:
@@ -1118,7 +1140,7 @@ def _rest_labels(p: dict) -> list[str] | None:
     return [lb["name"] for lb in labels]
 
 
-def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> list[dict]:
+def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tick: int | None = None) -> list[dict]:
     """Normalize Forgejo REST PRs to the shared judge's input contract.
 
     Forgejo has no GitHub authorAssociation: only explicit trusted/verdict
@@ -1131,13 +1153,22 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
     out = []
     for repo in cfg.repos:
         root = f"repos/{repo}"
-        pulls = _forgejo_pages(cfg, root + "/pulls?state=open&sort=recentupdate", get)
-        if len(pulls) > cfg.max_prs_per_repo:
-            print(f"pr-lifecycle: {repo}: open PR limit reached (truncated)", file=sys.stderr)
-        for listed in pulls[:cfg.max_prs_per_repo]:
+        try:
+            pulls = _forgejo_pages(cfg, root + "/pulls?state=open&sort=oldest", get, key="number")
+        except IncompleteInventory as exc:
+            print(f"pr-lifecycle: {repo}: {exc}", file=sys.stderr)
+            continue
+        if not pulls:
+            continue
+        # Rotate the detail budget over the complete inventory on the two-minute schedule.
+        pulls.sort(key=lambda row: row["number"])
+        limit = cfg.max_prs_per_repo
+        if tick is None:
+            tick = int(dt.datetime.now(dt.timezone.utc).timestamp()) // 120
+        windows = (len(pulls) + limit - 1) // limit
+        start = (tick % windows) * limit
+        for listed in pulls[start:start + limit]:
             number = listed["number"]
-            if type(number) is not int or number < 1:
-                raise ValueError("invalid Forgejo PR number")
             path = f"{root}/pulls/{number}"
             p = get(cfg, path)
             head = p["head"]["sha"]
@@ -1158,13 +1189,18 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False) -> 
             if cfg.stale_drafts and normalized["draft"]:
                 commit = get(cfg, f"{root}/git/commits/{head}")
                 normalized["last_commit_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date")
-            reviews = _forgejo_pages(cfg, path + "/reviews", get)
-            # Issue comments support since/before only. Page parameters repeat
-            # the entire thread, so read it once under the response size cap.
-            comments = get(cfg, f"{root}/issues/{number}/comments")
-            if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
-                raise ValueError("Forgejo comments unreadable")
-            statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
+            try:
+                reviews = _forgejo_pages(cfg, path + "/reviews", get)
+                # Issue comments support since/before only. Page parameters repeat
+                # the entire thread, so read it once under the response size cap.
+                comments = get(cfg, f"{root}/issues/{number}/comments")
+                if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
+                    raise ValueError("Forgejo comments unreadable")
+                statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
+                comments = list(_unique_rows(comments, "id"))
+            except IncompleteInventory as exc:
+                print(f"pr-lifecycle: {repo}#{number}: {exc}", file=sys.stderr)
+                continue
             # API status IDs are monotonic. Collapse reruns before judging.
             statuses.sort(key=lambda c: c["id"])
             normalized.update(
@@ -1345,54 +1381,147 @@ def tracker(cfg: Config, *args):
     if result.returncode or result.stderr.strip():
         raise RuntimeError(f"tracker {args[0]} failed or returned diagnostics")
     doc = json.loads(result.stdout)
-    if doc["ok"] is not True or doc["graph"] != cfg.graph:
+    op = " ".join(args[:2]) if args[0] == "comments" else args[0]
+    write = op in ("close", "comments add")
+    item = args[2] if op == "comments add" else args[1]
+    if (doc["schema"] != "tracker-result/v1" or doc["ok"] is not True or doc["graph"] != cfg.graph
+            or doc["operation"] != op or doc["error"] is not None or doc["exit_code"] != 0
+            or doc["phase"] != ("WRITE" if write else "READ")
+            or doc["mutation_outcome"] != ("COMMITTED" if write else "NOT_APPLICABLE")
+            or doc["tasks"] != ([item] if write or op == "show" else [])
+            or doc.get("partial") or doc.get("truncated")):
         raise RuntimeError("unverified tracker result")
-    return doc["data"]
+    data = doc["data"]
+    if op == "close" and _single_issue(data, item)["status"] != "closed":
+        raise RuntimeError("unverified close")
+    if op == "comments add" and (data["issue_id"] != item or data["text"] != args[3]):
+        raise RuntimeError("unverified comment")
+    return data
+
+
+def _single_issue(rows, item):
+    if not isinstance(rows, list) or len(rows) != 1 or rows[0]["id"] != item:
+        raise ValueError("unverified merge target")
+    return rows[0]
+
+
+def _count(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid tracker count")
+    return value
+
+
+def _complete_page(page, limit, *, reject_full=False):
+    rows = page["issues"]
+    if (not isinstance(rows, list) or page["has_more"] is not False or _count(page["offset"]) != 0
+            or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or len(rows) > limit
+            or (reject_full and len(rows) == limit)
+            or page.get("partial") or page.get("truncated") or len({r["id"] for r in rows}) != len(rows)):
+        raise ValueError("incomplete tracker page")
+    return rows
+
+
+def _active(row):
+    if not isinstance(row["id"], str) or not row["id"].strip() or row["status"] not in (
+            "open", "hooked", "in_progress", "in_review", "awaiting_acceptance", "blocked", "deferred", "closed"):
+        raise ValueError("unknown tracker issue")
+    return row["status"] != "closed"
+
+
+def _clear_relations(cfg, row):
+    item = row["id"]
+    deps, dependents = row["dependencies"], row["dependents"]
+    if not isinstance(deps, list) or not isinstance(dependents, list) or _count(row["dependency_count"]) != len(deps):
+        raise ValueError("incomplete dependencies")
+    for edges, blocking_type in ((deps, "blocks"), (dependents, "parent-child")):
+        seen = set()
+        for edge in edges:
+            kind = edge["dependency_type"]
+            identity = (edge["id"], kind)
+            if kind not in ("blocks", "parent-child", "related", "discovered-from") or identity in seen:
+                raise ValueError("invalid dependency")
+            seen.add(identity)
+            if _active(edge) and kind == blocking_type:
+                return False
+
+    # Check reverse-edge coverage against the exact target, including closed dependents.
+    page = tracker(cfg, "list", "--id", item, "--deferred", "--limit", "1")
+    target = _single_issue(_complete_page(page, 1), item)
+    if (_count(target["dependent_count"]) != len(dependents)
+            or _count(target["revision"]) != _count(row["revision"])
+            or target["status"] != row["status"]):
+        raise ValueError("inconsistent target snapshot")
+
+    # Imported dotted descendants can lack a parent edge. Full search includes IDs.
+    prefix = item + "."
+    page = tracker(cfg, "search", item, "--full", "--deferred", "--limit", "100")
+    _count(page["hidden_closed_count"])
+    for child in _complete_page(page, 100, reject_full=True):
+        if not _active(child) or (child["parent"] is not None and not isinstance(child["parent"], str)):
+            raise ValueError("invalid active issue")
+        if child["parent"] == item or child["id"].startswith(prefix):
+            return False
+    return True
 
 
 def merge_action(cfg: Config, item: str, evidence: str):
-    rows = tracker(cfg, "show", item)
-    if not isinstance(rows, list) or len(rows) != 1 or rows[0]["id"] != item:
-        raise ValueError("unverified merge target")
-    row = rows[0]
-    if row["status"] not in ("open", "in_progress", "in_review"):
+    row = _single_issue(tracker(cfg, "show", item), item)
+    if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
         return None
-    if (row.get("blocker_kind") or row.get("open_blockers") or row.get("defer_until")
+    if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
+            or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
+        raise ValueError("invalid target labels")
+    if (row.get("blocker_kind") or row.get("open_blockers") or row["defer_until"]
             or row.get("hold") or row.get("held") or row.get("open_children")
             or row.get("unreadable_deps") or held(cfg, row)):
         return None
-    if row["issue_type"] == "epic":
-        eligible = tracker(cfg, "epic", "status", "--eligible-only")
-        if not isinstance(eligible, list) or not any(e.get("id") == item for e in eligible):
+    for section, key in (("external_blockers", "blockers"), ("gates", "gates")):
+        if row[section]["status"] != "exact" or not isinstance(row[section][key], list):
+            raise ValueError("unknown tracker blockers")
+        if row[section][key]:
             return None
+    if row["issue_type"] == "epic":
+        raise ValueError("epic eligibility requires unbounded reads")
     elif row["issue_type"] not in ("task", "bug", "feature", "chore"):
         return None
-    active = tracker(cfg, "list", "--deferred", "--limit", "0")
-    if not isinstance(active, list):
-        raise ValueError("unknown child status")
-    if any(child.get("parent") == item or child["id"].startswith(item + ".") for child in active):
+    if not _clear_relations(cfg, row):
         return None
-    if POST_MERGE.search("\n".join((row["description"] or "", row.get("notes") or ""))):
+    proof = [row[key] for key in ("description", "notes", "acceptance_criteria")]
+    if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
     return ("close", item, "--reason", evidence)
 
 
-def apply_merge(cfg: Config, receipts: Path, item: str, key: str, evidence: str):
-    done = receipts / key
-    pending = done.with_suffix(".pending")
-    if done.exists():
-        return
-    if pending.exists():
-        raise RuntimeError("merge receipt requires reconciliation")
-    action = merge_action(cfg, item, evidence)
-    with os.fdopen(os.open(pending, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
+def _reserve_receipt(path: Path, item: str, evidence: str):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600), "w") as stream:
         stream.write(f"{item} {evidence}\n")
         stream.flush()
         os.fsync(stream.fileno())
-    _sync_dir(receipts)
-    if not done.exists() and action:
-        tracker(cfg, *action)
-    pending.replace(done)
+    _sync_dir(path.parent)
+
+
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets):
+    remaining = []
+    for item, key, evidence in targets:
+        done = receipts / key
+        if done.exists():
+            continue
+        if done.with_suffix(".pending").exists():
+            raise RuntimeError("merge receipt requires reconciliation")
+        remaining.append((item, done, evidence))
+    if not remaining:
+        return
+
+    # Reserve once per merge, even across crashes or edited PR bodies.
+    _reserve_receipt(receipts / f"{read_key}.read", " ".join(row[0] for row in remaining), remaining[0][2])
+    # Finish every bounded lookup before writing anything.
+    actions = [(done, item, evidence, merge_action(cfg, item, evidence)) for item, done, evidence in remaining]
+    for done, item, evidence, action in actions:
+        pending = done.with_suffix(".pending")
+        _reserve_receipt(pending, item, evidence)
+        if not done.exists() and action:
+            tracker(cfg, *action)
+        pending.replace(done)
 
 
 def drain_merges(cfg: Config):
@@ -1404,15 +1533,18 @@ def drain_merges(cfg: Config):
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
     for path in sorted(inbox.glob("*.json")):
         try:
-            complete = True
-            for item, key, evidence in merge_targets(cfg, json.loads(path.read_bytes())):
-                try:
-                    apply_merge(cfg, receipts, item, key, evidence)
-                except errors as exc:
-                    complete = False
-                    print(f"pr-lifecycle: unresolved merge {path.name} {item}: {type(exc).__name__}", file=sys.stderr)
-            if complete:
-                path.unlink()
+            event = json.loads(path.read_bytes())
+            targets = list(merge_targets(cfg, event))
+            if targets:
+                pr = event["pull_request"]
+                if len(targets) > 5 or len(pr.get("body") or "") >= 20000:
+                    print(f"pr-lifecycle: unresolved merge {path.name}: ambiguous or incomplete references",
+                          file=sys.stderr)
+                    continue
+                read_key = event_id(event["repository"]["full_name"], pr["number"], pr["head"]["sha"],
+                                    f"{cfg.forge}:merged")
+                apply_merge(cfg, receipts, read_key, targets)
+            path.unlink()
         except errors as exc:
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
 

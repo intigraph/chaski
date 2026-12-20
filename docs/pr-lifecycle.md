@@ -356,11 +356,17 @@ for each context wins. All reported contexts are considered, since this
 source does not read branch-protection requiredness. Approvals are tied to
 the exact head; GitHub's base-merge carry proof is not used for Forgejo.
 
-Lists use bounded pagination (50 requested rows per page, at most 11 pages,
-including an empty terminal page). Reaching that bound or failing a detail
-read exits nonzero with no events. At most `max_prs_per_repo` open PRs per
-repository are judged; larger lists produce a truncation diagnostic. A final
-PR read rejects closed, merged, changed-head or changed-draft PRs.
+Open PRs, reviews and statuses use at most 11 pages of 50 rows, including
+an empty terminal page. Overlapping pages are deduplicated by PR number or
+record ID. Issue comments are read once under the response size cap because
+the endpoint repeats the thread for page parameters. Conflicting verdict or
+status IDs skip that PR. A missing terminal page skips the affected repository
+for open lists or the affected PR for details. Other read failures abort the run.
+
+The reader sorts the full open inventory by PR number and rotates through
+groups of at most `max_prs_per_repo` per repository every two minutes
+(UTC epoch time). Run on the two-minute schedule to visit every group.
+A final PR read rejects closed, merged, changed-head or changed-draft PRs.
 
 Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
 Instead, a head whose every reported status context is terminal success (none
@@ -400,7 +406,35 @@ to replay a JSON list offline.
 
 An open item qualifies by dotted epic prefix or exact parent. Holds, blockers,
 parked work and decision labels suppress it. A single valid `repo:owner/name`
-or `project:owner/name` supplies the repository. Otherwise it is null.
+or `project:owner/name` is required. Missing, invalid or ambiguous routes
+produce no event.
+
+Unassigned items pass the ownership check. Assigned items require a fresh
+list of stopped local owners. Configure `stopped_crew_command`
+as an argv list in the ready-work config. For example, on the drain host
+with the same registry and socket access, use
+
+```yaml
+stopped_crew_command: [/path/to/drain/python, /path/to/scripts/stopped_crew.py, /path/to/fleet/root]
+```
+
+The helper runs in the drain's Python environment and returns a JSON array
+of names. It checks both pane IDs and session names in one local snapshot.
+The emitter requests the roster at most once per run with a ten-second timeout or
+`timeout_s`, whichever is shorter. Missing configuration, failed reads,
+diagnostics and offline fixtures leave assigned items ineligible.
+Live emission also requires this helper for unassigned items. Install the
+matching script with the emitter. It receives `--reports` once per candidate
+batch and uses the drain's hot and archived task history, newest-report
+selection and retry predicate. A done or merged report suppresses the item.
+A blocked report requires the exact `retry-after:<job>:<ended>` label and a
+timezone-aware update later than the report. The helper has `timeout_s`
+seconds. Missing configuration, incomplete history or an invalid response
+suppresses affected candidates and logs `report_state_unknown` on stderr.
+Offline fixtures bypass this live read. Run the integration test with
+`ST_PYTHON` set to the drain's Python executable.
+Keep the drain's independent checks enabled to catch changes after emission.
+
 The example emitter uses `--emitter` to wrap each action in a READY verdict
 keyed by item and revision. Its sink projects the action to JSONL.
 Repeated reads yield the same event ID for the same item revision, even
@@ -632,8 +666,14 @@ the same directory resumes the gap.
 
 Admit the existing tracker command with the configured endpoint and graph,
 using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
-reads are `show ITEM`, `list --deferred --limit 0` (all active children)
-and `epic status --eligible-only`. Writes are `close ITEM --reason TEXT`
+reads are `show ITEM`, `list --id ITEM --deferred --limit 1` for the reverse
+edge count, and `search ITEM --full --deferred --limit 100` for implicit
+dotted descendants. Remote search requires a ready substring index. Each
+linked item uses at most two exact reads and one indexed search. Across
+five items this uses ten of the 25 allowed exact reads and all five searches.
+A timeout, unavailable index, partial or paged response, or 100 search hits
+even with `has_more=false` leaves the delivery unresolved. The exact list
+must return one matching row. Writes are `close ITEM --reason TEXT`
 and `comments add ITEM TEXT`. Require a successful result for that graph
 with no stderr diagnostics.
 
@@ -656,21 +696,30 @@ Deleting a cursor would discard coverage of the gap.
 The tick verifies closed and merged detail, head and merge commits, trusted
 author and matching head and base repositories. It skips drafts, held PRs,
 unreadable labels and excluded authors or branches. Distinct item references
-come from the branch and first 20,000 body characters only. A title alone
+come from the branch and body. One to five distinct items qualify. More than
+five items or a linked delivery at the 20,000-character body cutoff are logged
+and retained before any tracker access. A title alone
 cannot close an item. The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base
 repository names and a complete labels array.
 
 Held or blocked items and parents with active children stay open. Epics
-also need tracker eligibility. An acceptance or after line, or explicit
+stay unresolved because the bounded reads cannot prove eligibility. An acceptance or after line, or explicit
 post-merge proof, gets a comment. The close reason or comment records the
 PR, head and merge commit.
+
+All linked items must finish their eligibility checks before the first
+write. An incomplete read leaves the whole delivery unresolved. Writes
+have separate receipts, so a later write failure preserves completed
+siblings and leaves the uncertain write pending for reconciliation.
 
 Successful processing removes the delivery. Keep the receipts directory
 across restarts to suppress redelivery even if an item is reopened.
 An unresolved delivery stays in the inbox and logs to stderr while other
-items continue. A pending receipt means the write outcome needs review.
+items continue. A `.read` receipt reserves the merge budget before the first
+read, across duplicate deliveries, changed references and restarts. Keep it
+even after a timeout. Reconcile unresolved reads manually. A pending receipt
+means the write outcome needs review.
 Check the item's history against the receipt before marking it complete
-by removing the pending suffix. Only remove the receipt for replay after
-confirming no write occurred and resolving any refusal.
+by removing the pending suffix. A pending receipt alone never authorizes replay.
