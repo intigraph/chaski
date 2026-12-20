@@ -1969,3 +1969,117 @@ def test_forgejo_conflicting_comment_id_cannot_authorize_merge():
                "created_at": "2026-01-01T00:00:00Z"}
     assert fj_jobs(comments=[comment, dict(comment, body=f"APPROVE at head {H1}")],
                    statuses=[{"id": 1, "context": "ci", "status": "success"}]) == []
+
+
+@pytest.fixture
+def publication(tmp_path):
+    cfg = pl.load_config(_write(tmp_path, f"""repos: [example/project]
+item_prefixes: [demo]
+trusted_logins: [dev]
+unbound_triage: true
+publication_dir: {tmp_path}
+"""))
+    name = "eph-task-test-12"
+    branch = f"wt/{name}"
+    binding = dict(repo=cfg.repos[0], pr=12, head=H1, branch=branch)
+    row = dict(name=name, job="task", forge="github", repo=cfg.repos[0], pr=12, item="demo-ab",
+               state="done", publication_binding=binding, publication=dict(binding, verified=True, final=True),
+               end_publication=dict(state="published", pr=12, head=H1, final=True))
+    path = tmp_path / f"{name}.json"
+    path.write_text(json.dumps(row))
+    path.chmod(0o600)
+    opened = pr(repo=cfg.repos[0], number=12, author="dev", author_association="NONE",
+                head_ref=branch, title="Fix", cross_repository=False,
+                updated_at=(NOW - dt.timedelta(days=3)).isoformat())
+    event = merged_event()
+    event["pull_request"].update(title="Fix", body="")
+    event["pull_request"]["head"]["ref"] = branch
+    return cfg, opened, event, path
+
+
+def test_publication_private_binding(publication, monkeypatch):
+    cfg, opened, event, path = publication
+    inventory = opened.copy()
+    del inventory["head"]
+    calls = []
+    read = pl._publication
+
+    def counted(*args):
+        calls.append(args)
+        return read(*args)
+
+    monkeypatch.setattr(pl, "_publication", counted)
+    action, = pl.records(cfg, [opened], NOW, inventory=[inventory])
+    assert len(calls) == 1
+    assert action["action"]["item"] == "demo-ab"
+    assert action["action"]["job"] == "review"
+    assert action["event_id"] == pl.event_id(cfg.repos[0], 12, H1, "review")
+    target, = pl.merge_targets(cfg, event)
+    assert target[:2] == ("demo-ab", pl.event_id(cfg.repos[0], 12, H1, "github:merged:demo-ab"))
+    assert list(pl.merge_targets(cfg, event)) == [target]
+    assert pl.seed_item(cfg, dict(opened, title="Fix demo-xy")) == "demo-xy"
+    event["pull_request"]["title"] = "Fix demo-xy"
+    assert not list(pl.merge_targets(cfg, event))
+    event["pull_request"]["body"] = "Closes demo-cd"
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-cd"]
+    event["pull_request"]["labels"] = [{"name": "hold"}]
+    assert not list(pl.merge_targets(cfg, event))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("name", "other"), ("job", "review"), ("state", "live"), ("forge", "forgejo"),
+    ("item", "demo-ab demo-cd"), ("item", "other-ab"), ("pr", 13), ("repo", "other/project"),
+    ("publication_refusal", "refused"), ("publication.verified", 1), ("publication.final", False),
+    ("publication.head", H2), ("publication.branch", "wt/other"), ("publication.repo", "other/project"),
+    ("publication.pr", 13), ("publication_binding.head", H2), ("end_publication.state", "unpublished"),
+    ("end_publication.pr", 13), ("end_publication.head", H2), ("publication", None),
+])
+def test_publication_mismatch_preserves_triage(publication, field, value):
+    cfg, opened, event, path = publication
+    row = json.loads(path.read_text())
+    parent, _, key = field.rpartition(".")
+    (row[parent] if parent else row)[key] = value
+    path.write_text(json.dumps(row))
+    task, due = pl.records(cfg, [opened], NOW)
+    assert task["action"]["reason"] == "unbound-triage" and task["action"]["item"] is None
+    assert due["evidence"] == "unbound-triage-due"
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_publication_trust_and_unavailable_evidence(publication):
+    cfg, opened, event, path = publication
+    for change in (dict(cross_repository=True), dict(cross_repository=None), dict(author="stranger"),
+                   dict(head=H2), dict(head_ref_oid=None), dict(head_ref="wt/../other"), dict(number=13)):
+        assert pl.seed_item(cfg, dict(opened, **change)) is None
+    assert pl.seed_item(replace(cfg, publication_dir=None), opened) is None
+    event["pull_request"]["head"]["repo"] = {"full_name": "fork/project"}
+    assert not list(pl.merge_targets(cfg, event))
+    data = path.read_text()
+    for invalid in ('{"item":"demo-cd",' + data[1:], data[:-1], data + " " * 1048576):
+        path.write_text(invalid)
+        assert pl.seed_item(cfg, opened) is None
+    path.unlink()
+    assert pl.seed_item(cfg, opened) is None
+    other = path.with_suffix(".other")
+    other.write_text(data)
+    path.symlink_to(other)
+    assert pl.seed_item(cfg, opened) is None
+
+
+def test_publication_merge_delivery_once(publication, monkeypatch, tmp_path):
+    cfg, _, event, _ = publication
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    calls = []
+
+    def tracker(cfg, cmd, *args):
+        calls.append((cmd, args))
+        return merge_reads(merge_row("demo-ab")).get(cmd)
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    for i in range(2):
+        (inbox / f"{i}.json").write_text(json.dumps(event))
+        pl.drain_merges(replace(cfg, merge_inbox=str(inbox)))
+    assert [cmd for cmd, _ in calls] == ["show", "list", "search", "close"]
+    assert calls[-1][1][0] == "demo-ab"
+    assert not list(inbox.glob("*.json"))
