@@ -68,7 +68,14 @@ PHASE = (b"sd read-stream: phase_span side=client category=ready "
 FRESHNESS = b"sd: push read source tx 42, local tx 41, freshness bound <= 100 ms\n"
 
 
-@pytest.mark.parametrize("stderr", [b"", PHASE, FRESHNESS, PHASE + b"\n" + FRESHNESS])
+def cached(age):
+    return f"sd: ready: typed operator Directive links are from a cached side-read {age} s old\n".encode()
+
+
+@pytest.mark.parametrize("stderr", [
+    b"", PHASE, FRESHNESS, PHASE + b"\n" + FRESHNESS,
+    cached(0), PHASE + cached(7) + FRESHNESS, cached(299), cached(300),
+])
 @patch("ready_work.report_verdicts", return_value=["clear", "clear"])
 def test_one_read(reports, config, capsys, stderr):
     with patch("ready_work.subprocess.run", return_value=subprocess.CompletedProcess(
@@ -78,6 +85,33 @@ def test_one_read(reports, config, capsys, stderr):
     run.assert_called_once_with(["wrapper", "sd", "--quipu", "server", "--graph", "graph", "ready", "--json"],
                                 capture_output=True, timeout=60, check=True)
     assert [json.loads(line)["revision"] for line in capsys.readouterr().out.splitlines()] == [3, 4]
+
+
+@pytest.mark.parametrize("stderr", [
+    *(cached(age) for age in (-1, "+7", "07", "7.0", "７", 301, 9999)),
+    cached(7).replace(b"ready:", b"list:"),
+    cached(7).rstrip() + b" partial",
+    cached(7) + b"sd: ready: directive ordering is PARTIAL: typed operator Directive links are UNKNOWN here, "
+                b"so only label evidence ordered this page\n",
+    PHASE + cached(7) + b"unknown warning\n" + FRESHNESS,
+    cached(301) + cached(7),
+])
+def test_invalid_cached_receipt(stderr):
+    with patch("ready_work.subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"[]", stderr)):
+        with pytest.raises(ValueError, match="diagnostics"):
+            rw.read_ready(CFG)
+
+
+@pytest.mark.parametrize("changes", [
+    dict(directive_ordering="partial"), dict(partial=True), dict(truncated=True), dict(unreadable_deps=1),
+])
+def test_cached_receipt_cannot_validate_incomplete_rows(config, capsys, changes):
+    rows = [ROW, dict(ROW, revision=4, **changes)]
+    with patch("ready_work.subprocess.run", return_value=subprocess.CompletedProcess(
+            [], 0, json.dumps(rows), cached(7))), patch("ready_work.report_verdicts") as reports:
+        assert rw.main(config) == 1
+    reports.assert_not_called()
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("result", [
