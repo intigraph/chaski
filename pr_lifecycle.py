@@ -1383,10 +1383,14 @@ def tracker(cfg: Config, *args):
     doc = json.loads(result.stdout)
     op = " ".join(args[:2]) if args[0] == "comments" else args[0]
     write = op in ("close", "comments add")
+    # Seeds 0.44.3 can finish a read before recording a more specific phase.
+    if not write and op not in ("show", "list", "search"):
+        raise RuntimeError("unsupported tracker operation")
+    phases = ("WRITE",) if write else ("READ", "PREPARE")
     item = args[2] if op == "comments add" else args[1]
     if (doc["schema"] != "tracker-result/v1" or doc["ok"] is not True or doc["graph"] != cfg.graph
             or doc["operation"] != op or doc["error"] is not None or doc["exit_code"] != 0
-            or doc["phase"] != ("WRITE" if write else "READ")
+            or doc["phase"] not in phases
             or doc["mutation_outcome"] != ("COMMITTED" if write else "NOT_APPLICABLE")
             or doc["tasks"] != ([item] if write or op == "show" else [])
             or doc.get("partial") or doc.get("truncated")):
