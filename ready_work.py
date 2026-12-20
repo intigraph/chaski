@@ -18,6 +18,9 @@ ITEM_RE = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 READY_INFO = re.compile(
     rb"sd read-stream: phase_span side=client category=ready "
     rb"connect_ms=\d+ connect_to_reply_ms=\d+ observed_ms=\d+ failed=false"
+    # Seeds admits typed links through 300 seconds inclusive and prints unsigned decimal ages.
+    rb"|sd: ready: typed operator Directive links are from a cached side-read "
+    rb"(?:0|[1-9][0-9]?|[12][0-9]{2}|300) s old"
     rb"|sd: push read source tx \d+, local tx \d+, freshness bound <= \d+ ms"
 )
 EXCLUDED = {"hold", "held", "blocked", "parked", "decision"}
@@ -122,7 +125,8 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
             raise ValueError("invalid labels")
         if any(type(row.get(k, False)) is not bool for k in EXCLUDED):
             raise ValueError("invalid item flag")
-        if row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated"):
+        if (row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated")
+                or "directive_ordering" in row):
             raise ValueError("incomplete ready item")
         if status != "open" or not any(item.startswith(e + ".") or parent == e for e in cfg.focus_epics):
             continue
