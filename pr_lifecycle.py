@@ -29,7 +29,8 @@ Only trusted input recruits: a PR is judged only when its author is trusted,
 and a GitHub review counts only from a trusted reviewer. Trusted = GitHub
 authorAssociation in `trusted_associations` (default OWNER, MEMBER,
 COLLABORATOR) or a login in `trusted_logins` / `verdict_logins`. A missing
-association is untrusted. A drive-by review or an outside author's PR on a
+association is untrusted. The GitHub Actions release exception below grants
+PR author trust only for a verified release head. A drive-by review or an outside author's PR on a
 public repo therefore recruits nothing.
 
 A verdict is a GitHub review (APPROVED / CHANGES_REQUESTED) by a trusted login
@@ -269,17 +270,39 @@ def seed_item(cfg: Config, pr: dict) -> str | None:
 
 def trusted(cfg: Config, login: str | None, association: str | None) -> bool:
     """A login whose GitHub input may recruit a job: a configured login, or a
-    trusted repo association. Missing association is untrusted."""
+    trusted repo association. Missing association is untrusted. The GitHub Actions release exception below grants
+PR author trust only for a verified release head."""
     if not login:
         return False
     return (login in cfg.trusted_logins or login in cfg.verdict_logins
             or association in cfg.trusted_associations)
 
 
+RELEASE_FILES = frozenset({
+    ".release-please-manifest.json", "CHANGELOG.md", "VERSION", "VERSION.txt",
+    "Cargo.toml", "Cargo.lock", "pyproject.toml", "uv.lock", "poetry.lock",
+    "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+})
+
+
+def release_candidate(cfg: Config, pr: dict) -> bool:
+    """Permit a detail read only. The listed branch cannot prove the diff."""
+    branch = pr.get("head_ref") or ""
+    return (cfg.forge == "github" and pr.get("author_is_bot") is True
+            and pr.get("author") in {"github-actions", "github-actions[bot]", "app/github-actions"}
+            and pr.get("cross_repository") is False
+            and not pr.get("draft") and pr["author"] not in cfg.skip_authors
+            and branch.startswith(("release-please--", "release-plz-", "release-plz/"))
+            and not any(branch.startswith(prefix) for prefix in cfg.skip_branch_prefixes
+                        if prefix != "release-please--"))
+
+
 def skipped(cfg: Config, pr: dict) -> bool:
     author = pr.get("author") or ""
-    return bool(pr.get("draft") or pr.get("author_is_bot") or author.endswith("[bot]")
-                or author in cfg.skip_authors
+    if pr.get("author_is_bot") or author.endswith("[bot]"):
+        return not (release_candidate(cfg, pr) and pr.get("release_head")
+                    and pr["release_head"] == pr.get("head") == pr.get("head_ref_oid"))
+    return bool(pr.get("draft") or author in cfg.skip_authors
                 or not trusted(cfg, author, pr.get("author_association"))
                 or any((pr.get("head_ref") or "").startswith(p) for p in cfg.skip_branch_prefixes))
 
@@ -599,8 +622,8 @@ def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime) -> l
         return rows
     for pr in inventory:
         if (pr.get("state", "OPEN") not in ("OPEN", "open") or pr.get("merged")
-                or pr.get("cross_repository") or skipped(cfg, {**pr, "draft": False})
-                or seed_item(cfg, pr)):
+                or pr.get("cross_repository") or release_candidate(cfg, pr)
+                or skipped(cfg, {**pr, "draft": False}) or seed_item(cfg, pr)):
             continue
         try:
             idle = (now - timestamp(pr.get("updated_at"))).total_seconds()
@@ -890,7 +913,7 @@ def list_open(cfg: Config) -> list[dict]:
 
 
 _DETAIL = """
- state isDraft updatedAt
+ state isDraft updatedAt headRefOid headRefName isCrossRepository
  files(first: 100) { totalCount pageInfo { hasNextPage } nodes { path changeType } }
  commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { contexts(first: 100) {
    pageInfo { hasNextPage }
@@ -978,9 +1001,25 @@ def workflow_change(files: dict | None) -> bool | None:
     return False
 
 
+def release_head(cfg: Config, pr: dict, node: dict) -> str | None:
+    """Bind a complete, release-only inventory to the same open branch and head."""
+    if (not release_candidate(cfg, pr) or node.get("state") != "OPEN"
+            or node.get("isDraft") is not False or node.get("isCrossRepository") is not False
+            or node.get("headRefName") != pr["head_ref"]
+            or node.get("headRefOid") != pr.get("head_ref_oid")
+            or workflow_change(node.get("files")) is not False):
+        return None
+    for file in node["files"]["nodes"]:
+        if (file["changeType"] not in {"ADDED", "MODIFIED", "CHANGED"}
+                or file["path"].rsplit("/", 1)[-1] not in RELEASE_FILES):
+            return None
+    return node.get("headRefOid")
+
+
 def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> list[dict]:
     keep_drafts = keep_drafts or cfg.stale_drafts
-    todo = [p for p in prs if not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
+    todo = [p for p in prs if release_candidate(cfg, p)
+            or not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
     out = []
     for start in range(0, len(todo), MAX_BATCH):
         batch = todo[start:start + MAX_BATCH]
@@ -1016,6 +1055,7 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
             out.append({**p, "head": commit.get("oid"), "last_commit_at": commit.get("committedDate"),
                         "checks": checks, "checks_complete": complete,
                         "workflow_change": workflow_change(node.get("files")),
+                        "release_head": release_head(cfg, p, node),
                         "reviews": [{"id": r.get("id"), "state": r["state"], "at": r.get("submittedAt"),
                                      "author": (r.get("author") or {}).get("login"),
                                      "association": r.get("authorAssociation"),
