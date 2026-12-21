@@ -1523,10 +1523,42 @@ def merge_reads(row, children=()):
     }
 
 
+def read_span(op):
+    return (f"sd read-stream: phase_span side=client category={op} "
+            "connect_ms=0 connect_to_reply_ms=1002 observed_ms=1003 failed=false\n").encode()
+
+
+@pytest.mark.parametrize("stderr", [
+    read_span("list"), read_span("show").replace(b"false", b"true"),
+    read_span("show") + b"warning", read_span("show") * 2,
+    read_span("show").replace(b"1002", b"unknown"),
+])
+def test_unverified_read_retains_reservation(tmp_path, monkeypatch, stderr):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    delivery = tmp_path / "event.json"
+    delivery.write_text(json.dumps(merged_event()))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[5])
+        doc = dict(schema="tracker-result/v1", ok=True, graph=cfg.graph, operation="show",
+                   data=[merge_row("demo-aa.2")], tasks=["demo-aa.2"], exit_code=0,
+                   error=None, phase="PREPARE", mutation_outcome="NOT_APPLICABLE")
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc).encode(), stderr)
+
+    monkeypatch.setattr(pl.subprocess, "run", run)
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    assert calls == ["show"]
+    assert delivery.exists()
+    assert [path.suffix for path in (tmp_path / "receipts").iterdir()] == [".read"]
+
+
 @pytest.mark.parametrize("forge", ["github", "forgejo"])
 @pytest.mark.parametrize("read_phase", ["PREPARE", "READ"])
+@pytest.mark.parametrize("slow", [False, True])
 @pytest.mark.parametrize("proof", [None, "After: verify rollout"])
-def test_merge_tick(tmp_path, monkeypatch, forge, read_phase, proof):
+def test_merge_tick(tmp_path, monkeypatch, forge, read_phase, proof, slow):
     config = tmp_path / "config.yaml"
     inbox = tmp_path / "events"
     inbox.mkdir()
@@ -1577,7 +1609,8 @@ merge_inbox: {inbox}
                    operation_id="a" * 32, recovery=None, reconcile="No automatic retry or store/credential change",
                    exit_code=0, error=None, phase="WRITE" if write else read_phase,
                    mutation_outcome="COMMITTED" if write else "NOT_APPLICABLE")
-        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc), "")
+        stderr = read_span(op) if slow and op in ("show", "list") else b""
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc).encode(), stderr)
 
     monkeypatch.setattr(pl.subprocess, "run", run)
     delivery = inbox / "event.json"

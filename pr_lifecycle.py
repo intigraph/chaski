@@ -1471,11 +1471,22 @@ def merge_targets(cfg: Config, event: dict):
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
 
 
+# Slow push reads emit one client span directly to stderr, outside the result envelope.
+_READ_SPAN = re.compile(
+    rb"sd read-stream: phase_span side=client category=(show|list) "
+    rb"connect_ms=\d+ connect_to_reply_ms=\d+ observed_ms=\d+ failed=false\n?"
+)
+
+
 def tracker(cfg: Config, *args):
     command = [*cfg.sd, "--quipu", cfg.quipu_url, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(command, capture_output=True, timeout=cfg.timeout_s, check=False)
-    if result.returncode or result.stderr.strip():
-        raise RuntimeError(f"tracker {args[0]} failed or returned diagnostics")
+    if result.returncode:
+        raise RuntimeError(f"tracker {args[0]} failed")
+    if result.stderr.strip():
+        span = _READ_SPAN.fullmatch(result.stderr) if isinstance(result.stderr, bytes) else None
+        if not span or span[1] != args[0].encode():
+            raise RuntimeError(f"tracker {args[0]} returned diagnostics")
     doc = json.loads(result.stdout)
     op = " ".join(args[:2]) if args[0] == "comments" else args[0]
     write = op in ("close", "comments add")
