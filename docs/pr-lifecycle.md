@@ -45,17 +45,35 @@ title, then the branch, then the body.
 For GitHub, optionally set `publication_dir` to the absolute path of the
 controller's trusted, read-only task ledger directory. Leave it unset unless
 the reader already has access to records for the configured project. The
-directory and files must share an owner and deny group and other writes.
+directory (0700) and regular files (0600, at most 1 MiB each) must belong
+to the reader's effective user. Symlinks anywhere in the path are rejected.
 Use a separate directory from the merge inbox. Keep the action stream private.
 
 When the title, branch and body have no item, a trusted same-repository
-`wt/eph-task-…` branch selects one `<job>.json` file (at most 1 MiB).
+`wt/<owner_job>` branch selects `<owner_job>.binding-v1.json` directly.
+The controller atomically publishes this UTF-8 JSON object only after it
+verifies a final, completed publication. Exactly these fields are required,
+each once.
+
+| Field | Required value |
+| --- | --- |
+| `version`, `forge` | Integer `1` and string `github` |
+| `repo`, `pr`, `branch`, `head` | Observed repository, positive integer PR number, exact branch and full lowercase 40-hex head |
+| `owner_job`, `publisher_job` | Valid `eph-task-` job names for the branch owner and final publisher |
+| `items` | Ordered array of one to five distinct item IDs matching configured prefixes |
+| `verified`, `final` | Both JSON `true` |
+
+A successor may publish a refreshed head on the original branch. The
+controller keeps the original task first even if the successor worked on
+another task. Only explicit trusted controller input can add items. Review
+and triage use the first item. Merge processing checks each item separately.
+
+Only a missing sidecar allows lookup of the legacy `<owner_job>.json`.
 The completed task must name one valid item. Its verified final `publication`,
 `publication_binding` and published `end_publication` must agree with the
-observed PR identity, including repository, number, branch and full head.
-A new head invalidates the match. Missing, archived, conflicting or unreadable
-records leave the PR unbound. The reader never enumerates jobs or searches
-the board to infer a binding.
+observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
+unbound even if the legacy record matches. The reader never enumerates jobs
+or searches the board to infer a binding.
 
 ### GitHub PRs without a visible work item
 
@@ -720,7 +738,7 @@ come from the branch and body. One to five distinct items qualify. More than
 five items or a linked delivery at the 20,000-character body cutoff are logged
 and retained before any tracker access. A title alone
 cannot close an item. When no explicit reference exists, the same optional
-private lookup can supply one merge target under the existing closure rules.
+private lookup can supply up to five merge targets under the same closure rules.
 The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base

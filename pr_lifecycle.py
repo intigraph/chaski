@@ -282,34 +282,69 @@ def _unique_fields(pairs):
     return fields
 
 
+_JOB = re.compile(r"eph-task-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]{1,20})?)")
+_MAX_TARGETS = 5
+
+
+def _read_publication(directory, name):
+    """Pin each path component and select the legacy file only on sidecar ENOENT."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    root, *parts = Path(directory).parts
+    parent = os.open(root, flags | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        info = os.fstat(parent)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("unsafe publication directory")
+        try:
+            fd = os.open(f"{name}.binding-v1.json", flags | os.O_NONBLOCK, dir_fd=parent)
+            sidecar = True
+        except FileNotFoundError:
+            fd = os.open(f"{name}.json", flags | os.O_NONBLOCK, dir_fd=parent)
+            sidecar = False
+    finally:
+        os.close(parent)
+    limit = 1024 * 1024
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_uid != os.geteuid() or info.st_size > limit):
+            raise ValueError("unsafe publication file")
+        data = stream.read(limit + 1)
+    if len(data) != info.st_size:
+        raise ValueError("publication size changed")
+    return sidecar, json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
+
+
 def _publication(cfg, repo, number, branch, head):
-    """Read only the controller's final record for this exact publication."""
+    """Return ordered items from the controller's final record for this exact publication."""
     if not cfg.publication_dir or cfg.forge != "github":
         return None
-    match = re.fullmatch(r"wt/(eph-task-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]{1,20})?))", branch)
-    if not match:
+    name = branch.removeprefix("wt/")
+    if not branch.startswith("wt/") or not _JOB.fullmatch(name):
         return None
-    name = match[1]
-    path = Path(cfg.publication_dir) / f"{name}.json"
-    limit = 1024 * 1024
     try:
-        directory = path.parent.lstat()
-        if not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o022:
-            return None
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or info.st_size > limit
-                    or info.st_uid != directory.st_uid):
-                return None
-            data = stream.read(limit + 1)
-        if len(data) != info.st_size:
-            return None
-        row = json.loads(data, object_pairs_hook=_unique_fields)
+        sidecar, row = _read_publication(cfg.publication_dir, name)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(row, dict):
         return None
+    if sidecar:
+        publisher, items = row.get("publisher_job"), row.get("items")
+        if (type(row.get("version")) is not int or type(row.get("pr")) is not int
+                or row.get("verified") is not True or row.get("final") is not True
+                or not isinstance(publisher, str) or not _JOB.fullmatch(publisher)
+                or not isinstance(items, list) or not 1 <= len(items) <= _MAX_TARGETS
+                or not all(isinstance(item, str) and cfg.item_re.fullmatch(item) for item in items)
+                or len(set(items)) != len(items)):
+            return None
+        expected = dict(version=1, forge="github", repo=repo, pr=number, branch=branch, head=head,
+                        owner_job=name, publisher_job=publisher, items=items, verified=True, final=True)
+        return tuple(items) if row == expected else None
+
     receipt = row.get("publication")
     binding = row.get("publication_binding")
     outcome = row.get("end_publication")
@@ -324,7 +359,7 @@ def _publication(cfg, repo, number, branch, head):
             or receipt.get("verified") is not True or receipt.get("final") is not True
             or outcome.get("state") != "published" or outcome.get("final") is not True):
         return None
-    return item
+    return (item,)
 
 
 def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
@@ -339,9 +374,8 @@ def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
             or not isinstance(branch, str) or pr.get("cross_repository") is not False
             or skipped(cfg, {**pr, "draft": False})):
         return None
-    if lookup is None:
-        return _publication(cfg, repo, number, branch, head)
-    return lookup(repo, number, branch, head)
+    items = _publication(cfg, repo, number, branch, head) if lookup is None else lookup(repo, number, branch, head)
+    return items[0] if items else None
 
 
 def trusted(cfg: Config, login: str | None, association: str | None) -> bool:
@@ -1463,9 +1497,7 @@ def merge_targets(cfg: Config, event: dict):
     # A title alone cannot authorize closure or be displaced by a private item.
     if (not items and cfg.publication_dir and not pr.get("title_has_item")
             and not cfg.item_re.search(pr.get("title") or "")):
-        item = _publication(cfg, repo, number, branch, head)
-        if item:
-            items[item] = None
+        items = _publication(cfg, repo, number, branch, head) or ()
     for item in items:
         key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
@@ -1662,7 +1694,7 @@ def drain_merges(cfg: Config, *, fresh=None):
             targets = list(merge_targets(cfg, event))
             if targets:
                 pr = event["pull_request"]
-                if len(targets) > 5 or len(pr.get("body") or "") >= 20000:
+                if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
                     print(f"pr-lifecycle: unresolved merge {path.name}: ambiguous or incomplete references",
                           file=sys.stderr)
                     continue
