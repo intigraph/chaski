@@ -1397,6 +1397,7 @@ def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetim
 def observe_merges(cfg: Config, now: dt.datetime):
     """Commit each repository watermark only after a complete scan and durable delivery."""
     inbox = Path(cfg.merge_inbox)
+    fresh = {}
     for repo in cfg.repos:
         source = [cfg.forge, cfg.forgejo_url if cfg.forge == "forgejo" else "github.com", cfg.graph, repo]
         key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
@@ -1418,10 +1419,14 @@ def observe_merges(cfg: Config, now: dt.datetime):
             for path, event in deliveries:
                 if not path.exists():
                     _publish_json(path, event)
+                    # Exclude overlap scans and pre-existing inbox deliveries.
+                    if timestamp(event["pull_request"]["merged_at"]) > through:
+                        fresh[path] = hashlib.sha256(json.dumps(event).encode()).digest()
             _publish_json(cursor, {"start": start.isoformat(), "through": now.isoformat()})
         except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
                 subprocess.TimeoutExpired) as exc:
             print(f"pr-lifecycle: unresolved merge scan {repo}: {type(exc).__name__}", file=sys.stderr)
+    return fresh
 
 
 POST_MERGE = re.compile(
@@ -1595,7 +1600,7 @@ def _reserve_receipt(path: Path, item: str, evidence: str):
     _sync_dir(path.parent)
 
 
-def apply_merge(cfg: Config, receipts: Path, read_key: str, targets):
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, observed=None):
     remaining = []
     for item, key, evidence in targets:
         done = receipts / key
@@ -1614,12 +1619,25 @@ def apply_merge(cfg: Config, receipts: Path, read_key: str, targets):
     for done, item, evidence, action in actions:
         pending = done.with_suffix(".pending")
         _reserve_receipt(pending, item, evidence)
-        if not done.exists() and action:
+        ran = action and not done.exists()
+        if ran:
             tracker(cfg, *action)
         pending.replace(done)
+        if ran and action[0] == "close" and observed is not None:
+            # tracker verified the committed close for this exact item. Neither
+            # the receipt nor a successful comment by itself establishes that.
+            # Never make a telemetry failure retry or interrupt tracker writes.
+            try:
+                _publish_json(receipts / ".natural-close", {
+                    "forge": cfg.forge, "event": read_key, "receipt": done.name,
+                    "item": item, "evidence": evidence, "merged_at": observed,
+                    "closed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                })
+            except OSError as exc:
+                print(f"pr-lifecycle: close observation unavailable: {type(exc).__name__}", file=sys.stderr)
 
 
-def drain_merges(cfg: Config):
+def drain_merges(cfg: Config, *, fresh=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
     receipts = inbox / "receipts"
@@ -1628,7 +1646,8 @@ def drain_merges(cfg: Config):
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
     for path in sorted(inbox.glob("*.json")):
         try:
-            event = json.loads(path.read_bytes())
+            payload = path.read_bytes()
+            event = json.loads(payload)
             targets = list(merge_targets(cfg, event))
             if targets:
                 pr = event["pull_request"]
@@ -1638,7 +1657,9 @@ def drain_merges(cfg: Config):
                     continue
                 read_key = event_id(event["repository"]["full_name"], pr["number"], pr["head"]["sha"],
                                     f"{cfg.forge}:merged")
-                apply_merge(cfg, receipts, read_key, targets)
+                is_new = fresh and fresh.get(path) == hashlib.sha256(payload).digest()
+                observed = pr.get("merged_at") if is_new else None
+                apply_merge(cfg, receipts, read_key, targets, observed=observed)
             path.unlink()
         except errors as exc:
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
@@ -1654,8 +1675,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         inventory = None
         if cfg.merge_inbox and not args.fixture:
-            observe_merges(cfg, dt.datetime.now(dt.timezone.utc))
-            drain_merges(cfg)
+            fresh = observe_merges(cfg, dt.datetime.now(dt.timezone.utc))
+            drain_merges(cfg, fresh=fresh)
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
         elif cfg.forge == "forgejo":
