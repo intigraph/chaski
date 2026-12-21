@@ -1673,6 +1673,7 @@ def test_linked_merge_budget(tmp_path, monkeypatch, capsys, count, failure):
         expected.extend(("close", item) for item in items)
     assert calls == expected
     receipts = tmp_path / "receipts"
+    assert not (receipts / ".natural-close").exists()  # retained delivery, not freshly observed
     assert len(list(receipts.glob("*.pending"))) == int(failure == "close")
     if failure == "close":
         for _, key, _ in list(pl.merge_targets(cfg, event))[:-1]:
@@ -1898,10 +1899,37 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, proof, act
         monkeypatch.setattr(pl, "_forgejo_get", lambda config, path: read(path))
     else:
         monkeypatch.setattr(pl.subprocess, "run", github)
-    for _ in range(2):
+    observation = tmp_path / "receipts" / ".natural-close"
+    for tick in range(2):
         assert pl.main(["--config", "fixture.yaml"]) == 0
         assert writes == [(action, "demo-aa.2")]
         assert not list(tmp_path.glob("*.json"))
+        if action == "comments":
+            assert not observation.exists()
+            continue
+        row = json.loads(observation.read_bytes())
+        assert row["merged_at"] == at and pl.timestamp(row["closed_at"]) >= now
+        assert row["forge"] == forge and row["item"] == "demo-aa.2"
+        assert row["event"] == pl.event_id("example/project", 12, H1, f"{forge}:merged")
+        assert row["receipt"] == pl.event_id("example/project", 12, H1, f"{forge}:merged:demo-aa.2")
+        assert row["evidence"] == f"{forge} example/project#12 head {H1} -> merged {H2}"
+        if tick == 0:
+            original = row
+        else:
+            assert row == original
+
+
+def test_close_telemetry_does_not_affect_delivery(tmp_path, monkeypatch, capsys):
+    cfg = replace(CFG, merge_inbox=str(tmp_path))
+    calls = []
+    monkeypatch.setattr(pl, "merge_action", lambda cfg, item, evidence: ("close", item, "--reason", evidence))
+    monkeypatch.setattr(pl, "tracker", lambda cfg, *args: calls.append(args[1]))
+    monkeypatch.setattr(pl, "_publish_json", lambda *args: (_ for _ in ()).throw(OSError()))
+    targets = [("demo-aa", "first", "reason"), ("demo-bb", "second", "reason")]
+    for _ in range(2):
+        pl.apply_merge(cfg, tmp_path, "event", targets, observed=NOW.isoformat())
+    assert calls == ["demo-aa", "demo-bb"]
+    assert capsys.readouterr().err.count("close observation unavailable") == 2
 
 
 def test_merge_no_anonymous_forgejo(monkeypatch):
