@@ -2144,3 +2144,105 @@ def test_publication_merge_delivery_once(publication, monkeypatch, tmp_path):
     assert [cmd for cmd, _ in calls] == ["show", "list", "search", "close"]
     assert calls[-1][1][0] == "demo-ab"
     assert not list(inbox.glob("*.json"))
+
+
+@pytest.fixture
+def sidecar(publication, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg, opened, event, legacy = publication
+    path = legacy.with_suffix(".binding-v1.json")
+    row = dict(version=1, forge="github", repo="example/project", pr=12, branch="wt/eph-task-test-12",
+               head=H1, owner_job="eph-task-test-12", publisher_job="eph-task-next-13",
+               items=["demo-ab", "demo-cd.2"], verified=True, final=True)
+    path.write_text(json.dumps(row))
+    path.chmod(0o600)
+    return cfg, opened, event, path, row
+
+
+@pytest.mark.parametrize("repair_item", ["demo-ab", "demo-zz"])
+def test_publication_successor(sidecar, repair_item):
+    cfg, opened, event, path, row = sidecar
+    (path.parent / f"{row['publisher_job']}.json").write_text(json.dumps(dict(item=repair_item)))
+    path.write_text(json.dumps(dict(row, head=H2, items=["demo-ab"])))
+    assert pl.seed_item(cfg, opened) is None
+    opened.update(head=H2, head_ref_oid=H2)
+    event["pull_request"]["head"]["sha"] = H2
+    assert pl.seed_item(cfg, opened) == "demo-ab"
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-ab"]
+
+
+@pytest.mark.parametrize("change", [
+    dict(version=True), dict(version=2), dict(extra=None), dict(forge="forgejo"), dict(repo="other/project"),
+    dict(pr=12.0), dict(pr=13), dict(head=H1.upper()), dict(branch="wt/eph-task-next-13"),
+    dict(owner_job="eph-task-next-13"), dict(publisher_job="../bad"), dict(publisher_job=None),
+    dict(verified=1), dict(final=False), dict(items=[]), dict(items="demo-ab"), dict(items=["demo-ab", []]),
+    dict(items=["demo-ab", "demo-ab"]), dict(items=["other-ab"]), dict(items=[f"demo-a{i}" for i in range(6)]),
+])
+def test_publication_invalid_sidecar_blocks_legacy(sidecar, change):
+    cfg, opened, event, path, row = sidecar
+    path.write_text(json.dumps(dict(row, **change)))
+    assert pl.seed_item(cfg, opened) is None
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_publication_unsafe_sidecar(sidecar, monkeypatch):
+    cfg, opened, _, path, row = sidecar
+    data = json.dumps(row)
+    for invalid in ('{"version":1,' + data[1:], data[:-1], data + " " * 1048576, "[]"):
+        path.write_text(invalid)
+        assert pl.seed_item(cfg, opened) is None
+    path.write_text(data)
+    path.chmod(0o640)
+    assert pl.seed_item(cfg, opened) is None
+    path.chmod(0o600)
+    path.parent.chmod(0o750)
+    assert pl.seed_item(cfg, opened) is None
+    path.parent.chmod(0o700)
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.os, "geteuid", lambda: -1)
+        assert pl.seed_item(cfg, opened) is None
+    other = path.rename(path.with_suffix(".other"))
+    path.symlink_to(other)
+    assert pl.seed_item(cfg, opened) is None
+    path.unlink()
+    path.mkdir()
+    assert pl.seed_item(cfg, opened) is None
+
+
+def test_publication_sidecar_precedence(sidecar):
+    cfg, opened, event, path, row = sidecar
+    assert pl.seed_item(cfg, opened) == row["items"][0]
+    assert pl.seed_item(cfg, dict(opened, body="demo-xy")) == "demo-xy"
+    assert pl.seed_item(cfg, dict(opened, cross_repository=True)) is None
+    assert pl.seed_item(cfg, dict(opened, author="stranger")) is None
+    assert not list(pl.merge_targets(replace(cfg, forge="forgejo"), event))
+    pr_data = event["pull_request"]
+    pr_data["title_has_item"] = True
+    assert not list(pl.merge_targets(cfg, event))
+    pr_data["body"] = "Closes demo-xy"
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-xy"]
+    pr_data.update(body="", title_has_item=False, labels=[{"name": "hold"}])
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_publication_sidecar_replay(sidecar, monkeypatch, tmp_path):
+    cfg, _, event, path, row = sidecar
+    path.write_text(json.dumps(dict(row, publisher_job=row["owner_job"])))
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == row["items"]
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    calls = []
+
+    def tracker(cfg, cmd, *args):
+        calls.append((cmd, args))
+        item = next(args[0] for op, args in reversed(calls) if op == "show")
+        return merge_reads(merge_row(item, description="Acceptance: receipt" if item == "demo-cd.2" else None)).get(cmd)
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    for i in range(2):
+        (inbox / f"{i}.json").write_text(json.dumps(event))
+        pl.drain_merges(replace(cfg, merge_inbox=str(inbox)))
+    assert [cmd for cmd, _ in calls] == ["show", "list", "search"] * 2 + ["close", "comments"]
+    assert calls[-2][1][0] == "demo-ab"
+    assert calls[-1][1][:2] == ("add", "demo-cd.2")
+    assert not list(inbox.glob("*.json"))
