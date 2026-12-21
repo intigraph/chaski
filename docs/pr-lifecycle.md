@@ -692,7 +692,10 @@ A timeout, unavailable index, partial or paged response, or 100 search hits
 even with `has_more=false` leaves the delivery unresolved. The exact list
 must return one matching row. Writes are `close ITEM --reason TEXT`
 and `comments add ITEM TEXT`. Require a successful result for that graph
-with no stderr diagnostics.
+with no stderr diagnostics. The sole exception is one successful read-stream
+client timing line for the matching `show` or `list` command. A slow read can
+emit this line independently of the result envelope. All envelope and
+eligibility checks still apply.
 
 ### Observation and recovery
 
