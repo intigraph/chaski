@@ -2246,3 +2246,15 @@ def test_publication_sidecar_replay(sidecar, monkeypatch, tmp_path):
     assert calls[-2][1][0] == "demo-ab"
     assert calls[-1][1][:2] == ("add", "demo-cd.2")
     assert not list(inbox.glob("*.json"))
+
+
+def test_publication_sidecar_without_legacy(sidecar):
+    cfg, opened, event, path, row = sidecar
+    (path.parent / f"{row['owner_job']}.json").unlink()
+    items = [f"demo-a{i}" for i in range(5)]
+    path.write_text(json.dumps(dict(row, items=items)))
+    assert pl.seed_item(cfg, opened) == items[0]
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == items
+    alias = path.parent / "alias"
+    alias.symlink_to(path.parent, target_is_directory=True)
+    assert pl.seed_item(replace(cfg, publication_dir=str(alias)), opened) is None
