@@ -815,7 +815,7 @@ def test_forgejo_pagination_and_failed_details_never_emit():
 def test_forgejo_configuration(tmp_path):
     text = "repos: [owner/infra]\nforge: forgejo\nforgejo_url: https://forge.example\n"
     cfg = pl.load_config(_write(tmp_path, text))
-    assert cfg.forge == "forgejo" and cfg.forgejo_token_env == "FORGEJO_TOKEN"
+    assert (cfg.forge, cfg.forgejo_token_env) == ("forgejo", "FORGEJO_TOKEN")
     for bad in ("https://user:secret@forge.example", "file:///tmp/x", "https://forge.example/a",
                 "https://forge.example?token=secret", ""):
         with pytest.raises(pl.ConfigError):
@@ -849,7 +849,7 @@ def test_forgejo_cli_selects_reader_and_failure_prints_no_records(tmp_path, monk
     monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: reader(cfg, get))
     assert pl.main(["--config", str(config)]) == 0
     [record] = json.loads(capsys.readouterr().out)
-    assert record["action"]["forge"] == "forgejo"
+    assert record["action"]["forge"] == FJ.forge
 
     def failed(cfg):
         raise RuntimeError("incomplete read")
@@ -1302,9 +1302,10 @@ def test_forgejo_churn_preempts_green_merge_and_backstop():
     get, _, _ = forgejo_api(reviews=reviews, statuses=[FJ_GREEN])
     routed, ordinary = pl.forgejo_prs(cfg, get)
     [record] = pl.records(cfg, [routed], NOW)
-    assert record["action"]["forge"] == "forgejo" and record["work_kind"] == "lead"
+    assert record["action"]["forge"] == FJ.forge and record["work_kind"] == "lead"
     assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
     row = backstop.classify(cfg, backstop.Settings(), routed, NOW)
+    assert row["forge"] == cfg.forge
     assert row["class"] == "review-churn" and row["job"] is None
 
 
@@ -1935,9 +1936,12 @@ def test_merge_missing_dependent(monkeypatch):
         pl.merge_action(CFG, "demo-aa", H2, ("example/project", 12))
 
 
-@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("forge, sort", [
+    ("github", "sort=updated&direction=desc&per_page=50"),
+    ("forgejo", "sort=recentupdate&limit=50"),
+])
 @pytest.mark.parametrize("proof, action", [("", "close"), ("Acceptance: verify", "comments")])
-def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, proof, action):
+def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, sort, proof, action):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     forge=forge, merge_inbox=str(tmp_path))
     monkeypatch.setattr(pl, "load_config", lambda path: cfg)
@@ -1953,7 +1957,6 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, proof, act
     def read(path):
         if path.endswith("/12"):
             return pr
-        sort = "sort=recentupdate&limit=50" if forge == "forgejo" else "sort=updated&direction=desc&per_page=50"
         assert path.startswith(f"repos/example/project/pulls?state=closed&{sort}&page=")
         return [pr] if path.endswith("page=1") else []
 
@@ -1969,11 +1972,9 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, proof, act
         writes.append((cmd, args[0] if cmd == "close" else args[1]))
 
     monkeypatch.setattr(pl, "tracker", tracker)
-    if forge == "forgejo":
-        monkeypatch.setenv(cfg.forgejo_token_env, "fixture")
-        monkeypatch.setattr(pl, "_forgejo_get", lambda config, path: read(path))
-    else:
-        monkeypatch.setattr(pl.subprocess, "run", github)
+    monkeypatch.setenv(cfg.forgejo_token_env, "fixture")
+    monkeypatch.setattr(pl, "_forgejo_get", lambda config, path: read(path))
+    monkeypatch.setattr(pl.subprocess, "run", github)
     observation = tmp_path / "receipts" / ".natural-close"
     for tick in range(2):
         assert pl.main(["--config", "fixture.yaml"]) == 0

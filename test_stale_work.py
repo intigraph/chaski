@@ -47,6 +47,14 @@ def events(conn):
     return [json.loads(r[0]) for r in conn.execute("SELECT payload FROM outbox ORDER BY rowid")]
 
 
+def test_unsupported_forge_does_not_recruit(conn, cfg, row):
+    cfg["stale_work"]["recruit_enabled"] = True
+    row["forge"] = "gitlab"
+    with pytest.raises(ValueError, match="unsupported forge"):
+        sw.receive(conn, cfg, lapse(row, 24), at(24))
+    assert not events(conn)
+
+
 @pytest.mark.parametrize("forge,draft", [("github", True), ("forgejo", False)])
 def test_progression_and_replay(conn, cfg, row, forge, draft, tmp_path):
     cfg["stale_work"]["recruit_enabled"] = True
