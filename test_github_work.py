@@ -233,7 +233,7 @@ elif a[0] == "list":
     ("New-Owner/.project_1", [], "New-Owner/.project_1"),
     (REPO, ["repo:" + REPO], REPO),
     ("new/project", ["repo:old/project", "repo:new/project"], "new/project"),
-    (None, [], None),
+    (None, ["automation,repo:old/project"], None),
     ("bad_owner/project", [], None),
     ("owner/...", [], None),
 ])
@@ -282,8 +282,22 @@ def test_repo_cache_across_deliveries(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "_run", run)
     for now, expected in [(0, "one/project"), (299, "one/project"), (300, "two/project")]:
         ledger = gw.Ledger(cfg.ledger)
-        assert gw.canonical_repo(cfg.repos[REPO], ledger, now) == expected
+        assert gw.canonical_repo(REPO, None, ledger, now) == expected
         ledger.close()
+
+
+def test_repo_cache_is_scoped_to_forge(tmp_path, monkeypatch):
+    ledger = gw.Ledger(tmp_path / "work.db")
+
+    def read(reader, path):
+        assert path == f"repos/{REPO}"
+        assert reader.timeout_s == 5
+        return {"full_name": reader.forgejo_url.split("//")[1].split(".")[0] + "/project"}
+
+    monkeypatch.setattr(gw.pl, "_forgejo_get", read)
+    for owner in ("one", "two"):
+        assert gw.canonical_repo(REPO, f"https://{owner}.example", ledger, 0) == f"{owner}/project"
+    ledger.close()
 
 
 def test_end_to_end_emitter_command_sink_receiver(tmp_path):

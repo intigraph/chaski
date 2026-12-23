@@ -507,10 +507,9 @@ def dedupe_label(rid: str) -> str:
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?![.]+$)[A-Za-z0-9._-]+")
 
 
-def canonical_repo(rules: gr.RepoConfig, ledger: Ledger, now: float) -> str | None:
+def canonical_repo(repo: str, forgejo_url: str | None, ledger: Ledger, now: float) -> str | None:
     """Cache forge-confirmed names across the receiver's one-event processes."""
-    repo = rules.name
-    origin = rules.forgejo_url or "https://github.com"
+    origin = forgejo_url or "https://github.com"
     if any(part in (".", "..") for part in repo.split("/")):
         return None
     try:
@@ -519,7 +518,7 @@ def canonical_repo(rules: gr.RepoConfig, ledger: Ledger, now: float) -> str | No
             (origin, repo, now)).fetchone()
         if cached:
             return cached[0] if REPO_NAME.fullmatch(cached[0]) else None
-        if rules.forgejo_url:
+        if forgejo_url:
             reader = pl.Config(repos=(repo,), forge="forgejo", forgejo_url=origin, timeout_s=5)
             data = pl._forgejo_get(reader, f"repos/{repo}")
         else:
@@ -541,7 +540,10 @@ class SeedsItems:
 
     def __init__(self, conf: dict, administrator: str):
         self.prefix = list(conf.get("argv_prefix") or ["sd"])
-        self.labels = list(conf.get("labels") or ["chaski-github"])
+        # Seeds splits -l on commas. Static defaults may name an old owner.
+        defaults = conf.get("labels") or ["chaski-github"]
+        self.labels = [label for label in map(str.strip, ",".join(defaults).split(","))
+                       if label and not label.startswith("repo:")]
         self.priority = str(conf.get("priority", 1))
         self.parent = conf.get("parent")
         self.env = dict(conf.get("env") or {})
@@ -558,10 +560,10 @@ class SeedsItems:
             labels = issues[0].get("labels")
         else:
             ledger.upsert(req, "filing", now)
-            # Static defaults can name a different repo or a former owner.
-            labels = [label for label in self.labels if not label.startswith("repo:")]
-            labels.extend([dedupe_label(req["request_id"]), f"job:{req['kind']}"])
-            name = canonical_repo(cfg.repos[req["repo"]], ledger, now)
+            labels = [*self.labels, dedupe_label(req["request_id"]), f"job:{req['kind']}"]
+            repo = req["repo"]
+            origin = cfg.repos[repo].forgejo_url if req.get("forge") == "forgejo" else None
+            name = canonical_repo(repo, origin, ledger, now)
             if name:
                 labels.append(f"repo:{name}")
             wid = self._create(req, labels)
