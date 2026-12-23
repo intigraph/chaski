@@ -759,7 +759,11 @@ across restarts to suppress redelivery even if an item is reopened.
 An unresolved delivery stays in the inbox and logs to stderr while other
 items continue. A `.read` receipt reserves the merge budget before the first
 read, across duplicate deliveries, changed references and restarts. Keep it
-even after a timeout. Reconcile unresolved reads manually. A pending receipt
+even after a timeout. Forgejo can resume a legacy reservation once when the
+ordered targets and merge evidence match exactly. It skips verified completed
+receipts and creates an exclusive `.started` receipt before any tracker lookup.
+Keep this receipt alongside `.read`. If processing stops after that claim,
+reconcile unresolved reads manually. A pending receipt
 means the write outcome needs review.
 Check the item's history against the receipt before marking it complete
 by removing the pending suffix. A pending receipt alone never authorizes replay.

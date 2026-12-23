@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import functools
 import hashlib
 import json
@@ -1643,20 +1644,57 @@ def _reserve_receipt(path: Path, item: str, evidence: str):
     _sync_dir(path.parent)
 
 
+def _matching_receipt(path, item, evidence):
+    """Only absence or an exact, private receipt is a known state."""
+    expected = f"{item} {evidence}\n".encode()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe merge receipt")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if stream.read(len(expected) + 1) != expected:
+            raise ValueError("mismatched merge receipt")
+    return True
+
+
 def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, observed=None):
+    targets = list(targets)
+    if not targets:
+        return
     remaining = []
     for item, key, evidence in targets:
         done = receipts / key
-        if done.exists():
-            continue
-        if done.with_suffix(".pending").exists():
+        try:
+            done.with_suffix(".pending").lstat()
+        except FileNotFoundError:
+            pass
+        else:
             raise RuntimeError("merge receipt requires reconciliation")
-        remaining.append((item, done, evidence))
-    if not remaining:
-        return
+        if not _matching_receipt(done, item, evidence):
+            remaining.append((item, done, evidence))
 
-    # Reserve once per merge, even across crashes or edited PR bodies.
-    _reserve_receipt(receipts / f"{read_key}.read", " ".join(row[0] for row in remaining), remaining[0][2])
+    reservation = receipts / f"{read_key}.read"
+    items = " ".join(row[0] for row in targets)
+    evidence = targets[0][2]
+    if cfg.forge == "forgejo":
+        # Legacy reservations bind the entire ordered batch, including completed
+        # siblings. A separate exclusive claim survives crashes and failed reads.
+        if not _matching_receipt(reservation, items, evidence):
+            if len(remaining) != len(targets):
+                raise ValueError("missing merge reservation")
+            _reserve_receipt(reservation, items, evidence)
+        if not remaining:
+            return
+        _reserve_receipt(reservation.with_suffix(".started"), items, evidence)
+    else:
+        if not remaining:
+            return
+        _reserve_receipt(reservation, items, evidence)
     # Finish every bounded lookup before writing anything.
     actions = [(done, item, evidence, merge_action(cfg, item, evidence)) for item, done, evidence in remaining]
     for done, item, evidence, action in actions:
