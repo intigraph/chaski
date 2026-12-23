@@ -57,6 +57,8 @@ from pathlib import Path
 
 import yaml
 
+from forge_providers import provider_for
+
 AEGIS = "http://aegis.gastown.local/ontology/"
 
 # Read-only ownership crosswalk a389be53; unmapped GitHub terms stay explicit
@@ -361,15 +363,15 @@ def _repo_config(name: str, d: dict) -> RepoConfig:
 def item_key(kind: str, repo: str, subject: str, revision: str, forge: str = "github") -> str:
     if kind not in KINDS:
         raise ValueError(f"unknown work kind {kind!r}")
-    if forge not in {"github", "forgejo"} or (forge == "forgejo" and kind != "triage"):
+    if not provider_for(forge).supports_work(kind):
         raise ValueError("Forgejo work requests support only default-branch triage")
     return f"{forge}:{kind}:{repo}:{subject}:{revision}"
 
 
 def parse_item(item: str) -> tuple[str, str, str, str]:
     parts = item.split(":")
-    if (len(parts) != 5 or parts[0] not in {"github", "forgejo"} or parts[1] not in KINDS
-            or not REPO.match(parts[2]) or (parts[0] == "forgejo" and parts[1] != "triage")):
+    if (len(parts) != 5 or parts[1] not in KINDS
+            or not REPO.match(parts[2]) or not provider_for(parts[0]).supports_work(parts[1])):
         raise ValueError(f"not a github work item key: {item!r}")
     return parts[1], parts[2], parts[3], parts[4]
 
@@ -786,7 +788,7 @@ def triage_decision(repo_cfg: RepoConfig, sha: str, failed: list[dict], forge: s
         return None
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError("triage needs an exact commit")
-    etype = {"github": "GitHubWorkflowRun", "forgejo": "ForgejoWorkflowRun"}[forge]
+    etype = provider_for(forge).workflow_type
     qualifying = [r for r in failed if r.get("type") == etype
                   and r.get("name") in repo_cfg.required_checks
                   and r.get("conclusion") in {"failure", "timed_out"}]
@@ -1224,8 +1226,7 @@ def record_for(cfg: Config, d: Decision) -> dict:
                "administrator": cfg.administrator, "facts": d.facts}
     if kind == "conflict":
         request["assignee"] = assignee
-    if d.item.startswith("forgejo:"):
-        request["forge"] = "forgejo"
+    request.update(provider_for(d.item.partition(":")[0]).action_fields)
     rec = {"item": d.item, "verdict": d.verdict, "work_kind": kind, "assignee": assignee,
            "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))}
     if d.verdict == READY:

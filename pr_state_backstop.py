@@ -10,7 +10,8 @@ readers as chaski-pr-lifecycle, and puts each one in one class:
     draft-or-stale      draft, or no commit for N days   -> task: finish-or-close
 
 A PR that is held (hold label, operator hold, desk item, active lead ruling)
-gets no action and names its holder. Anything else (pending, armed, queued,
+gets no job. Idle mode reports the holder once per UTC day.
+Anything else (pending, armed, queued,
 change requested, unreadable) also gets none. Unknown never acts.
 
 Two modes:
@@ -44,6 +45,7 @@ from pathlib import Path
 import yaml
 
 import pr_lifecycle as pl
+from forge_providers import provider_for, repository_from_identity
 from chaski_version import add_version_argument
 
 CONDITION = "pr_state_backstop"
@@ -69,6 +71,8 @@ class Settings:
     per_tick: int = 2
     per_hour: int = 6
     stale_days: int = 3
+    stale_hours: dict[str, int] = field(default_factory=dict)
+    label_owners: dict[str, str] = field(default_factory=dict)
     held_labels: frozenset[str] = frozenset({"hold", "needs-stiwi", "desk"})
     held_items: dict = field(default_factory=dict)
     held_prs: dict = field(default_factory=dict)
@@ -79,7 +83,7 @@ def load_settings(path: Path | str) -> Settings:
     doc = yaml.safe_load(Path(path).read_text()) or {}
     if not isinstance(doc, dict):
         raise pl.ConfigError("settings must be a mapping")
-    known = {"enabled", "per_tick", "per_hour", "stale_days", "held_labels", "holds", "diff_bound_repos"}
+    known = {"enabled", "per_tick", "per_hour", "stale_days", "stale_hours", "held_labels", "holds", "diff_bound_repos"}
     if set(doc) - known:
         raise pl.ConfigError(f"unknown settings: {sorted(set(doc) - known)}")
     enabled = doc.get("enabled", False)
@@ -98,11 +102,17 @@ def load_settings(path: Path | str) -> Settings:
             raise pl.ConfigError(f"{key} must be a list of non-empty strings")
         return frozenset(v)
 
+    hours = doc.get("stale_hours", {})
+    if not isinstance(hours, dict) or ("stale_hours" in doc and not hours) or not all(
+            isinstance(repo, str) and pl.REPO_RE.fullmatch(repo.split(":", 1)[-1])
+            and type(value) is int and value > 0 for repo, value in hours.items()):
+        raise pl.ConfigError("stale_hours must map repositories to positive integer hours")
+
     holds = doc.get("holds") or {}
-    if not isinstance(holds, dict) or set(holds) - {"items", "prs"}:
-        raise pl.ConfigError("holds takes items and prs mappings")
+    if not isinstance(holds, dict) or set(holds) - {"items", "prs", "labels"}:
+        raise pl.ConfigError("holds takes items, prs and labels mappings")
     tables = {}
-    for key in ("items", "prs"):
+    for key in ("items", "prs", "labels"):
         table = holds.get(key) or {}
         if not isinstance(table, dict) or not all(
                 isinstance(k, str) and k and isinstance(v, str) and v.strip() for k, v in table.items()):
@@ -112,6 +122,7 @@ def load_settings(path: Path | str) -> Settings:
     if not all(pl.REPO_RE.fullmatch(r) for r in repos):
         raise pl.ConfigError("diff_bound_repos must be owner/name")
     return Settings(enabled=enabled, per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
+                    stale_hours=hours, label_owners=tables["labels"],
                     stale_days=bounded("stale_days", 3, 90),
                     held_labels=names("held_labels", ("hold", "needs-stiwi", "desk")),
                     held_items=tables["items"], held_prs=tables["prs"], diff_bound_repos=repos)
@@ -131,20 +142,24 @@ def item_of(cfg: pl.Config, pr: dict) -> str | None:
 
 def identity(pr: dict) -> str:
     forge = pr.get("forge", "github")
-    return pr["repo"] if forge == "github" else f"{forge}:{pr['repo']}"
+    return provider_for(forge).identity(pr["repo"])
 
 
 def holder(cfg: pl.Config, settings: Settings, pr: dict, item: str | None) -> str | None:
     if pr.get("labels_complete") is False:
         return "labels-unreadable"
-    for name in sorted(pr.get("labels") or ()):
-        if name in cfg.hold_labels or name in settings.held_labels:
-            return f"label:{name}"
     key = f"{identity(pr)}#{pr['number']}"
     if key in settings.held_prs:
         return settings.held_prs[key]
     if item and item in settings.held_items:
         return settings.held_items[item]
+    labels = sorted(pr.get("labels") or ())
+    for name in labels:
+        if name in settings.label_owners:
+            return settings.label_owners[name]
+    for name in labels:
+        if name in cfg.hold_labels or name in settings.held_labels:
+            return f"label:{name}"
     return None
 
 
@@ -168,11 +183,13 @@ def _approved(cfg: pl.Config, pr: dict, verdicts: list[str]) -> bool:
     if verdicts and verdicts[-1] == "approve":
         return True
     return (not verdicts and pr.get("review_mode") == "none"
-            and (pr.get("forge", "github") != "github" or pr.get("workflow_change") is False))
+            and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False))
 
 
 def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> dict:
     """One census row: class, job, action, item and holder for this PR."""
+    if provider_for(pr.get("forge", "github")) is not cfg.provider:
+        raise ValueError("PR forge differs from configuration")
     item = item_of(cfg, pr)
     row = {"forge": pr.get("forge", "github"), "repo": pr["repo"], "pr": pr["number"],
            "head": pr.get("head"), "item": item, "held_by": None, "class": "unknown", "job": None,
@@ -188,13 +205,40 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         return done("not-judged")
     if not isinstance(row["head"], str) or not pl.SHA_RE.fullmatch(row["head"]):
         return done("unknown")
+    if pr.get("merged", False) is not False or pr.get("state", "open") not in ("open", "OPEN"):
+        return done("not-judged")
+    if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
+        return done("unknown")
+    if settings.stale_hours:
+        hours = settings.stale_hours.get(identity(pr))
+        if hours is None or pr.get("draft"):
+            return done("not-judged")
+        if pr.get("labels_complete") is not True:
+            return done("unknown")
+
+        def recent(stamps):
+            return (now - max(map(pl.timestamp, stamps))).total_seconds() <= hours * 3600
+
+        def entries(*groups):
+            return [e["at"] for g in groups for e in pr.get(g) or () if e.get("at") is not None]
+
+        # A re-arm, queue entry, notice or comment does not repair a red or
+        # conflicted head or lift a hold. Only a commit or check run does.
+        try:
+            work = recent([pr.get("last_commit_at"), *entries("checks")])
+            activity = recent([pr.get("updated_at"), *entries("reviews", "comments")])
+        except ValueError:
+            return done("unknown")
+        blocked = holder(cfg, settings, pr, item) or pl.check_state(pr) == "red" or _conflicted(pr)
+        if work or (activity and not blocked):
+            return done("recent")
     row["held_by"] = holder(cfg, settings, pr, item)
     if row["held_by"]:
+        if settings.stale_hours:
+            row.update(action="hold-notice", day=now.astimezone(dt.UTC).date().isoformat())
         return done("held")
     if pl.queued(pr):
         return done("queued")
-    if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
-        return done("unknown")  # head moved between reads
     if pl.churn_counts(cfg, pr):
         return done("review-churn")
     checks = pl.check_state(pr)
@@ -213,13 +257,14 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         if _approved(cfg, pr, verdicts):
             return done("armed" if pr.get("auto_merge") else "unarmed")
         return done("unreviewed")
-    if _stale(settings, pr, now):
+    if not settings.stale_hours and _stale(settings, pr, now):
         return done("draft-or-stale")
     return done("pending")
 
 
 def event_id(row: dict) -> str:
-    key = f"{row['forge']}:{row['repo']}|{row['pr']}|{row['head']}|{row['class']}"
+    scope = row.get("day", row["head"])
+    key = f"{row['forge']}:{row['repo']}|{row['pr']}|{scope}|{row['class']}"
     return hashlib.sha256(f"chaski.pr-state-backstop/v1\n{key}".encode()).hexdigest()
 
 
@@ -228,10 +273,13 @@ def action_of(settings: Settings, row: dict, now: dt.datetime, mode: str) -> dic
               "pr": row["pr"], "head": row["head"], "class": row["class"], "job": row["job"],
               "action": row["action"], "item": row["item"], "reason": f"pr-state-{row['class']}",
               "mode": mode, "observed_at": now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if row["action"] == "hold-notice":
+        action.update(held_by=row["held_by"], day=row["day"])
     if row["job"] == "arm":
         # Forgejo never uses merge_when_checks_succeed: pr-risk merges at complete green.
-        action["lane"] = "pr-risk-arm" if row["forge"] == "github" else "pr-risk-merge"
-        action["diff_bound"] = row["forge"] == "github" and row["repo"] in settings.diff_bound_repos
+        provider = provider_for(row["forge"])
+        action["lane"] = provider.landing_lane
+        action["diff_bound"] = provider.supports_diff_bound and row["repo"] in settings.diff_bound_repos
     return action
 
 
@@ -253,7 +301,7 @@ def read_jobs(path: Path) -> tuple[set, set]:
         if (repo is not None and not isinstance(repo, str)) or (number is not None and type(number) is not int) \
                 or (item is not None and not isinstance(item, str)):
             raise Unreadable("job entry malformed")
-        valid_pr = (repo and pl.REPO_RE.fullmatch(repo.removeprefix("forgejo:"))
+        valid_pr = (repo and pl.REPO_RE.fullmatch(repository_from_identity(repo))
                     and number is not None and number > 0)
         valid_item = item and not re.search(r"\s", item)
         if not (valid_pr or valid_item):
@@ -296,16 +344,18 @@ def admit(settings: Settings, rows: list[dict], live: tuple[set, set], ledger: l
             raise Unreadable("ledger time unreadable") from exc
         if at.tzinfo is None:
             raise Unreadable("ledger time has no zone")
-        recent += at > hour_ago
+        recent += at > hour_ago and r.get("action") != "hold-notice"
     budget = None if one_shot else max(0, min(settings.per_tick, settings.per_hour - recent))
-    live_prs, live_items = live
+    live_prs, live_items = map(set, live)
     out = {}
     for row in rows:
-        if row["job"] is None:
+        if row["action"] == "none":
             continue
         eid = event_id(row)
         if eid in seen or eid in out:
             out[eid] = "deduped-ledger"
+        elif row["action"] == "hold-notice":
+            out[eid] = "admit"
         elif (identity(row), row["pr"]) in live_prs or (row["repo"], row["pr"]) in live_prs \
                 or (row["item"] and row["item"] in live_items):
             out[eid] = "deduped-live"
@@ -313,6 +363,9 @@ def admit(settings: Settings, rows: list[dict], live: tuple[set, set], ledger: l
             out[eid] = "capped"
         else:
             out[eid] = "admit"
+            live_prs.add((identity(row), row["pr"]))
+            if row["item"]:
+                live_items.add(row["item"])
             if budget is not None:
                 budget -= 1
     return out
@@ -320,7 +373,7 @@ def admit(settings: Settings, rows: list[dict], live: tuple[set, set], ledger: l
 
 # ---------------------------------------------------------------- read
 
-_EXTRA = ("mergeable mergeStateStatus autoMergeRequest { enabledAt } "
+_EXTRA = ("state isDraft updatedAt mergeable mergeStateStatus autoMergeRequest { enabledAt } "
           "commits(last: 1) { nodes { commit { oid committedDate } } }")
 
 
@@ -343,6 +396,9 @@ def github_prs(cfg: pl.Config) -> list[dict]:
             if commit.get("oid") != p.get("head"):
                 p["head"] = None  # moved between reads: unknown
                 continue
+            if (node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]
+                    or node.get("updatedAt") != p.get("updated_at")):
+                p["updated_at"] = None
             p.update(mergeable=node.get("mergeable"), merge_state=node.get("mergeStateStatus"),
                      auto_merge=node.get("autoMergeRequest") is not None,
                      last_commit_at=commit.get("committedDate"))
@@ -360,7 +416,6 @@ def github_prs(cfg: pl.Config) -> list[dict]:
 def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get) -> list[dict]:
     prs = pl.forgejo_prs(cfg, get, keep_drafts=True)
     for p in prs:
-        p["forge"] = "forgejo"
         if p["draft"]:
             continue
         commit = get(cfg, f"repos/{p['repo']}/git/commits/{p['head']}")
@@ -372,10 +427,9 @@ def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get) -> list[dict]:
 def read_all(configs: list[pl.Config]) -> list[dict]:
     prs = []
     for cfg in configs:
-        batch = forgejo_prs(cfg) if cfg.forge == "forgejo" else github_prs(cfg)
+        batch = cfg.provider.census(cfg, github_prs, forgejo_prs)
         batch = pl.add_review_modes(cfg, batch)
-        if cfg.forge == "github":
-            batch = pl.add_merge_proofs(cfg, batch)
+        batch = cfg.provider.merge_proofs(cfg, batch, pl.add_merge_proofs)
         prs.extend((cfg, p) for p in batch)
     return prs
 
@@ -399,7 +453,16 @@ def _locked_ledger(path: Path):
 
 def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.datetime, out=None) -> int:
     out = out or sys.stdout
-    rows = [classify(cfg, settings, pr, now) for cfg, pr in judged]
+    rows = []
+    observed = {}
+    for cfg, pr in judged:
+        key = identity(pr), pr["number"]
+        if key in observed:
+            if observed[key] != pr:
+                raise Unreadable("conflicting observations for one pull request")
+            continue
+        observed[key] = pr
+        rows.append(classify(cfg, settings, pr, now))
     mode = "backlog" if args.backlog else "tick"
     dispatching = not args.backlog or args.execute
     if dispatching and not settings.enabled:
@@ -419,7 +482,7 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
                 verdicts = admit(settings, rows, live, read_ledger(stream), now, one_shot=True)
                 stream.seek(0, 2)
                 for row in rows:
-                    if row["job"] and verdicts.get(event_id(row)) == "admit":
+                    if row["action"] != "none" and verdicts.get(event_id(row)) == "admit":
                         stream.write(json.dumps(action_of(settings, row, now, mode), sort_keys=True) + "\n")
                 stream.flush()
         else:
@@ -433,13 +496,13 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
     if args.backlog:
         print("\t".join(CENSUS), file=out)
         for row in sorted(rows, key=lambda r: (r["forge"], r["repo"], r["pr"])):
-            if row["job"] is None:
+            if row["action"] == "none":
                 dispatch = "none"
             elif not args.execute:
                 dispatch = f"dry-run:{verdicts[event_id(row)]}" if verdicts else "dry-run"
             else:
                 dispatch = {"admit": "queued"}.get(verdicts[event_id(row)], verdicts[event_id(row)])
-            repo = row["repo"] if row["forge"] == "github" else f"{row['forge']}:{row['repo']}"
+            repo = identity(row)
             print("\t".join([repo, str(row["pr"]), row["class"], row["action"], row["item"] or "-",
                              row["held_by"] or "-", dispatch]), file=out)
         counts: dict[str, int] = {}
@@ -448,10 +511,12 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
         print("pr-state-backstop: " + " ".join(f"{k}={v}" for k, v in sorted(counts.items())), file=sys.stderr)
         return 0
     actions = [action_of(settings, row, now, mode) for row in rows
-               if row["job"] and verdicts.get(event_id(row)) == "admit"]
+               if row["action"] != "none" and verdicts.get(event_id(row)) == "admit"]
     if args.emitter:
-        records = [{"item": f"{a['forge']}:{a['repo']}#{a['pr']}@{a['head']}:{a['class']}", "verdict": "READY",
-                    "event_id": a["event_id"], "work_kind": a["job"], "evidence": a["reason"], "action": a}
+        records = [{"item": f"{a['forge']}:{a['repo']}#{a['pr']}@{a.get('day', a['head'])}:{a['class']}",
+                    "verdict": "READY",
+                    "event_id": a["event_id"], "work_kind": a["job"] or "hold-notice", "evidence": a["reason"],
+                    "action": a}
                    for a in actions]
         print(json.dumps(records, sort_keys=True), file=out)
     else:
@@ -481,6 +546,9 @@ def main(argv: list[str] | None = None) -> int:
         configs = [pl.load_config(c) for c in args.config]
         if len({c.forge for c in configs}) != len(configs):
             raise pl.ConfigError("one config per forge")
+        configured = {identity({"forge": c.forge, "repo": repo}) for c in configs for repo in c.repos}
+        if set(settings.stale_hours) - configured:
+            raise pl.ConfigError("stale_hours names an unconfigured repository")
         if args.fixture:
             by_forge = {c.forge: c for c in configs}
             judged = []

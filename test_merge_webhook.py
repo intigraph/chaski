@@ -9,6 +9,7 @@ import pytest
 
 import merge_webhook as hook
 import pr_lifecycle as pl
+from test_pr_lifecycle import merge_reads, merge_row
 
 SECRET = b"test-only-key-for-offline-fixtures-123"
 GRAPH = "https://tracker.example/project"
@@ -39,17 +40,16 @@ merge_inbox: {inbox}
     repo = {"full_name": "example/project"}
     pr = {"state": "closed", "merged": True, "number": 12, "merge_commit_sha": "b" * 40,
           "merged_at": dt.datetime.now(dt.UTC).isoformat(), "base": {"repo": dict(repo)},
-          "head": {"ref": "fix/demo-aa", "sha": "a" * 40}, "user": {"login": "dev"},
+          "head": {"ref": "fix/demo-aa", "sha": "a" * 40, "repo": dict(repo)}, "labels": [], "user": {"login": "dev"},
           "title": "private title", "body": None}
     event = {"action": "closed", "repository": repo, "pull_request": pr}
 
     def send(data=None, signing_key=SECRET, suffix=b"", source=forge):
         raw = json.dumps(event, indent=2).encode() if data is None else data
         mac = hmac.digest(signing_key, raw, "sha256").hex()
-        if forge == "github":
-            monkeypatch.setenv("HTTP_X_HUB_SIGNATURE_256", "sha256=" + mac)
-        else:
-            monkeypatch.setenv(prefix + "SIGNATURE", mac)
+        name, digest_prefix = {"github": ("HTTP_X_HUB_SIGNATURE_256", "sha256="),
+                               "forgejo": ("HTTP_X_FORGEJO_SIGNATURE", "")}[forge]
+        monkeypatch.setenv(name, digest_prefix + mac)
         monkeypatch.setattr(hook.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(raw + suffix)))
         return hook.main(["--config", str(config), "--forge", source, "--secret-file", str(key)])
 
@@ -59,19 +59,32 @@ merge_inbox: {inbox}
 
 def test_delivery_tick(route, monkeypatch):
     r = route
-    writes = []
+    calls = []
+    row = merge_row("demo-aa")
 
     def fake_sd(cmd, **kwargs):
         assert cmd[:5] == ["sd", "--quipu", "https://tracker.example", "--graph", GRAPH]
         assert cmd[-1] == "--result-json"
-        data = []
-        if cmd[5] == "show":
-            data = [dict(id="demo-aa", status="open", issue_type="task", description="")]
-        else:
-            writes.append(cmd[5:-1])
-        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(dict(ok=True, graph=GRAPH, data=data)), "")
+        op, write = cmd[5], cmd[5] == "close"
+        calls.append(cmd[5:-1])
+        data = [dict(row, status="closed")] if write else merge_reads(row)[op]
+        doc = dict(schema="tracker-result/v1", ok=True, graph=GRAPH, operation=op, data=data, error=None,
+                   tasks=["demo-aa"] if op in ("show", "close") else [], exit_code=0,
+                   phase="WRITE" if write else "READ",
+                   mutation_outcome="COMMITTED" if write else "NOT_APPLICABLE")
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc).encode(), b"")
+
+    def receipts():
+        return {p.name: p.read_bytes() for p in (r.inbox / "receipts").iterdir()}
+
+    scans = []
+
+    def scan(cfg, repo, since, until):
+        scans.append(repo)
+        yield r.event
 
     monkeypatch.setattr(pl.subprocess, "run", fake_sd)
+    monkeypatch.setattr(pl, "_recent_merges", scan)
     monkeypatch.setattr(pl, "list_open", lambda cfg: [])
     monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
     assert r.send() == 0
@@ -80,14 +93,19 @@ def test_delivery_tick(route, monkeypatch):
     assert r.send() != 0
     assert pl.main(["--config", str(r.config)]) == 0
     assert not path.exists()
-    receipt, = (r.inbox / "receipts").iterdir()
-    original = receipt.read_bytes()
+    assert [c[0] for c in calls] == ["show", "list", "search", "close"]
+    assert calls[-1] == ["close", "demo-aa", "--reason",
+                         f"{r.forge} example/project#12 head {'a' * 40} -> merged {'b' * 40}"]
+    original = receipts()
     monkeypatch.setenv(r.prefix + "DELIVERY", str(uuid.uuid4()))
     assert r.send() != 0
+    # The tick's own scan now delivers the same merge under another name.
+    assert not scans
     assert pl.main(["--config", str(r.config)]) == 0
-    assert receipt.read_bytes() == original
-    assert writes == [["close", "demo-aa", "--reason",
-                       f"{r.forge} example/project#12 head {'a' * 40} -> merged {'b' * 40}"]]
+    assert scans == ["example/project"]
+    assert not list(r.inbox.glob("*.json"))
+    assert receipts() == original
+    assert len(calls) == 4
 
 
 def test_invalid(route, monkeypatch, capsys):
@@ -96,7 +114,7 @@ def test_invalid(route, monkeypatch, capsys):
     assert r.send(suffix=b" ") != 0
     assert r.send(data=b" " * hook.MAX_BODY + b"{}") != 0
     assert r.send(data=b'{"action": "closed", "action": "closed"}') != 0
-    assert r.send(source="forgejo" if r.forge == "github" else "github") != 0
+    assert r.send(source={"github": "forgejo", "forgejo": "github"}[r.forge]) != 0
     for field, value in [("merged", 1), ("state", "open"), ("merged_at", "2020-01-01T00:00:00Z"),
                          ("merged_at", "2099-01-01T00:00:00Z"), ("user", {"login": "outsider"}),
                          ("merge_commit_sha", ""), ("base", {"repo": {"full_name": "x/y"}})]:
@@ -116,6 +134,33 @@ def test_invalid(route, monkeypatch, capsys):
     assert list(r.inbox.iterdir()) == [r.inbox / ".merge-route"]
     logs = capsys.readouterr()
     assert not logs.out and set(logs.err.splitlines()) == {"merge webhook rejected"}
+
+
+def test_forgejo_compatibility_headers_are_misrouted(route, monkeypatch):
+    # Forgejo signs GitHub-style headers too, so only its own header tells them apart.
+    if not pl.load_config(route.config).provider.webhook_foreign_headers:
+        pytest.skip("this route has no compatibility headers")
+    monkeypatch.setenv("HTTP_X_FORGEJO_SIGNATURE", "0" * 64)
+    assert route.send() == 1
+    monkeypatch.delenv("HTTP_X_FORGEJO_SIGNATURE")
+    assert route.send() == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"labels": None}, {"labels": [{"name": "hold"}]}, {"draft": True},
+    {"head": {"ref": "fix/demo-aa", "sha": "a" * 40, "repo": {"full_name": "fork/project"}}},
+])
+def test_ineligible_merge_is_rejected(route, change):
+    route.pr.update(change)
+    assert route.send() == 1
+    assert list(route.inbox.iterdir()) == [route.inbox / ".merge-route"]
+
+
+def test_wrong_route_stops_before_observation(route, monkeypatch):
+    (route.inbox / ".merge-route").write_text(f"{route.forge}\nwrong\n")
+    monkeypatch.setattr(pl, "_recent_merges", pytest.fail)
+    assert pl.main(["--config", str(route.config)]) == 1
+    assert list(route.inbox.iterdir()) == [route.inbox / ".merge-route"]
 
 
 def test_binding(route):

@@ -47,16 +47,12 @@ def reject_constant(value):
 def verify(cfg, secret, headers, raw):
     if len(raw) > MAX_BODY or len(secret) < 32 or not secret.strip():
         raise ValueError
-    mac = hmac.digest(secret, raw, "sha256").hex()
-    if cfg.forge == "github":
-        prefix = "HTTP_X_GITHUB_"
-        signature = headers["HTTP_X_HUB_SIGNATURE_256"]
-        mac = "sha256=" + mac
-        if "HTTP_X_FORGEJO_SIGNATURE" in headers:
-            raise ValueError
-    else:
-        prefix = "HTTP_X_FORGEJO_"
-        signature = headers[prefix + "SIGNATURE"]
+    provider = cfg.provider
+    prefix = provider.webhook_prefix
+    if any(name in headers for name in provider.webhook_foreign_headers):
+        raise ValueError
+    signature = headers[provider.webhook_signature]
+    mac = provider.webhook_digest_prefix + hmac.digest(secret, raw, "sha256").hex()
     if not hmac.compare_digest(mac, signature) or headers[prefix + "EVENT"] != "pull_request":
         raise ValueError
     delivery = headers[prefix + "DELIVERY"]

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import datetime as dt
 import io
+import itertools
 import json
 
 import pytest
@@ -97,6 +99,15 @@ def test_item_prefers_bead_line_then_branch():
     assert bs.item_of(CFG, pr(body="", title="t")) is None
 
 
+@pytest.mark.parametrize("cfg, other", [(CFG, FJ), (FJ, CFG)])
+def test_provider_scope_and_holds(cfg, other):
+    with pytest.raises(ValueError, match="forge differs"):
+        bs.classify(cfg, ON, pr(forge=other.forge), NOW)
+    for labels in ({"labels": ["hold"]}, {"labels_complete": False}):
+        row = bs.classify(cfg, ON, pr(repo=cfg.repos[0], forge=cfg.forge, **labels), NOW)
+        assert row["job"] is None and row["held_by"]
+
+
 def test_arm_lane_per_forge_and_diff_bound():
     settings = bs.Settings(enabled=True, diff_bound_repos=frozenset({"intigraph/quipu"}))
     gh = bs.action_of(settings, bs.classify(CFG, settings, pr(comments=approve()), NOW), NOW, "tick")
@@ -137,6 +148,17 @@ def test_new_head_is_a_new_event():
     a, b = rows(pr(checks=RED), pr(checks=RED, head=H2, head_ref_oid=H2))
     assert bs.event_id(a) != bs.event_id(b)
     assert bs.event_id(a) == bs.event_id(rows(pr(checks=RED))[0])
+
+
+def test_live_jobs_preserve_provider_keys(tmp_path):
+    path = tmp_path / "jobs.json"
+    repos = ["owner/name", "forgejo:owner/name"]
+    path.write_text(json.dumps([{"repo": repo, "pr": 1} for repo in repos]))
+    assert bs.read_jobs(path) == ({(repo, 1) for repo in repos}, set())
+    for prefix in ("gitlab:", "github:", "forgejo:forgejo:"):
+        path.write_text(json.dumps([{"repo": prefix + "owner/name", "pr": 1}]))
+        with pytest.raises(bs.Unreadable):
+            bs.read_jobs(path)
 
 
 @pytest.mark.parametrize("text", ["{", '{"a": 1}', '[1]', '[{"repo": 3}]', '[{"pr": "7"}]'])
@@ -207,7 +229,8 @@ BACKLOG = [pr(number=1, checks=RED), pr(number=2, labels=["hold"]), pr(number=3,
 
 
 def backlog_judged():
-    return [(FJ if p.get("forge") == "forgejo" else CFG, p) for p in BACKLOG]
+    configs = {cfg.forge: cfg for cfg in (CFG, FJ)}
+    return [(configs[p.get("forge", CFG.forge)], p) for p in BACKLOG]
 
 
 def test_backlog_dry_run_writes_nothing(tmp_path):
@@ -361,3 +384,199 @@ def test_forgejo_requires_readable_labels(fields):
     p, = bs.forgejo_prs(FJ, unreadable)
     assert cls(p, FJ) == ("held", "none")
     assert bs.classify(FJ, ON, p, NOW)["held_by"] == "labels-unreadable"
+
+
+def idle_pr(**facts):
+    return pr(**{"updated_at": OLD, "last_commit_at": OLD, **facts})
+
+
+IDLE = bs.Settings(enabled=True, stale_hours={CFG.repos[0]: 6, f"forgejo:{FJ.repos[0]}": 12})
+
+
+@pytest.mark.parametrize("facts,action", [
+    (dict(updated_at=RECENT), "none"),
+    (dict(comments=approve()), "none"),
+    (dict(checks=[dict(RED[0], at=RECENT)]), "none"),
+    (dict(last_commit_at=RECENT), "none"),
+    (dict(updated_at=None), "none"),
+    (dict(updated_at="2026-12-10"), "none"),
+    (dict(updated_at="2026-12-16T11:59:59Z"), "review"),
+    (dict(repo="other/project"), "none"),
+    (dict(state="CLOSED"), "none"),
+    (dict(draft=True), "none"),
+    (dict(head_ref_oid=H2), "none"),
+    (dict(merge_queue="QUEUED"), "none"),
+    (dict(labels_complete=False), "none"),
+    (dict(checks=PENDING), "none"),
+    (dict(checks=RED, mergeable="CONFLICTING"), "fix"),
+    (dict(mergeable="CONFLICTING"), "rebase"),
+    (dict(review_mode="none", workflow_change=True), "review"),
+    (dict(comments=[dict(approve()[0], at=OLD)]), "arm"),
+    (dict(comments=[dict(approve()[0], at=OLD)], auto_merge=True), "none"),
+])
+def test_inactivity_and_lifecycle_gates(facts, action):
+    assert cls(idle_pr(**facts), settings=IDLE)[1] == action
+
+
+def test_stale_forgejo_uses_provider_progress_and_risk_lane():
+    get, _ = forgejo_get()
+
+    def dated(cfg, path):
+        data = get(cfg, path)
+        if path.endswith("/pulls/5"):
+            data["updated_at"] = OLD
+        return data
+
+    p, = bs.forgejo_prs(FJ, dated)
+    p["review_mode"] = "none"
+    row = bs.classify(FJ, IDLE, p, NOW)
+    assert bs.action_of(IDLE, row, NOW, "tick")["lane"] == "pr-risk-merge"
+    assert cls(dict(p, updated_at="2026-12-16T08:00:00Z"), FJ, IDLE)[1] == "none"
+
+
+def test_stale_tick_restart_and_daily_hold_owner(tmp_path):
+    settings = tmp_path / "settings"
+    settings.write_text(f"enabled: true\nstale_hours: {{{CFG.repos[0]}: 6}}\nholds:\n  labels: {{hold: maintainer}}\n")
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    jobs.write_text("[]")
+    ledger.touch()
+
+    def tick(*pulls, now=NOW):
+        out = io.StringIO()
+        bs.run(bs.load_settings(settings), judged(*pulls), args(jobs=jobs, ledger=ledger), now, out)
+        records = json.loads(out.getvalue())
+        with ledger.open("a") as stream:
+            for record in records:
+                print(json.dumps(record["action"]), file=stream)
+        return records
+
+    p = idle_pr(labels=["hold"], checks=RED)
+    notice, = tick(p)
+    assert notice["work_kind"] == "hold-notice"
+    assert notice["action"]["held_by"] == "maintainer"
+    assert notice["action"]["job"] is None
+    moved = dict(p, head=H2, head_ref_oid=H2)
+    assert tick(moved) == []
+    tomorrow = NOW + dt.timedelta(days=1)
+    again, = tick(moved, now=tomorrow)
+    assert again["event_id"] != notice["event_id"]
+    assert p["labels"] == ["hold"]
+
+
+def test_stale_tick_reserves_pr_and_item_and_rearms_on_push(tmp_path):
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    ledger.touch()
+
+    def tick(*pulls, busy=()):
+        jobs.write_text(json.dumps(busy))
+        out = io.StringIO()
+        bs.run(IDLE, judged(*pulls), args(jobs=jobs, ledger=ledger), NOW, out)
+        return [r["action"] for r in json.loads(out.getvalue())]
+
+    p = idle_pr(checks=RED)
+    assert not tick(p, busy=[dict(repo=p["repo"], pr=7, state="active")])
+    assert not tick(p, busy=[dict(item="demo-ab1", state="queued")])
+    with pytest.raises(bs.Unreadable, match="conflicting observations"):
+        tick(p, idle_pr(body=""))
+    first, = tick(p, p, idle_pr(number=8))
+    assert first["action"] == "fix"
+    ledger.write_text(json.dumps(first) + "\n")
+    assert not tick(p)
+    moved = dict(p, head=H2, head_ref_oid=H2)
+    assert not tick(moved, busy=[dict(repo=p["repo"], pr=7, head=H1, state="queued")])
+    second, = tick(moved)
+    assert second["event_id"] != first["event_id"]
+
+
+@pytest.mark.parametrize("value", ["{}", "0", "{a/b: false}", "{a/b: -1}", "{a: 1}"])
+def test_invalid_stale_hours(tmp_path, value):
+    path = tmp_path / "settings"
+    path.write_text(f"stale_hours: {value}")
+    with pytest.raises(pl.ConfigError, match="stale_hours"):
+        bs.load_settings(path)
+
+
+@pytest.mark.parametrize("update,expected", [(OLD, "review"), (RECENT, "none"), (None, "none")])
+def test_idle_inventory_must_still_match_at_final_read(monkeypatch, update, expected):
+    monkeypatch.setattr(pl, "list_open", lambda cfg: [idle_pr()])
+    monkeypatch.setattr(pl, "add_details", lambda cfg, listed, keep_drafts: listed)
+
+    def extra(cfg, query):
+        assert "updatedAt" in query
+        return {"p0": {"pullRequest": {
+            "state": "OPEN", "isDraft": False, "updatedAt": update, "mergeable": "MERGEABLE",
+            "commits": {"nodes": [{"commit": {"oid": H1, "committedDate": OLD}}]},
+        }}}
+
+    monkeypatch.setattr(pl, "_graphql", extra)
+    p, = bs.github_prs(CFG)
+    assert cls(p, settings=IDLE)[1] == expected
+
+
+BUSY = "2026-12-16T17:50:00Z"
+NOTICE = [{"author": "scbrown", "at": BUSY, "body": "re-armed"}]
+OLD_RED = [dict(RED[0], at=OLD)]
+
+
+@pytest.mark.parametrize("noise", [{}, dict(updated_at=BUSY), dict(comments=NOTICE),
+                                   dict(updated_at=BUSY, comments=NOTICE, auto_merge=True)])
+@pytest.mark.parametrize("state,action", [
+    (dict(checks=OLD_RED), "fix"),
+    (dict(mergeable="CONFLICTING", merge_state="DIRTY"), "rebase"),
+    (dict(labels=["hold"], checks=OLD_RED), "hold-notice"),
+    (dict(labels=["hold"]), "hold-notice"),
+])
+def test_activity_without_progress_does_not_hide_a_blocked_pr(state, action, noise):
+    assert cls(idle_pr(**{**state, **noise}), settings=IDLE)[1] == action
+
+
+@pytest.mark.parametrize("facts", [
+    dict(checks=OLD_RED, last_commit_at=RECENT),
+    dict(checks=[dict(RED[0], at=BUSY)]),
+    dict(mergeable="CONFLICTING", last_commit_at=RECENT),
+    dict(labels=["hold"], last_commit_at=RECENT),
+    dict(checks=OLD_RED, updated_at=None),
+    dict(checks=OLD_RED, updated_at=BUSY, merge_queue="QUEUED"),
+    dict(updated_at=BUSY),
+    dict(comments=approve(), updated_at=BUSY),
+])
+def test_a_blocked_pr_still_waits_for_recent_work_and_readable_facts(facts):
+    assert cls(idle_pr(**facts), settings=IDLE)[1] == "none"
+
+
+def test_forgejo_conflict_ignores_activity_through_the_provider():
+    p = idle_pr(forge="forgejo", repo=FJ.repos[0], author="author", mergeable=False,
+                merge_state=None, updated_at=BUSY)
+    assert cls(p, FJ, IDLE)[1] == "rebase"
+
+
+def test_every_stale_state_offers_at_most_one_action_once(tmp_path):
+    """Any mix of facts gives one offer, and a restarted tick repeats none."""
+    ledger, jobs = tmp_path / "ledger", tmp_path / "jobs"
+    jobs.write_text("[]")
+    ledger.touch()
+    pulls = [idle_pr(number=n + 1, body=f"Bead: demo-n{n}", checks=checks, mergeable=mergeable,
+                     auto_merge=armed, comments=comments, labels=labels)
+             for n, (checks, mergeable, armed, comments, labels) in enumerate(itertools.product(
+                 (OLD_RED, GREEN, PENDING), ("CONFLICTING", "MERGEABLE"), (True, False),
+                 ([], [dict(approve()[0], at=OLD)]), ([], ["hold"])))]
+    settings = dataclasses.replace(IDLE, per_tick=50, per_hour=500)
+
+    def tick():
+        out = io.StringIO()
+        bs.run(settings, judged(*pulls), args(jobs=jobs, ledger=ledger), NOW, out)
+        actions = [r["action"] for r in json.loads(out.getvalue())]
+        with ledger.open("a") as stream:
+            for action in actions:
+                print(json.dumps(action), file=stream)
+        return actions
+
+    first = tick()
+    assert len({a["pr"] for a in first}) == len(first)
+    by_pr = {a["pr"]: a["action"] for a in first}
+    for p in pulls:
+        want = ("hold-notice" if p["labels"] else "fix" if p["checks"] is OLD_RED
+                else "rebase" if p["mergeable"] == "CONFLICTING" else None if p["checks"] is PENDING
+                else "review" if not p["comments"] else None if p["auto_merge"] else "arm")
+        assert by_pr.get(p["number"]) == want
+    assert tick() == []
