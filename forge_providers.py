@@ -4,6 +4,7 @@ Callers supply the configured transports so selecting a provider never reads
 credentials or falls back to another client on failure.
 """
 import os
+import re
 from urllib.parse import urlsplit
 
 
@@ -148,6 +149,7 @@ class Forgejo:
 
 _GITHUB = GitHub()
 _FORGEJO = Forgejo()
+_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PROVIDERS = {provider.name: provider for provider in (_GITHUB, _FORGEJO)}
 
 
@@ -165,10 +167,22 @@ def supports_deadlines(name):
     return isinstance(name, str) and name in _PROVIDERS and provider_for(name).supports_deadlines
 
 
-def repository_from_identity(identity: str) -> str:
-    """Only canonical provider identities can match live PR jobs."""
-    prefix, separator, repo = identity.partition(":")
+def repository_key(name: str, forge: str | None = None) -> str:
+    """`forge:owner/name` in lower case, the only form repositories are compared in.
+
+    Both forges resolve names without regard to case. The forge comes from the
+    prefix or the argument; neither, or two that differ, is an error.
+    """
+    prefix, separator, repo = name.partition(":")
     if not separator:
-        return identity
-    provider = _PROVIDERS.get(prefix)
-    return repo if provider and provider.identity(repo) == identity else ""
+        prefix, repo = forge, name
+    elif forge is not None and forge != prefix:
+        raise ValueError("repository forge differs from its prefix")
+    if not _REPOSITORY.fullmatch(repo):
+        raise ValueError("repository must be owner/name")
+    return f"{provider_for(prefix).name}:{repo.lower()}"
+
+
+def configured_repository_key(name: str) -> str:
+    """The key of a repository in settings, where a bare name means GitHub."""
+    return repository_key(name, None if ":" in name else _GITHUB.name)

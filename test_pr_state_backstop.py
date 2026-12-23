@@ -7,6 +7,7 @@ import datetime as dt
 import io
 import itertools
 import json
+import os
 
 import pytest
 
@@ -36,6 +37,21 @@ def pr(**kw):
             "auto_merge": False, "last_commit_at": RECENT}
     base.update(kw)
     return base
+
+
+def stamp(at):
+    return at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def snapshot(*jobs, now=NOW, **fields):
+    """A complete job snapshot observed a minute ago."""
+    observed = now - dt.timedelta(minutes=1)
+    return json.dumps({"schema": bs.JOBS_SCHEMA, "complete": True, "observed_at": stamp(observed),
+                       "expires_at": stamp(observed + dt.timedelta(minutes=5)), "jobs": list(jobs), **fields})
+
+
+def job(repo="intigraph/quipu", number=7, state="live", forge="github", **fields):
+    return {"state": state, "forge": forge, "repo": repo, "pr": number, **fields}
 
 
 def approve(head=H1):
@@ -139,7 +155,7 @@ def test_caps_and_dedupe():
     assert list(bs.admit(ON, many, (set(), set()), ledger, NOW, one_shot=False).values()).count("admit") == 1
     assert set(bs.admit(ON, many, (set(), set()), ledger, NOW, one_shot=True).values()) == {"admit"}
     first = bs.event_id(many[0])
-    live = ({("intigraph/quipu", 2)}, {"demo-x3"})
+    live = ({("github:intigraph/quipu", 2)}, {"demo-x3"})
     out = bs.admit(ON, many, live, [{"event_id": first, "observed_at": RECENT}], NOW, one_shot=True)
     assert list(out.values()) == ["deduped-ledger", "deduped-live", "deduped-live", "admit", "admit"]
 
@@ -150,25 +166,129 @@ def test_new_head_is_a_new_event():
     assert bs.event_id(a) == bs.event_id(rows(pr(checks=RED))[0])
 
 
-def test_live_jobs_preserve_provider_keys(tmp_path):
+def test_live_jobs_compare_by_forge_and_name_without_case(tmp_path):
     path = tmp_path / "jobs.json"
-    repos = ["owner/name", "forgejo:owner/name"]
-    path.write_text(json.dumps([{"repo": repo, "pr": 1} for repo in repos]))
-    assert bs.read_jobs(path) == ({(repo, 1) for repo in repos}, set())
-    for prefix in ("gitlab:", "github:", "forgejo:forgejo:"):
-        path.write_text(json.dumps([{"repo": prefix + "owner/name", "pr": 1}]))
-        with pytest.raises(bs.Unreadable):
-            bs.read_jobs(path)
+    same = [job("Owner/Name", 1), {"state": "queued", "repo": "github:owner/NAME", "pr": 1},
+            job("github:owner/name", 1)]
+    path.write_text(snapshot(*same, job("Owner/Name", 1, forge="forgejo"), {"state": "queued", "item": "demo-1"}))
+    live = bs.read_jobs(path, NOW)
+    assert (live.prs, live.items) == ({("github:owner/name", 1), ("forgejo:owner/name", 1)}, {"demo-1"})
 
 
-@pytest.mark.parametrize("text", ["{", '{"a": 1}', '[1]', '[{"repo": 3}]', '[{"pr": "7"}]'])
-def test_unreadable_job_list_fails_closed(tmp_path, text):
+@pytest.mark.parametrize("entry", [
+    {}, 1, {"state": "live"}, {"item": "demo-1"}, job(state="active"), job(extra=1), job(item=" "), job(item=3),
+    {"state": "live", "repo": "a/b", "pr": 1},  # no forge stated
+    {"state": "live", "forge": "github", "repo": "a/b"}, {"state": "live", "pr": 1, "item": "demo-1"},
+    job(number=0), job(number=True), job(number="7"), job(repo=3), job(repo="a"), job(forge="gitlab"), job(forge=3),
+    job("gitlab:a/b", forge=None), job("forgejo:a/b"), job("forgejo:forgejo:a/b", forge="forgejo"),
+    job("a", item="demo-1"),
+])
+def test_one_malformed_job_refuses_the_snapshot(tmp_path, entry):
     path = tmp_path / "jobs.json"
-    path.write_text(text)
+    path.write_text(snapshot(job(), entry))
     with pytest.raises(bs.Unreadable):
-        bs.read_jobs(path)
-    with pytest.raises(bs.Unreadable):
-        bs.read_jobs(tmp_path / "missing.json")
+        bs.read_jobs(path, NOW)
+
+
+MINUTE = dt.timedelta(minutes=1)
+UNUSABLE = [None, "{", "[]", "[1]", "{}", snapshot(complete=False), snapshot(complete="true"), snapshot(jobs={}),
+            snapshot(schema="chaski.live-jobs/v2"), snapshot(surprise=1),
+            snapshot()[:-1] + ', "complete": true}',
+            snapshot(observed_at=None), snapshot(observed_at=1), snapshot(expires_at="2026-12-16T18:04:00+00:00"),
+            snapshot(now=NOW - 4 * MINUTE),                       # expires exactly now
+            snapshot(now=NOW - dt.timedelta(days=1)),
+            snapshot(now=NOW + MINUTE + dt.timedelta(seconds=1)),   # observed in the future
+            snapshot(expires_at=stamp(NOW + 4 * MINUTE + dt.timedelta(seconds=1))),
+            snapshot(expires_at=stamp(NOW - MINUTE))]
+
+
+@pytest.mark.parametrize("backlog", [False, True])
+@pytest.mark.parametrize("text", UNUSABLE)
+def test_an_unusable_snapshot_offers_nothing(tmp_path, text, backlog):
+    jobs, ledger, out = tmp_path / "jobs", tmp_path / "ledger", io.StringIO()
+    ledger.touch()
+    if text is not None:
+        jobs.write_text(text)
+    with pytest.raises(bs.Unreadable, match="job"):
+        bs.run(ON, judged(pr(checks=RED)), args(backlog=backlog, execute=backlog, emitter=not backlog,
+                                               jobs=jobs, ledger=ledger), NOW, out)
+    assert (out.getvalue(), ledger.read_bytes()) == ("", b"")
+
+
+def test_a_fresh_empty_snapshot_offers_until_it_expires(tmp_path):
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    ledger.touch()
+    jobs.write_text(snapshot())
+    os.utime(jobs, (1, 1))  # the file time proves nothing either way
+
+    def tick(clock=None):
+        out = io.StringIO()
+        bs.run(ON, judged(pr(checks=RED)), args(jobs=jobs, ledger=ledger), NOW, out, clock)
+        return json.loads(out.getvalue())
+
+    assert len(tick()) == len(tick(lambda: NOW + dt.timedelta(seconds=239))) == 1
+    # A slow PR read, or a wait inside admission, outlasts the snapshot.
+    for times in ([NOW + 4 * MINUTE], [NOW, NOW + 4 * MINUTE]):
+        with pytest.raises(bs.Unreadable, match="expired"):
+            tick(iter(times).__next__)
+
+
+def test_a_backlog_that_expires_before_the_append_writes_nothing(tmp_path):
+    jobs, ledger, out = tmp_path / "jobs", tmp_path / "ledger", io.StringIO()
+    ledger.touch()
+    jobs.write_text(snapshot())
+    with pytest.raises(bs.Unreadable, match="expired"):
+        bs.run(ON, judged(pr(checks=RED)), args(backlog=True, execute=True, emitter=False, jobs=jobs, ledger=ledger),
+               NOW, out, iter([NOW, NOW + 4 * MINUTE]).__next__)
+    assert (out.getvalue(), ledger.read_bytes()) == ("", b"")
+
+
+@pytest.mark.parametrize("spelling", ["intigraph/quipu", "Intigraph/Quipu"])
+@pytest.mark.parametrize("entry,offers", [
+    (job("Intigraph/Quipu"), 0), (job("github:intigraph/quipu", forge=None, state="queued"), 0),
+    (job(forge="forgejo"), 1), (job(number=8), 1), (job("intigraph/other"), 1),
+])
+def test_a_live_job_suppresses_its_pr_however_it_is_spelled(tmp_path, spelling, entry, offers):
+    jobs, ledger, out = tmp_path / "jobs", tmp_path / "ledger", io.StringIO()
+    ledger.touch()
+    jobs.write_text(snapshot(entry))
+    bs.run(ON, judged(pr(repo=spelling, checks=RED)), args(jobs=jobs, ledger=ledger), NOW, out)
+    assert len(json.loads(out.getvalue())) == offers
+
+
+def test_ledger_replay_ignores_repository_case_but_not_forge():
+    row, = rows(pr(checks=RED))
+    renamed = {**row, "repo": "Intigraph/Quipu"}
+    past = {**bs.action_of(ON, renamed, NOW, "tick"), "observed_at": RECENT}
+    assert past["event_id"] != bs.event_id(row)
+    assert set(bs.admit(ON, [row], (set(), set()), [past], NOW, one_shot=False).values()) == {"deduped-ledger"}
+    other = {**past, "forge": "forgejo"}
+    assert set(bs.admit(ON, [row], (set(), set()), [other], NOW, one_shot=False).values()) == {"admit"}
+
+
+def test_settings_compare_repositories_like_prs():
+    quipu = idle_pr(repo="Intigraph/quipu", checks=RED)
+    for name in ("intigraph/quipu", "github:Intigraph/Quipu"):
+        settings = bs.Settings(enabled=True, stale_hours={name: 6}, diff_bound_repos=frozenset({name}))
+        assert cls(quipu, settings=settings) == ("ci-red", "fix")
+        arm = bs.classify(CFG, settings, dict(quipu, checks=GREEN, review_mode="none"), NOW)
+        assert bs.action_of(settings, arm, NOW, "tick")["diff_bound"] is True
+        held = dataclasses.replace(settings, held_prs={f"{name}#7": "lead"})
+        assert bs.classify(CFG, held, quipu, NOW)["held_by"] == "lead"
+        assert cls(dict(quipu, number=8), settings=held) == ("ci-red", "fix")
+    other = bs.Settings(enabled=True, stale_hours={"forgejo:intigraph/quipu": 6}, held_prs={"forgejo:a/b#7": "lead"})
+    assert cls(quipu, settings=other)[0] == "not-judged"
+
+
+@pytest.mark.parametrize("fields", [
+    dict(stale_hours={"a/b": 6, "A/B": 6}), dict(stale_hours={"a/b": 6, "github:a/b": 6}),
+    dict(held_prs={"a/b#7": "x", "github:A/b#7": "y"}), dict(diff_bound_repos=frozenset({"a/b", "A/b"})),
+    dict(held_prs={"a/b": "x"}), dict(held_prs={"a/b#0": "x"}), dict(held_prs={"gitlab:a/b#7": "x"}),
+])
+def test_settings_refuse_colliding_or_unusable_repository_keys(fields):
+    with pytest.raises(pl.ConfigError):
+        bs.Settings(**fields)
+    assert len(bs.Settings(stale_hours={"a/b": 6, "forgejo:a/b": 8}).stale_hours) == 2
 
 
 @pytest.mark.parametrize("text", ["not json\n", '{"event_id": 1, "observed_at": "x"}\n', "[]\n"])
@@ -202,7 +322,7 @@ def test_tick_without_jobs_or_ledger_fails_closed(tmp_path):
 
 
 def test_tick_emits_capped_records(tmp_path):
-    (tmp_path / "jobs.json").write_text("[]")
+    (tmp_path / "jobs.json").write_text(snapshot())
     (tmp_path / "l").touch()
     out = io.StringIO()
     prs = [pr(number=n, checks=RED, body=f"Bead: demo-x{n}") for n in range(1, 4)] + [pr(number=9, checks=PENDING)]
@@ -249,7 +369,7 @@ def test_backlog_dry_run_writes_nothing(tmp_path):
 def test_backlog_execute_appends_once_and_lifts_caps(tmp_path):
     jobs, ledger = tmp_path / "jobs.json", tmp_path / "ledger.jsonl"
     ledger.touch()
-    jobs.write_text(json.dumps([{"repo": "intigraph/quipu", "pr": 3, "item": None}]))
+    jobs.write_text(snapshot(job(number=3, item=None)))
     a = args(backlog=True, execute=True, emitter=False, jobs=str(jobs), ledger=str(ledger))
     settings = bs.Settings(enabled=True, per_tick=1, per_hour=1)
     out = io.StringIO()
@@ -351,22 +471,13 @@ def test_stale_or_draft_cannot_override_missing_evidence_or_changes(draft, facts
 
 
 @pytest.mark.parametrize("backlog", [False, True])
-@pytest.mark.parametrize("snapshot", [None, [{}], [{"item": " "}], [{"repo": "a/b"}],
-                                      [{"repo": "a/b", "pr": -1}], [{"item": "demo-ok"}, {}]])
-def test_dispatch_requires_existing_ledger_and_usable_jobs(tmp_path, backlog, snapshot):
-    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
-    jobs.write_text(json.dumps(snapshot or []))
-    if snapshot is not None:
-        ledger.touch()
+def test_dispatch_requires_an_existing_ledger(tmp_path, backlog):
+    jobs, ledger, out = tmp_path / "jobs", tmp_path / "ledger", io.StringIO()
+    jobs.write_text(snapshot())
     options = args(backlog=backlog, execute=backlog, emitter=not backlog, jobs=jobs, ledger=ledger)
-    out = io.StringIO()
-    with pytest.raises(bs.Unreadable, match="ledger" if snapshot is None else "job entry"):
+    with pytest.raises(bs.Unreadable, match="ledger"):
         bs.run(ON, judged(pr(checks=RED)), options, NOW, out)
-    assert out.getvalue() == ""
-    if snapshot is None:
-        assert not ledger.exists()
-    else:
-        assert ledger.read_bytes() == b""
+    assert out.getvalue() == "" and not ledger.exists()
 
 
 @pytest.mark.parametrize("fields", [{}, {"labels": None}, {"labels": {}}, {"labels": [{}]},
@@ -438,10 +549,10 @@ def test_stale_tick_restart_and_daily_hold_owner(tmp_path):
     settings = tmp_path / "settings"
     settings.write_text(f"enabled: true\nstale_hours: {{{CFG.repos[0]}: 6}}\nholds:\n  labels: {{hold: maintainer}}\n")
     jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
-    jobs.write_text("[]")
     ledger.touch()
 
     def tick(*pulls, now=NOW):
+        jobs.write_text(snapshot(now=now))
         out = io.StringIO()
         bs.run(bs.load_settings(settings), judged(*pulls), args(jobs=jobs, ledger=ledger), now, out)
         records = json.loads(out.getvalue())
@@ -468,13 +579,13 @@ def test_stale_tick_reserves_pr_and_item_and_rearms_on_push(tmp_path):
     ledger.touch()
 
     def tick(*pulls, busy=()):
-        jobs.write_text(json.dumps(busy))
+        jobs.write_text(snapshot(*busy))
         out = io.StringIO()
         bs.run(IDLE, judged(*pulls), args(jobs=jobs, ledger=ledger), NOW, out)
         return [r["action"] for r in json.loads(out.getvalue())]
 
     p = idle_pr(checks=RED)
-    assert not tick(p, busy=[dict(repo=p["repo"], pr=7, state="active")])
+    assert not tick(p, busy=[job()])
     assert not tick(p, busy=[dict(item="demo-ab1", state="queued")])
     with pytest.raises(bs.Unreadable, match="conflicting observations"):
         tick(p, idle_pr(body=""))
@@ -483,7 +594,7 @@ def test_stale_tick_reserves_pr_and_item_and_rearms_on_push(tmp_path):
     ledger.write_text(json.dumps(first) + "\n")
     assert not tick(p)
     moved = dict(p, head=H2, head_ref_oid=H2)
-    assert not tick(moved, busy=[dict(repo=p["repo"], pr=7, head=H1, state="queued")])
+    assert not tick(moved, busy=[job(state="queued")])
     second, = tick(moved)
     assert second["event_id"] != first["event_id"]
 
@@ -553,7 +664,7 @@ def test_forgejo_conflict_ignores_activity_through_the_provider():
 def test_every_stale_state_offers_at_most_one_action_once(tmp_path):
     """Any mix of facts gives one offer, and a restarted tick repeats none."""
     ledger, jobs = tmp_path / "ledger", tmp_path / "jobs"
-    jobs.write_text("[]")
+    jobs.write_text(snapshot())
     ledger.touch()
     pulls = [idle_pr(number=n + 1, body=f"Bead: demo-n{n}", checks=checks, mergeable=mergeable,
                      auto_merge=armed, comments=comments, labels=labels)

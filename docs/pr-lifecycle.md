@@ -653,15 +653,39 @@ and `stale_days` fallback. Set `enabled: false` to stop backstop dispatch.
 
 #### Admission
 
-`--jobs` is a JSON list of live or queued jobs (`repo`, `pr`,
-`item`), and `--ledger` is the JSONL the drain reads. An action is skipped
-when its PR or item already has a job, or its event id is already in the
-ledger. The event id hashes the forge, repository, PR, head and class, so a
-new head re-arms. Initialize an empty ledger once before first use. Restore
-a lost ledger from backup to preserve deduplication and hourly counts.
-Each live job needs an item or a repository and positive PR number.
-A missing or malformed job list or ledger admits nothing
-and exits non-zero.
+`--jobs` is one snapshot of every live and queued job on every forge, and
+`--ledger` is the JSONL the drain reads. An action is skipped when its PR or
+item already has a job, or its event is already in the ledger. The event id
+hashes the forge, repository, PR, head and class, so a new head re-arms.
+Initialize an empty ledger once before first use. Restore a lost ledger from
+backup to preserve deduplication and hourly counts.
+
+```json
+{"schema": "chaski.live-jobs/v1", "complete": true,
+ "observed_at": "2026-12-16T18:00:00Z", "expires_at": "2026-12-16T18:05:00Z",
+ "jobs": [{"state": "live", "forge": "github", "repo": "example/project", "pr": 7, "item": "example-1"},
+          {"state": "queued", "item": "example-2"}]}
+```
+
+`observed_at` is when the producer started to read, and `expires_at` is at most
+five minutes later. Each job is `live` or `queued` and names an item, or a
+forge, repository and positive PR number. State the forge in `forge` or as a
+prefix (`forgejo:example/library`); a bare name alone is refused. Publish the
+file with an atomic replace, and set `complete` to false when any read failed
+or a job cannot be described. An empty `jobs` list is valid only in a complete
+and current snapshot.
+
+A missing, incomplete, expired, future or malformed snapshot, an unknown or
+repeated field, or an unusable ledger admits nothing and exits non-zero. The
+plain list accepted by earlier versions is refused too: replace the producer
+before upgrading. Expiry is checked when the snapshot is used, after the PR
+reads and the ledger lock, never from the file time.
+
+Settings, snapshots, PRs and ledger lines compare repositories by forge and
+name without regard to case. In settings a bare name means GitHub. Two keys for
+the same repository in `stale_hours`, `holds.prs` or `diff_bound_repos` are a
+configuration error, as is a `holds.prs` key that is not `owner/name#number`.
+A renamed repository is a different name: use the current one everywhere.
 
 Tick mode (the default) is run by the emitter on the same schedule as the
 lifecycle adapter, so it adds no poller. With `--emitter` it prints READY
