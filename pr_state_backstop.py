@@ -364,7 +364,6 @@ def github_prs(cfg: pl.Config) -> list[dict]:
 def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get) -> list[dict]:
     prs = pl.forgejo_prs(cfg, get, keep_drafts=True)
     for p in prs:
-        p["forge"] = "forgejo"
         if p["draft"]:
             continue
         commit = get(cfg, f"repos/{p['repo']}/git/commits/{p['head']}")

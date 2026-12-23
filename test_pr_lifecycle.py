@@ -1305,6 +1305,7 @@ def test_forgejo_churn_preempts_green_merge_and_backstop():
     assert record["action"]["forge"] == FJ.forge and record["work_kind"] == "lead"
     assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
     row = backstop.classify(cfg, backstop.Settings(), routed, NOW)
+    assert row["forge"] == cfg.forge
     assert row["class"] == "review-churn" and row["job"] is None
 
 

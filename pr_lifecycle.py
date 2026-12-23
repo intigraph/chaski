@@ -1302,7 +1302,7 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
             if p.get("state") != "open" or p.get("merged") is not False:
                 continue
             labels = _rest_labels(p)
-            normalized = {"repo": repo, "number": number, "head": head,
+            normalized = {"forge": cfg.forge, "repo": repo, "number": number, "head": head,
                           "head_ref_oid": head, "head_ref": p["head"]["ref"],
                           "draft": p.get("draft", False), "title": p.get("title") or "",
                           "body": p.get("body") or "", "author": p["user"]["login"],
