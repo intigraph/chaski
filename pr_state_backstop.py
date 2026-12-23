@@ -213,17 +213,25 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         hours = settings.stale_hours.get(identity(pr))
         if hours is None or pr.get("draft"):
             return done("not-judged")
-        stamps = [pr.get("updated_at"), pr.get("last_commit_at")]
-        for group in ("reviews", "comments", "checks"):
-            stamps.extend(entry["at"] for entry in pr.get(group) or () if entry.get("at") is not None)
-        try:
-            progress = max(map(pl.timestamp, stamps))
-        except ValueError:
-            return done("unknown")
-        if (now - progress).total_seconds() <= hours * 3600:
-            return done("recent")
         if pr.get("labels_complete") is not True:
             return done("unknown")
+
+        def recent(stamps):
+            return (now - max(map(pl.timestamp, stamps))).total_seconds() <= hours * 3600
+
+        def entries(*groups):
+            return [e["at"] for g in groups for e in pr.get(g) or () if e.get("at") is not None]
+
+        # A re-arm, queue entry, notice or comment does not repair a red or
+        # conflicted head or lift a hold. Only a commit or check run does.
+        try:
+            work = recent([pr.get("last_commit_at"), *entries("checks")])
+            activity = recent([pr.get("updated_at"), *entries("reviews", "comments")])
+        except ValueError:
+            return done("unknown")
+        blocked = holder(cfg, settings, pr, item) or pl.check_state(pr) == "red" or _conflicted(pr)
+        if work or (activity and not blocked):
+            return done("recent")
     row["held_by"] = holder(cfg, settings, pr, item)
     if row["held_by"]:
         if settings.stale_hours:

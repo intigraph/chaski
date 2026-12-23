@@ -630,7 +630,10 @@ holds:
 
 In this mode the backstop waits until both the PR update and head commit
 are older than the threshold. Later timestamps on checks, reviews or
-comments restart the wait. Missing update or commit time, changed activity
+comments restart the wait. For a held PR, a red required check or a
+conflict, only a new commit or check run restarts it: re-arming, queue
+entries and notices change the PR without unblocking it. Auto-merge being
+armed never suppresses that repair. Missing update or commit time, changed activity
 between reads, and incomplete labels suppress recruitment. Drafts stay
 with the draft workflow. Pending CI alone never recruits a finish task.
 Normal lifecycle processing continues independently. Supply all active
