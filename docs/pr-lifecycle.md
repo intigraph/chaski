@@ -614,7 +614,46 @@ holds:
 diff_bound_repos: [intigraph/quipu]
 ```
 
-Admission: `--jobs` is a JSON list of live or queued jobs (`repo`, `pr`,
+#### Optional inactivity thresholds
+
+Set `stale_hours` in the backstop settings to restrict this backstop to the
+listed repositories. Use the same repository keys as `holds.prs` without
+the PR number. Each value must be a positive integer.
+
+```yaml
+stale_hours:
+  example/project: 12
+  "forgejo:example/library": 8
+holds:
+  labels: {hold: release-manager}
+```
+
+In this mode the backstop waits until both the PR update and head commit
+are older than the threshold. Later timestamps on checks, reviews or
+comments restart the wait. For a held PR, a red required check or a
+conflict, only a new commit or check run restarts it: re-arming, queue
+entries and notices change the PR without unblocking it. Auto-merge being
+armed never suppresses that repair. Missing update or commit time, changed activity
+between reads, and incomplete labels suppress recruitment. Drafts stay
+with the draft workflow. Pending CI alone never recruits a finish task.
+Normal lifecycle processing continues independently. Supply all active
+and queued jobs from the shared pool, including ordinary lifecycle jobs.
+The drain must still recheck ownership, queue, head and gates atomically
+at admission. The ledger suppresses repeats for the same head and class
+even if a worker exits. A changed head can qualify after its idle interval.
+
+A stale hold emits an informational `action: hold-notice` with `job: null`
+once per PR per UTC date. Route it to the owner display and retain it in
+the same ledger. It consumes no job slot and never clears a hold.
+`held_by` prefers the configured PR owner, then item owner, then a
+`holds.labels` owner. Each mapped label also counts as a hold. An
+unmapped hold shows `label:<name>` as evidence when the owner is unknown.
+Omit `stale_hours` to restore the original all-repository classification
+and `stale_days` fallback. Set `enabled: false` to stop backstop dispatch.
+
+#### Admission
+
+`--jobs` is a JSON list of live or queued jobs (`repo`, `pr`,
 `item`), and `--ledger` is the JSONL the drain reads. An action is skipped
 when its PR or item already has a job, or its event id is already in the
 ledger. The event id hashes the forge, repository, PR, head and class, so a
