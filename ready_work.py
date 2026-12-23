@@ -34,6 +34,7 @@ class Config:
     sd: tuple[str, ...] = ("sd",)
     timeout_s: int = 60
     stopped_crew_command: tuple[str, ...] = ()
+    hauls: bool = False
 
 
 def load_config(path: Path | str) -> Config:
@@ -58,7 +59,10 @@ def load_config(path: Path | str) -> Config:
     command = doc.get("stopped_crew_command", [])
     if not isinstance(command, list) or not all(isinstance(s, str) and s.strip() for s in command):
         raise ValueError("stopped_crew_command must be an argv list")
-    return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command))
+    hauls = doc.get("hauls", False)
+    if type(hauls) is not bool:
+        raise ValueError("hauls must be a boolean")
+    return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command), hauls)
 
 
 def read_stopped(cfg: Config) -> frozenset[str]:
@@ -77,7 +81,10 @@ def read_stopped(cfg: Config) -> frozenset[str]:
 
 
 def read_ready(cfg: Config) -> list[dict]:
-    cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready", "--json"]
+    cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready"]
+    if cfg.hauls:
+        cmd.append("--hauls")
+    cmd.append("--json")
     result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
     if any(line and not READY_INFO.fullmatch(line) for line in result.stderr.splitlines()):
         raise ValueError("ready returned diagnostics, completeness unknown")
@@ -104,6 +111,84 @@ def event_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
+def validate_row(row: dict) -> None:
+    if not isinstance(row, dict):
+        raise ValueError("expected an item")
+    item, revision, status = row["id"], row["revision"], row["status"]
+    labels, parent = row["labels"], row.get("parent")
+    if not ITEM_RE.fullmatch(item) or type(revision) is not int or revision < 1:
+        raise ValueError("invalid item or revision")
+    if not isinstance(status, str) or not status.strip() or (parent is not None and not ITEM_RE.fullmatch(parent)):
+        raise ValueError("invalid status or parent")
+    if not isinstance(labels, list) or not all(isinstance(s, str) and s.strip() for s in labels):
+        raise ValueError("invalid labels")
+    if any(type(row.get(k, False)) is not bool for k in EXCLUDED):
+        raise ValueError("invalid item flag")
+    if (row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated")
+            or "directive_ordering" in row):
+        raise ValueError("incomplete ready item")
+
+
+def route(row: dict, stopped_crew: frozenset[str]) -> str | None:
+    if row["status"] != "open":
+        return None
+    labels = row["labels"]
+    if any(row.get(k) for k in EXCLUDED) or row.get("open_blockers") or row.get("blocker_kind"):
+        return None
+    if any(s.strip().lower().split(":")[0] in EXCLUDED for s in labels):
+        return None
+    repos = [s.split(":", 1)[1] for s in labels if s.startswith(("repo:", "project:"))]
+    if len(repos) != 1 or not REPO_RE.fullmatch(repos[0]):
+        return None
+    repo = repos[0]
+    assignee = row.get("assignee")
+    if assignee is not None and not isinstance(assignee, str):
+        return None
+    owner = (assignee or "").strip()
+    if owner and owner not in stopped_crew:
+        return None
+    return repo
+
+
+def ready_groups(cfg: Config, rows: list[dict]):
+    """Reserve identities even for groups that later fail admission."""
+    seen = {}
+    for row in rows:
+        validate_row(row)
+        item = row["id"]
+        haul = row.get("issue_type") == "haul"
+        if haul != ("bound_members" in row) or (haul and not cfg.hauls):
+            raise ValueError("unexpected haul or missing binding")
+        members = row.get("bound_members", [])
+        if haul:
+            if not isinstance(members, list) or len(members) < 2:
+                raise ValueError("invalid bound members")
+            for member in members:
+                validate_row(member)
+                if member.get("issue_type") == "haul" or "bound_members" in member:
+                    raise ValueError("nested haul")
+            head = members[0]
+            if (type(row["priority"]) is not int or type(head["priority"]) is not int
+                    or row["priority"] != head["priority"] or row.get("rank") != head.get("rank")):
+                raise ValueError("haul ordering differs from head")
+        if cfg.hauls:
+            if item in seen and seen[item] == row:
+                continue
+            if item in seen:
+                raise ValueError("conflicting ready item")
+            seen[item] = row
+            for member in members:
+                if member["id"] in seen:
+                    raise ValueError("conflicting membership")
+                seen[member["id"]] = None
+        yield row, members
+
+
+def haul_event_id(item: str, revision: int, members: list[dict]) -> str:
+    pairs = ",".join(f"{member['id']}:{member['revision']}" for member in members)
+    return hashlib.sha256(f"chaski.ready-haul/v1\n{item}|{revision}|{pairs}".encode()).hexdigest()
+
+
 def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
             stopped_crew: frozenset[str] = frozenset(), offline: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
@@ -112,43 +197,25 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
     observed = now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     candidates = []
     out = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            raise ValueError("expected an item")
-        item, revision, status = row["id"], row["revision"], row["status"]
-        labels, parent = row["labels"], row.get("parent")
-        if not ITEM_RE.fullmatch(item) or type(revision) is not int or revision < 1:
-            raise ValueError("invalid item or revision")
-        if not isinstance(status, str) or not status.strip() or (parent is not None and not ITEM_RE.fullmatch(parent)):
-            raise ValueError("invalid status or parent")
-        if not isinstance(labels, list) or not all(isinstance(s, str) and s.strip() for s in labels):
-            raise ValueError("invalid labels")
-        if any(type(row.get(k, False)) is not bool for k in EXCLUDED):
-            raise ValueError("invalid item flag")
-        if (row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated")
-                or "directive_ordering" in row):
-            raise ValueError("incomplete ready item")
-        if status != "open" or not any(item.startswith(e + ".") or parent == e for e in cfg.focus_epics):
+    for row, members in ready_groups(cfg, rows):
+        focus = members[0] if members else row
+        if not any(focus["id"].startswith(e + ".") or focus.get("parent") == e for e in cfg.focus_epics):
             continue
-        if any(row.get(k) for k in EXCLUDED) or row.get("open_blockers") or row.get("blocker_kind"):
+        repo = route(row, stopped_crew)
+        if not repo or any(route(member, stopped_crew) != repo for member in members):
             continue
-        if any(s.strip().lower().split(":")[0] in EXCLUDED for s in labels):
-            continue
-        repos = [s.split(":", 1)[1] for s in labels if s.startswith(("repo:", "project:"))]
-        if len(repos) != 1 or not REPO_RE.fullmatch(repos[0]):
-            continue
-        repo = repos[0]
-        assignee = row.get("assignee")
-        if assignee is not None and not isinstance(assignee, str):
-            continue
-        owner = (assignee or "").strip()
-        if owner and owner not in stopped_crew:
-            continue
-        eid = event_id(item, revision)
-        candidates.append({"id": item, "updated_at": row.get("updated_at"), "event_id": eid,
-                           "labels": [s for s in labels if s.lower().startswith("retry-after:")], "repo": repo})
+        item, revision = row["id"], row["revision"]
+        eid = haul_event_id(item, revision, members) if members else event_id(item, revision)
+        for part in (row, *members):
+            candidates.append({"id": part["id"], "updated_at": part.get("updated_at"), "event_id": eid,
+                               "labels": [s for s in part["labels"] if s.lower().startswith("retry-after:")],
+                               "repo": repo})
         action = {"event_id": eid, "item": item, "revision": revision, "repo": repo, "pr": None,
                   "job": "task", "reason": "ready-work", "observed_at": observed}
+        if members:
+            action["bound_members"] = [{"id": m["id"], "revision": m["revision"]} for m in members]
+            if len(json.dumps(action)) > 4096:
+                raise ValueError("haul exceeds emitter action limit")
         out[eid] = {"item": f"{item}@{revision}:task", "verdict": "READY", "event_id": eid,
                     "work_kind": "task", "evidence": "ready-work", "action": action}
     if offline or not candidates:
@@ -176,7 +243,8 @@ def main(argv: list[str] | None = None) -> int:
         rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)
         stopped = frozenset()
         if (not args.fixture and cfg.stopped_crew_command and isinstance(rows, list)
-                and any(isinstance(row, dict) and row.get("assignee") for row in rows)):
+                and any(part.get("assignee") for row, members in ready_groups(cfg, rows)
+                        for part in (row, *members))):
             stopped = read_stopped(cfg)
         out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped, offline=bool(args.fixture))
     except subprocess.CalledProcessError:
