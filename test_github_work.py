@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -227,24 +228,62 @@ elif a[0] == "list":
     return script, store
 
 
-def test_seeds_items_find_before_create(tmp_path):
+@pytest.mark.parametrize("full_name,defaults,expected", [
+    (REPO, [], REPO),
+    ("New-Owner/.project_1", [], "New-Owner/.project_1"),
+    (REPO, ["repo:" + REPO], REPO),
+    ("new/project", ["repo:old/project", "repo:new/project"], "new/project"),
+    (None, [], None),
+    ("bad_owner/project", [], None),
+    ("owner/...", [], None),
+])
+def test_seeds_repo_label_and_replay(tmp_path, monkeypatch, full_name, defaults, expected):
     script, store = fake_sd(tmp_path)
-    doc = cfg_doc(tmp_path, work_items={"kind": "seeds", "argv_prefix": [str(script)], "labels": ["chaski-github"]})
+    doc = cfg_doc(tmp_path, work_items={"kind": "seeds", "argv_prefix": [str(script)],
+                                        "labels": ["automation", *defaults]})
     cfg = gr.parse_config(doc)
-    ledger = gw.Ledger(cfg.ledger)
     items, spawner = gw.make_ports(cfg)
-    ev = events_for(cfg, [ep(n) for n in BASE], ts(GREEN_AT) + 3600)["review"]
-    req = gw.parse_request(ev, cfg)
-    assert items.find(req) is None
-    wid = items.create(req)
-    assert items.find(req) == wid
-    ledger.close()
-    ledger = gw.Ledger(tmp_path / "fresh.db")  # a lost ledger still cannot duplicate the item
-    assert gw.deliver(ev, cfg, ledger, items, spawner, ts(GREEN_AT) + 3600)[0] == 0
-    seeds = json.loads(store.read_text())
-    assert len(seeds) == 1 and seeds[0]["assignee"] == "hammond"
-    assert "job:review" in seeds[0]["labels"] and gw.dedupe_label(req["request_id"]) in seeds[0]["labels"]
-    ledger.close()
+    now = ts(GREEN_AT) + 3600
+    ev = events_for(cfg, [ep(n) for n in BASE], now)["review"]
+    native = gw._run
+    reads = []
+
+    def run(argv, env=None, timeout=120):
+        if argv[0] != "gh":
+            return native(argv, env, timeout)
+        assert argv == ["gh", "api", "--hostname", "github.com", f"repos/{REPO}"]
+        assert timeout == 5
+        reads.append(argv)
+        if full_name is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"full_name": full_name}))
+
+    monkeypatch.setattr(gw, "_run", run)
+    for path in (cfg.ledger, tmp_path / "fresh.db"):
+        ledger = gw.Ledger(path)
+        for _ in range(2):
+            assert gw.deliver(ev, cfg, ledger, items, spawner, now)[0] == 0
+        assert ledger.conn.execute("SELECT count(*) FROM unlabeled_items").fetchone()[0] == int(expected is None)
+        ledger.close()
+    assert len(reads) == 1
+    seed, = json.loads(store.read_text())
+    assert seed["assignee"] == cfg.administrator
+    assert {"automation", "job:review", gw.dedupe_label(ev["event_id"])} <= set(seed["labels"])
+    assert [x for x in seed["labels"] if x.startswith("repo:")] == ([f"repo:{expected}"] if expected else [])
+
+
+def test_repo_cache_across_deliveries(tmp_path, monkeypatch):
+    cfg = gr.parse_config(cfg_doc(tmp_path))
+    names = iter(["one/project", "two/project"])
+
+    def run(argv, timeout):
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"full_name": next(names)}))
+
+    monkeypatch.setattr(gw, "_run", run)
+    for now, expected in [(0, "one/project"), (299, "one/project"), (300, "two/project")]:
+        ledger = gw.Ledger(cfg.ledger)
+        assert gw.canonical_repo(cfg.repos[REPO], ledger, now) == expected
+        ledger.close()
 
 
 def test_end_to_end_emitter_command_sink_receiver(tmp_path):
