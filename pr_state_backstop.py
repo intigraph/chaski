@@ -10,7 +10,8 @@ readers as chaski-pr-lifecycle, and puts each one in one class:
     draft-or-stale      draft, or no commit for N days   -> task: finish-or-close
 
 A PR that is held (hold label, operator hold, desk item, active lead ruling)
-gets no action and names its holder. Anything else (pending, armed, queued,
+gets no job. Idle mode reports the holder once per UTC day.
+Anything else (pending, armed, queued,
 change requested, unreadable) also gets none. Unknown never acts.
 
 Two modes:
@@ -209,8 +210,11 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         hours = settings.stale_hours.get(identity(pr))
         if hours is None or pr.get("draft"):
             return done("not-judged")
+        stamps = [pr.get("updated_at"), pr.get("last_commit_at")]
+        for group in ("reviews", "comments", "checks"):
+            stamps.extend(entry["at"] for entry in pr.get(group) or () if entry.get("at") is not None)
         try:
-            progress = max(pl.timestamp(pr.get("updated_at")), pl.timestamp(pr.get("last_commit_at")))
+            progress = max(map(pl.timestamp, stamps))
         except ValueError:
             return done("unknown")
         if (now - progress).total_seconds() <= hours * 3600:
@@ -439,7 +443,16 @@ def _locked_ledger(path: Path):
 
 def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.datetime, out=None) -> int:
     out = out or sys.stdout
-    rows = [classify(cfg, settings, pr, now) for cfg, pr in judged]
+    rows = []
+    observed = {}
+    for cfg, pr in judged:
+        key = identity(pr), pr["number"]
+        if key in observed:
+            if observed[key] != pr:
+                raise Unreadable("conflicting observations for one pull request")
+            continue
+        observed[key] = pr
+        rows.append(classify(cfg, settings, pr, now))
     mode = "backlog" if args.backlog else "tick"
     dispatching = not args.backlog or args.execute
     if dispatching and not settings.enabled:

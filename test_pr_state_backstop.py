@@ -372,6 +372,8 @@ IDLE = bs.Settings(enabled=True, stale_hours={CFG.repos[0]: 6, f"forgejo:{FJ.rep
 
 @pytest.mark.parametrize("facts,action", [
     (dict(updated_at=RECENT), "none"),
+    (dict(comments=approve()), "none"),
+    (dict(checks=[dict(RED[0], at=RECENT)]), "none"),
     (dict(last_commit_at=RECENT), "none"),
     (dict(updated_at=None), "none"),
     (dict(updated_at="2026-12-10"), "none"),
@@ -386,8 +388,8 @@ IDLE = bs.Settings(enabled=True, stale_hours={CFG.repos[0]: 6, f"forgejo:{FJ.rep
     (dict(checks=RED, mergeable="CONFLICTING"), "fix"),
     (dict(mergeable="CONFLICTING"), "rebase"),
     (dict(review_mode="none", workflow_change=True), "review"),
-    (dict(comments=approve()), "arm"),
-    (dict(comments=approve(), auto_merge=True), "none"),
+    (dict(comments=[dict(approve()[0], at=OLD)]), "arm"),
+    (dict(comments=[dict(approve()[0], at=OLD)], auto_merge=True), "none"),
 ])
 def test_inactivity_and_lifecycle_gates(facts, action):
     assert cls(idle_pr(**facts), settings=IDLE)[1] == action
@@ -451,7 +453,9 @@ def test_stale_tick_reserves_pr_and_item_and_rearms_on_push(tmp_path):
     p = idle_pr(checks=RED)
     assert not tick(p, busy=[dict(repo=p["repo"], pr=7, state="active")])
     assert not tick(p, busy=[dict(item="demo-ab1", state="queued")])
-    first, = tick(p, idle_pr(number=8), idle_pr(body=""))
+    with pytest.raises(bs.Unreadable, match="conflicting observations"):
+        tick(p, idle_pr(body=""))
+    first, = tick(p, p, idle_pr(number=8))
     assert first["action"] == "fix"
     ledger.write_text(json.dumps(first) + "\n")
     assert not tick(p)
@@ -467,3 +471,20 @@ def test_invalid_stale_hours(tmp_path, value):
     path.write_text(f"stale_hours: {value}")
     with pytest.raises(pl.ConfigError, match="stale_hours"):
         bs.load_settings(path)
+
+
+@pytest.mark.parametrize("update,expected", [(OLD, "review"), (RECENT, "none"), (None, "none")])
+def test_idle_inventory_must_still_match_at_final_read(monkeypatch, update, expected):
+    monkeypatch.setattr(pl, "list_open", lambda cfg: [idle_pr()])
+    monkeypatch.setattr(pl, "add_details", lambda cfg, listed, keep_drafts: listed)
+
+    def extra(cfg, query):
+        assert "updatedAt" in query
+        return {"p0": {"pullRequest": {
+            "state": "OPEN", "isDraft": False, "updatedAt": update, "mergeable": "MERGEABLE",
+            "commits": {"nodes": [{"commit": {"oid": H1, "committedDate": OLD}}]},
+        }}}
+
+    monkeypatch.setattr(pl, "_graphql", extra)
+    p, = bs.github_prs(CFG)
+    assert cls(p, settings=IDLE)[1] == expected
