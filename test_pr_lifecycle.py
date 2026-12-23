@@ -2258,3 +2258,109 @@ def test_publication_sidecar_without_legacy(sidecar):
     alias = path.parent / "alias"
     alias.symlink_to(path.parent, target_is_directory=True)
     assert pl.seed_item(replace(cfg, publication_dir=str(alias)), opened) is None
+
+
+@pytest.fixture
+def retained_merge(tmp_path, monkeypatch):
+    cfg = pl.Config(("example/project",), forge="forgejo", item_prefixes=("demo",),
+                    trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    event = merged_event()
+    event["pull_request"]["body"] = "demo-bb demo-cc"
+    delivery = tmp_path / "merge.json"
+    delivery.write_text(json.dumps(event))
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    targets = list(pl.merge_targets(cfg, event))
+    reservation = receipts / (pl.event_id("example/project", 12, H1, "forgejo:merged") + ".read")
+    pl._reserve_receipt(reservation, "demo-aa.2 demo-bb demo-cc", targets[0][2])
+    pl._reserve_receipt(receipts / targets[0][1], targets[0][0], targets[0][2])
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    return cfg, delivery, reservation, targets
+
+
+def test_resume_retained_merge(retained_merge, monkeypatch):
+    cfg, delivery, reservation, targets = retained_merge
+    original = reservation.read_bytes()
+    payload = delivery.read_bytes()
+    calls = []
+
+    def track(cfg, cmd, *args):
+        item = args[1] if cmd in ("list", "comments") else args[0]
+        calls.append((cmd, item))
+        if cmd in ("show", "list", "search"):
+            proof = "After: verify rollout" if item == "demo-cc" else None
+            return merge_reads(merge_row(item, acceptance_criteria=proof))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    for _ in range(2):
+        delivery.write_bytes(payload)
+        pl.drain_merges(cfg)
+        assert not delivery.exists()
+        assert reservation.read_bytes() == original
+        for item, key, evidence in targets:
+            assert (reservation.parent / key).read_text() == f"{item} {evidence}\n"
+    assert calls == [(cmd, item) for item in ("demo-bb", "demo-cc")
+                     for cmd in ("show", "list", "search")] + [("close", "demo-bb"), ("comments", "demo-cc")]
+
+
+@pytest.mark.parametrize("change", [
+    "order", "missing", "forge", "repo", "number", "head", "merge", "trailing", "empty",
+    "bad_done", "pending", "claimed", "symlink", "ambiguous",
+])
+def test_retained_merge_rejects_uncertain_state(retained_merge, change):
+    cfg, delivery, reservation, targets = retained_merge
+    done = reservation.parent / targets[0][1]
+    if change == "bad_done":
+        done.write_text("wrong\n")
+    elif change == "pending":
+        done.with_suffix(".pending").write_bytes(done.read_bytes())
+    elif change == "claimed":
+        reservation.with_suffix(".started").write_bytes(reservation.read_bytes())
+    elif change == "symlink":
+        reservation.symlink_to(reservation.rename(reservation.with_suffix(".other")))
+    elif change == "ambiguous":
+        event = json.loads(delivery.read_bytes())
+        event["pull_request"]["body"] += " demo-dd demo-ee demo-ff"
+        delivery.write_text(json.dumps(event))
+    else:
+        value = reservation.read_text()
+        changes = {
+            "order": ("demo-bb demo-cc", "demo-cc demo-bb"), "missing": ("demo-aa.2 ", ""),
+            "forge": ("forgejo", "github"), "repo": ("example/project", "other/project"),
+            "number": ("#12", "#13"), "head": (H1, H2), "merge": (H2, H1),
+            "trailing": ("\n", "\nextra"), "empty": (value, ""),
+        }
+        reservation.write_text(value.replace(*changes[change]))
+    before = {p: p.read_bytes() for p in reservation.parent.iterdir()}
+    pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert {p: p.read_bytes() for p in reservation.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize("failure", ["show", "close"])
+def test_retained_merge_never_retries_uncertain_operation(retained_merge, monkeypatch, failure):
+    cfg, delivery, reservation, targets = retained_merge
+    calls = []
+
+    def track(cfg, cmd, *args):
+        calls.append(cmd)
+        if cmd == failure:
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        item = args[1] if cmd == "list" else args[0]
+        return merge_reads(merge_row(item))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    assert calls == (["show"] if failure == "show" else ["show", "list", "search"] * 2 + ["close"])
+    assert delivery.exists() and reservation.exists()
+    assert (reservation.parent / targets[1][1]).with_suffix(".pending").exists() == (failure == "close")
+
+
+def test_retained_merge_busy_reservation(retained_merge):
+    cfg, delivery, reservation, targets = retained_merge
+    with reservation.open("rb") as stream:
+        pl.fcntl.flock(stream, pl.fcntl.LOCK_EX)
+        pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert not reservation.with_suffix(".started").exists()
