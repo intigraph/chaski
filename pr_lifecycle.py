@@ -1608,7 +1608,32 @@ def _clear_relations(cfg, row):
     return True
 
 
-def merge_action(cfg: Config, item: str, evidence: str):
+def _external_pr(cfg: Config, ref):
+    if ref is None:
+        return None
+    if not isinstance(ref, str):
+        raise ValueError("unreadable external reference")
+    try:
+        url = urllib.parse.urlsplit(ref.strip())
+    except ValueError:
+        return None
+    if url.scheme not in ("http", "https"):
+        return None
+    providers = []
+    if cfg.forge == "github":
+        providers.append(("github", "github.com", "pull"))
+    if cfg.forgejo_url:
+        providers.append(("forgejo", urllib.parse.urlsplit(cfg.forgejo_url).netloc.lower(), "pulls"))
+    for forge, host, route in providers:
+        if url.netloc.lower() != host:
+            continue
+        match = re.fullmatch(rf"/({REPO_RE.pattern})/{route}/([1-9][0-9]*)/?", url.path)
+        if match:
+            return forge, match[1], int(match[2])
+    return None
+
+
+def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
         return None
@@ -1630,6 +1655,12 @@ def merge_action(cfg: Config, item: str, evidence: str):
         return None
     if not _clear_relations(cfg, row):
         return None
+    current = _external_pr(cfg, row.get("external_ref"))
+    if current:
+        forge, repo, number = current
+        if (forge, repo.lower(), number) != (cfg.forge, merged[0].lower(), merged[1]):
+            return ("comments", "add", item,
+                    f"{evidence}. Left open because the item now points to {forge} {repo}#{number}.")
     proof = [row[key] for key in ("description", "notes", "acceptance_criteria")]
     if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
@@ -1662,7 +1693,7 @@ def _matching_receipt(path, item, evidence):
     return True
 
 
-def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, observed=None):
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: tuple[str, int], observed=None):
     targets = list(targets)
     if not targets:
         return
@@ -1696,7 +1727,8 @@ def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, observed
             return
         _reserve_receipt(reservation, items, evidence)
     # Finish every bounded lookup before writing anything.
-    actions = [(done, item, evidence, merge_action(cfg, item, evidence)) for item, done, evidence in remaining]
+    actions = [(done, item, evidence, merge_action(cfg, item, evidence, merged))
+               for item, done, evidence in remaining]
     for done, item, evidence, action in actions:
         pending = done.with_suffix(".pending")
         _reserve_receipt(pending, item, evidence)
@@ -1740,7 +1772,8 @@ def drain_merges(cfg: Config, *, fresh=None):
                                     f"{cfg.forge}:merged")
                 is_new = fresh and fresh.get(path) == hashlib.sha256(payload).digest()
                 observed = pr.get("merged_at") if is_new else None
-                apply_merge(cfg, receipts, read_key, targets, observed=observed)
+                apply_merge(cfg, receipts, read_key, targets,
+                            merged=(event["repository"]["full_name"], pr["number"]), observed=observed)
             path.unlink()
         except errors as exc:
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
