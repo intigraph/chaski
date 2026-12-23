@@ -1335,6 +1335,8 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
             if (final["head"]["sha"] != head or final.get("state") != "open"
                     or final.get("merged") is not False or final.get("draft", False) != normalized["draft"]):
                 continue
+            if final.get("updated_at") == p.get("updated_at"):
+                normalized["updated_at"] = p.get("updated_at")
             if _rest_labels(final) != labels:
                 normalized["labels_complete"] = False
             out.append(normalized)

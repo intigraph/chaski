@@ -361,3 +361,109 @@ def test_forgejo_requires_readable_labels(fields):
     p, = bs.forgejo_prs(FJ, unreadable)
     assert cls(p, FJ) == ("held", "none")
     assert bs.classify(FJ, ON, p, NOW)["held_by"] == "labels-unreadable"
+
+
+def idle_pr(**facts):
+    return pr(**{"updated_at": OLD, "last_commit_at": OLD, **facts})
+
+
+IDLE = bs.Settings(enabled=True, stale_hours={CFG.repos[0]: 6, f"forgejo:{FJ.repos[0]}": 12})
+
+
+@pytest.mark.parametrize("facts,action", [
+    (dict(updated_at=RECENT), "none"),
+    (dict(last_commit_at=RECENT), "none"),
+    (dict(updated_at=None), "none"),
+    (dict(updated_at="2026-12-10"), "none"),
+    (dict(updated_at="2026-12-16T11:59:59Z"), "review"),
+    (dict(repo="other/project"), "none"),
+    (dict(state="CLOSED"), "none"),
+    (dict(draft=True), "none"),
+    (dict(head_ref_oid=H2), "none"),
+    (dict(merge_queue="QUEUED"), "none"),
+    (dict(labels_complete=False), "none"),
+    (dict(checks=PENDING), "none"),
+    (dict(checks=RED, mergeable="CONFLICTING"), "fix"),
+    (dict(mergeable="CONFLICTING"), "rebase"),
+    (dict(review_mode="none", workflow_change=True), "review"),
+    (dict(comments=approve()), "arm"),
+    (dict(comments=approve(), auto_merge=True), "none"),
+])
+def test_inactivity_and_lifecycle_gates(facts, action):
+    assert cls(idle_pr(**facts), settings=IDLE)[1] == action
+
+
+def test_stale_forgejo_uses_provider_progress_and_risk_lane():
+    get, _ = forgejo_get()
+
+    def dated(cfg, path):
+        data = get(cfg, path)
+        if path.endswith("/pulls/5"):
+            data["updated_at"] = OLD
+        return data
+
+    p, = bs.forgejo_prs(FJ, dated)
+    p["review_mode"] = "none"
+    row = bs.classify(FJ, IDLE, p, NOW)
+    assert bs.action_of(IDLE, row, NOW, "tick")["lane"] == "pr-risk-merge"
+    assert cls(dict(p, updated_at="2026-12-16T08:00:00Z"), FJ, IDLE)[1] == "none"
+
+
+def test_stale_tick_restart_and_daily_hold_owner(tmp_path):
+    settings = tmp_path / "settings"
+    settings.write_text(f"enabled: true\nstale_hours: {{{CFG.repos[0]}: 6}}\nholds:\n  labels: {{hold: maintainer}}\n")
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    jobs.write_text("[]")
+    ledger.touch()
+
+    def tick(*pulls, now=NOW):
+        out = io.StringIO()
+        bs.run(bs.load_settings(settings), judged(*pulls), args(jobs=jobs, ledger=ledger), now, out)
+        records = json.loads(out.getvalue())
+        with ledger.open("a") as stream:
+            for record in records:
+                print(json.dumps(record["action"]), file=stream)
+        return records
+
+    p = idle_pr(labels=["hold"], checks=RED)
+    notice, = tick(p)
+    assert notice["work_kind"] == "hold-notice"
+    assert notice["action"]["held_by"] == "maintainer"
+    assert notice["action"]["job"] is None
+    moved = dict(p, head=H2, head_ref_oid=H2)
+    assert tick(moved) == []
+    tomorrow = NOW + dt.timedelta(days=1)
+    again, = tick(moved, now=tomorrow)
+    assert again["event_id"] != notice["event_id"]
+    assert p["labels"] == ["hold"]
+
+
+def test_stale_tick_reserves_pr_and_item_and_rearms_on_push(tmp_path):
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    ledger.touch()
+
+    def tick(*pulls, busy=()):
+        jobs.write_text(json.dumps(busy))
+        out = io.StringIO()
+        bs.run(IDLE, judged(*pulls), args(jobs=jobs, ledger=ledger), NOW, out)
+        return [r["action"] for r in json.loads(out.getvalue())]
+
+    p = idle_pr(checks=RED)
+    assert not tick(p, busy=[dict(repo=p["repo"], pr=7, state="active")])
+    assert not tick(p, busy=[dict(item="demo-ab1", state="queued")])
+    first, = tick(p, idle_pr(number=8), idle_pr(body=""))
+    assert first["action"] == "fix"
+    ledger.write_text(json.dumps(first) + "\n")
+    assert not tick(p)
+    moved = dict(p, head=H2, head_ref_oid=H2)
+    assert not tick(moved, busy=[dict(repo=p["repo"], pr=7, head=H1, state="queued")])
+    second, = tick(moved)
+    assert second["event_id"] != first["event_id"]
+
+
+@pytest.mark.parametrize("value", ["{}", "0", "{a/b: false}", "{a/b: -1}", "{a: 1}"])
+def test_invalid_stale_hours(tmp_path, value):
+    path = tmp_path / "settings"
+    path.write_text(f"stale_hours: {value}")
+    with pytest.raises(pl.ConfigError, match="stale_hours"):
+        bs.load_settings(path)
