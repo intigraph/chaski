@@ -513,9 +513,16 @@ class SeedsItems:
     def find(self, req: dict) -> str | None:
         p = _run([*self.prefix, "list", "-l", dedupe_label(req["request_id"]), "--all", "--json", "--limit", "0"],
                  self.env)
-        if p.returncode != 0:
-            raise Refused(f"sd list failed: {(p.stderr or p.stdout).strip()[:200]}")
-        issues = json.loads(p.stdout or "{}").get("issues") or []
+        if p.returncode:
+            raise Refused("sd list failed, check tracker scope and reader credentials")
+        if p.stderr.strip() and not pl.successful_read_span(p.stderr.encode(), "list"):
+            raise Refused("sd list returned diagnostics, completeness unknown")
+        try:
+            issues = pl.complete_tracker_page(json.loads(p.stdout), 0)
+            if any(not isinstance(row["id"], str) or not row["id"].strip() for row in issues):
+                raise ValueError("invalid issue id")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Refused("sd list returned an incomplete or invalid page") from exc
         return issues[0]["id"] if issues else None
 
     def create(self, req: dict) -> str:

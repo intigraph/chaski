@@ -179,6 +179,9 @@ def main(argv: list[str] | None = None) -> int:
                 and any(isinstance(row, dict) and row.get("assignee") for row in rows)):
             stopped = read_stopped(cfg)
         out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped, offline=bool(args.fixture))
+    except subprocess.CalledProcessError:
+        print("ready-work: tracker read failed, check graph and reader credentials", file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"ready-work: {type(exc).__name__}: ready snapshot unavailable", file=sys.stderr)
         return 1

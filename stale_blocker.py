@@ -9,7 +9,7 @@ import sys
 import yaml
 
 from chaski_version import add_version_argument
-from pr_lifecycle import REPO_RE
+from pr_lifecycle import REPO_RE, complete_tracker_page
 from ready_work import EXCLUDED, ITEM_RE, Config, load_config
 
 SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-needed", "gate", "human"}
@@ -20,7 +20,10 @@ def read(cfg: Config, *args: str):
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
     doc = json.loads(result.stdout)
-    if result.stderr.strip() or doc["ok"] is not True or doc["graph"] != cfg.graph:
+    if (result.stderr.strip() or doc["schema"] != "tracker-result/v1" or doc["ok"] is not True
+            or doc["graph"] != cfg.graph or doc["operation"] != args[0] or doc["error"] is not None
+            or doc["exit_code"] != 0 or doc["phase"] not in ("READ", "PREPARE")
+            or doc["mutation_outcome"] != "NOT_APPLICABLE" or doc.get("partial") or doc.get("truncated")):
         raise ValueError("unverified read")
     return doc["data"]
 
@@ -33,9 +36,7 @@ def item_id(value):
 
 def snapshot(cfg):
     page = read(cfg, "blocked", "--limit", str(LIMIT))
-    rows = page["issues"]
-    if not isinstance(rows, list) or page["has_more"] is not False or page["offset"] or len(rows) != page["total"]:
-        raise ValueError("partial blocked list")
+    rows = complete_tracker_page(page, LIMIT)
     edges = {}
     for row in rows:
         subject, ids = item_id(row["id"]), row["blocked_by"]
@@ -117,6 +118,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         out = records(*snapshot(load_config(args.config)), dt.datetime.now(dt.UTC))
+    except subprocess.CalledProcessError:
+        print("stale-blocker: tracker read failed, check graph and reader credentials", file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"stale-blocker: {type(exc).__name__}: snapshot unavailable", file=sys.stderr)
