@@ -524,6 +524,7 @@ OLD_RED = [dict(RED[0], at=OLD)]
     (dict(checks=OLD_RED), "fix"),
     (dict(mergeable="CONFLICTING", merge_state="DIRTY"), "rebase"),
     (dict(labels=["hold"], checks=OLD_RED), "hold-notice"),
+    (dict(labels=["hold"]), "hold-notice"),
 ])
 def test_activity_without_progress_does_not_hide_a_blocked_pr(state, action, noise):
     assert cls(idle_pr(**{**state, **noise}), settings=IDLE)[1] == action
