@@ -1442,6 +1442,8 @@ def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetim
 def observe_merges(cfg: Config, now: dt.datetime):
     """Commit each repository watermark only after a complete scan and durable delivery."""
     inbox = Path(cfg.merge_inbox)
+    # Never publish into an inbox bound to a different forge or graph.
+    check_merge_route(cfg, required=False)
     fresh = {}
     for repo in cfg.repos:
         source = [cfg.forge, cfg.provider.cursor_host(cfg), cfg.graph, repo]
@@ -1694,6 +1696,21 @@ def _reserve_receipt(path: Path, item: str, evidence: str):
     _sync_dir(path.parent)
 
 
+def check_merge_route(cfg: Config, *, required: bool):
+    """Bind provisioned inboxes to one forge and tracker graph."""
+    route = Path(cfg.merge_inbox) / ".merge-route"
+    if route.is_symlink():
+        raise ValueError("invalid merge route")
+    try:
+        binding = route.read_text()
+    except FileNotFoundError:
+        if required:
+            raise
+        return  # Existing manually supplied inboxes have no route file.
+    if binding != f"{cfg.forge}\n{cfg.graph}\n":
+        raise ValueError("merge route mismatch")
+
+
 def _matching_receipt(path, item, evidence):
     """Only absence or an exact, private receipt is a known state."""
     expected = f"{item} {evidence}\n".encode()
@@ -1772,11 +1789,13 @@ def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: 
 def drain_merges(cfg: Config, *, fresh=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
+    deliveries = sorted(inbox.glob("*.json"))
+    check_merge_route(cfg, required=any(p.name.startswith("webhook-") for p in deliveries))
     receipts = inbox / "receipts"
     receipts.mkdir(mode=0o700, exist_ok=True)
     _sync_dir(inbox)
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
-    for path in sorted(inbox.glob("*.json")):
+    for path in deliveries:
         try:
             payload = path.read_bytes()
             event = json.loads(payload)

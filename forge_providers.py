@@ -25,6 +25,11 @@ class GitHub:
     batch_reservation = False
     requires_origin = False
     action_fields = {}
+    webhook_prefix = "HTTP_X_GITHUB_"
+    webhook_signature = "HTTP_X_HUB_SIGNATURE_256"
+    webhook_digest_prefix = "sha256="
+    # Forgejo also sends GitHub-compatible headers. Its own reveal a misroute.
+    webhook_foreign_headers = ("HTTP_X_FORGEJO_SIGNATURE",)
 
     def supports_work(self, kind):
         return True
@@ -90,6 +95,10 @@ class Forgejo:
     batch_reservation = True
     requires_origin = True
     action_fields = {"forge": name}
+    webhook_prefix = "HTTP_X_FORGEJO_"
+    webhook_signature = "HTTP_X_FORGEJO_SIGNATURE"
+    webhook_digest_prefix = ""
+    webhook_foreign_headers = ()
 
     def supports_work(self, kind):
         return kind == "triage"
