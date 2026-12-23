@@ -24,7 +24,8 @@ Two modes:
 Admission follows the other opt-in conditions: an explicit `enabled` flag
 (default false), a per-tick and a per-hour cap, no action for a PR or item
 that already has a live or queued job, and no action twice for one event id.
-An unreadable job list or ledger admits nothing and exits non-zero. Only the
+An unreadable, incomplete or expired job snapshot, or an unreadable ledger,
+admits nothing and exits non-zero. Only the
 explicit one-shot backlog lifts the caps; the drain's pool cap still paces it.
 """
 from __future__ import annotations
@@ -45,7 +46,7 @@ from pathlib import Path
 import yaml
 
 import pr_lifecycle as pl
-from forge_providers import provider_for, repository_from_identity
+from forge_providers import configured_repository_key, provider_for, repository_key
 from chaski_version import add_version_argument
 
 CONDITION = "pr_state_backstop"
@@ -77,6 +78,32 @@ class Settings:
     held_items: dict = field(default_factory=dict)
     held_prs: dict = field(default_factory=dict)
     diff_bound_repos: frozenset[str] = frozenset()
+
+    def __post_init__(self):
+        """Key every repository table the way PRs and jobs are compared."""
+        def rekey(name, table, key):
+            out = {}
+            for raw, value in table.items():
+                try:
+                    canonical = key(raw)
+                except ValueError as exc:
+                    raise pl.ConfigError(f"{name}: {raw!r}: {exc}") from exc
+                if canonical in out:
+                    raise pl.ConfigError(f"{name} names {canonical} twice")
+                out[canonical] = value
+            return out
+
+        object.__setattr__(self, "stale_hours", rekey("stale_hours", self.stale_hours, configured_repository_key))
+        object.__setattr__(self, "held_prs", rekey("holds.prs", self.held_prs, _held_pr_key))
+        object.__setattr__(self, "diff_bound_repos", frozenset(rekey(
+            "diff_bound_repos", dict.fromkeys(self.diff_bound_repos), configured_repository_key)))
+
+
+def _held_pr_key(name: str) -> str:
+    repo, separator, number = name.rpartition("#")
+    if not separator or not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError("expected owner/name#number")
+    return f"{configured_repository_key(repo)}#{number}"
 
 
 def load_settings(path: Path | str) -> Settings:
@@ -145,10 +172,15 @@ def identity(pr: dict) -> str:
     return provider_for(forge).identity(pr["repo"])
 
 
+def repo_key(pr: dict) -> str:
+    """How a PR, census row or ledger line is compared, whatever case it was read in."""
+    return repository_key(pr["repo"], pr.get("forge", "github"))
+
+
 def holder(cfg: pl.Config, settings: Settings, pr: dict, item: str | None) -> str | None:
     if pr.get("labels_complete") is False:
         return "labels-unreadable"
-    key = f"{identity(pr)}#{pr['number']}"
+    key = f"{repo_key(pr)}#{pr['number']}"
     if key in settings.held_prs:
         return settings.held_prs[key]
     if item and item in settings.held_items:
@@ -210,7 +242,7 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
     if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
         return done("unknown")
     if settings.stale_hours:
-        hours = settings.stale_hours.get(identity(pr))
+        hours = settings.stale_hours.get(repo_key(pr))
         if hours is None or pr.get("draft"):
             return done("not-judged")
         if pr.get("labels_complete") is not True:
@@ -268,6 +300,14 @@ def event_id(row: dict) -> str:
     return hashlib.sha256(f"chaski.pr-state-backstop/v1\n{key}".encode()).hexdigest()
 
 
+def _step(row: dict) -> tuple | None:
+    """What an event id covers, ignoring the case of the repository. None when a line lacks it."""
+    try:
+        return repo_key(row), row["pr"], row.get("day", row["head"]), row["class"]
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def action_of(settings: Settings, row: dict, now: dt.datetime, mode: str) -> dict:
     action = {"event_id": event_id(row), "condition": CONDITION, "forge": row["forge"], "repo": row["repo"],
               "pr": row["pr"], "head": row["head"], "class": row["class"], "job": row["job"],
@@ -279,38 +319,83 @@ def action_of(settings: Settings, row: dict, now: dt.datetime, mode: str) -> dic
         # Forgejo never uses merge_when_checks_succeed: pr-risk merges at complete green.
         provider = provider_for(row["forge"])
         action["lane"] = provider.landing_lane
-        action["diff_bound"] = provider.supports_diff_bound and row["repo"] in settings.diff_bound_repos
+        action["diff_bound"] = provider.supports_diff_bound and repo_key(row) in settings.diff_bound_repos
     return action
 
 
 # ---------------------------------------------------------------- admission
 
-def read_jobs(path: Path) -> tuple[set, set]:
-    """Live or queued jobs: a JSON list of {repo, pr, item}. Unreadable admits nothing."""
+JOBS_SCHEMA = "chaski.live-jobs/v1"
+JOBS_MAX_AGE = dt.timedelta(minutes=5)
+_JOBS_FIELDS = {"schema", "complete", "observed_at", "expires_at", "jobs"}
+_JOB_FIELDS = {"state", "forge", "repo", "pr", "item"}
+
+
+@dataclass(frozen=True)
+class LiveJobs:
+    prs: set
+    items: set
+    observed_at: dt.datetime
+    expires_at: dt.datetime
+
+    def require_current(self, now: dt.datetime) -> None:
+        if not self.observed_at <= now < self.expires_at:
+            raise Unreadable("job snapshot is expired or from the future")
+
+
+def _unique(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("repeated field")
+    return out
+
+
+def _utc(value) -> dt.datetime:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z", value):
+        raise ValueError("job snapshot time is not UTC seconds")
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _job_target(job) -> tuple[tuple | None, str | None]:
+    """The PR and item one snapshot entry occupies. An entry that says less than it should is an error."""
+    if not isinstance(job, dict) or set(job) - _JOB_FIELDS or job.get("state") not in ("live", "queued"):
+        raise ValueError("job entry malformed")
+    forge, repo, number, item = (job.get(k) for k in ("forge", "repo", "pr", "item"))
+    if item is not None and (not isinstance(item, str) or not item or re.search(r"\s", item)):
+        raise ValueError("job entry item malformed")
+    if forge is not None:
+        provider_for(forge)
+    if repo is not None:
+        if not isinstance(repo, str):
+            raise ValueError("job entry repository malformed")
+        repo = repository_key(repo, forge)
+    if number is not None and (type(number) is not int or number < 1 or repo is None):
+        raise ValueError("job entry PR malformed")
+    if number is None and item is None:
+        raise ValueError("job entry lacks an item or repository and PR number")
+    return (repo, number) if number is not None else None, item
+
+
+def read_jobs(path: Path, now: dt.datetime) -> LiveJobs:
+    """Every live and queued job, from one complete and current snapshot. Anything else admits nothing."""
     try:
-        doc = json.loads(path.read_bytes())
+        doc = json.loads(path.read_bytes(), object_pairs_hook=_unique)
     except (OSError, ValueError) as exc:
-        raise Unreadable("job list unreadable") from exc
-    if not isinstance(doc, list):
-        raise Unreadable("job list is not a list")
-    prs, items = set(), set()
-    for job in doc:
-        if not isinstance(job, dict):
-            raise Unreadable("job entry is not an object")
-        repo, number, item = job.get("repo"), job.get("pr"), job.get("item")
-        if (repo is not None and not isinstance(repo, str)) or (number is not None and type(number) is not int) \
-                or (item is not None and not isinstance(item, str)):
-            raise Unreadable("job entry malformed")
-        valid_pr = (repo and pl.REPO_RE.fullmatch(repository_from_identity(repo))
-                    and number is not None and number > 0)
-        valid_item = item and not re.search(r"\s", item)
-        if not (valid_pr or valid_item):
-            raise Unreadable("job entry lacks an item or repository and PR number")
-        if valid_pr:
-            prs.add((repo, number))
-        if valid_item:
-            items.add(item)
-    return prs, items
+        raise Unreadable("job snapshot unreadable") from exc
+    if not isinstance(doc, dict) or set(doc) != _JOBS_FIELDS or doc["schema"] != JOBS_SCHEMA:
+        raise Unreadable(f"job snapshot is not {JOBS_SCHEMA}")
+    if doc["complete"] is not True or not isinstance(doc["jobs"], list):
+        raise Unreadable("job snapshot incomplete")
+    try:
+        observed, expires = _utc(doc["observed_at"]), _utc(doc["expires_at"])
+        targets = [_job_target(job) for job in doc["jobs"]]
+    except ValueError as exc:
+        raise Unreadable(str(exc)) from exc
+    if not dt.timedelta() < expires - observed <= JOBS_MAX_AGE:
+        raise Unreadable("job snapshot validity is not within five minutes")
+    live = LiveJobs({pr for pr, _ in targets if pr}, {item for _, item in targets if item}, observed, expires)
+    live.require_current(now)
+    return live
 
 
 def read_ledger(stream) -> list[dict]:
@@ -333,6 +418,7 @@ def admit(settings: Settings, rows: list[dict], live: tuple[set, set], ledger: l
           now: dt.datetime, *, one_shot: bool) -> dict:
     """{event_id: verdict} for every actionable row; verdict 'admit' or why not."""
     seen = {r["event_id"] for r in ledger}
+    steps = {step for r in ledger if (step := _step(r))}
     hour_ago = now - dt.timedelta(hours=1)
     recent = 0
     for r in ledger:
@@ -352,18 +438,17 @@ def admit(settings: Settings, rows: list[dict], live: tuple[set, set], ledger: l
         if row["action"] == "none":
             continue
         eid = event_id(row)
-        if eid in seen or eid in out:
+        if eid in seen or eid in out or _step(row) in steps:
             out[eid] = "deduped-ledger"
         elif row["action"] == "hold-notice":
             out[eid] = "admit"
-        elif (identity(row), row["pr"]) in live_prs or (row["repo"], row["pr"]) in live_prs \
-                or (row["item"] and row["item"] in live_items):
+        elif (repo_key(row), row["pr"]) in live_prs or (row["item"] and row["item"] in live_items):
             out[eid] = "deduped-live"
         elif budget is not None and budget <= 0:
             out[eid] = "capped"
         else:
             out[eid] = "admit"
-            live_prs.add((identity(row), row["pr"]))
+            live_prs.add((repo_key(row), row["pr"]))
             if row["item"]:
                 live_items.add(row["item"])
             if budget is not None:
@@ -451,12 +536,16 @@ def _locked_ledger(path: Path):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.datetime, out=None) -> int:
+def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.datetime, out=None,
+        clock=None) -> int:
+    """`clock` gives the time the job snapshot is used: reading PRs or waiting for
+    the ledger can outlast it. It defaults to `now`."""
     out = out or sys.stdout
+    clock = clock or (lambda: now)
     rows = []
     observed = {}
     for cfg, pr in judged:
-        key = identity(pr), pr["number"]
+        key = repo_key(pr), pr["number"]
         if key in observed:
             if observed[key] != pr:
                 raise Unreadable("conflicting observations for one pull request")
@@ -476,10 +565,11 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
     if dispatching or (args.jobs and args.ledger):
         if not args.jobs or not args.ledger:
             raise Unreadable("--jobs and --ledger are required to dispatch")
-        live = read_jobs(Path(args.jobs))
         if args.backlog and args.execute:
             with _locked_ledger(Path(args.ledger)) as stream:
-                verdicts = admit(settings, rows, live, read_ledger(stream), now, one_shot=True)
+                live = read_jobs(Path(args.jobs), clock())
+                verdicts = admit(settings, rows, (live.prs, live.items), read_ledger(stream), now, one_shot=True)
+                live.require_current(clock())
                 stream.seek(0, 2)
                 for row in rows:
                     if row["action"] != "none" and verdicts.get(event_id(row)) == "admit":
@@ -491,8 +581,10 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
                 text = path.read_text(encoding="utf-8")
             except OSError as exc:
                 raise Unreadable("ledger unreadable") from exc
-            verdicts = admit(settings, rows, live, read_ledger(io.StringIO(text)), now,
+            live = read_jobs(Path(args.jobs), clock())
+            verdicts = admit(settings, rows, (live.prs, live.items), read_ledger(io.StringIO(text)), now,
                              one_shot=bool(args.backlog))
+            live.require_current(clock())
     if args.backlog:
         print("\t".join(CENSUS), file=out)
         for row in sorted(rows, key=lambda r: (r["forge"], r["repo"], r["pr"])):
@@ -532,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", action="append", required=True,
                     help="a chaski-pr-lifecycle config; repeat for GitHub and Forgejo")
     ap.add_argument("--fixture", help="JSON list of normalized PRs (with forge); no network")
-    ap.add_argument("--jobs", help="JSON list of live or queued jobs {repo, pr, item}")
+    ap.add_argument("--jobs", help=f"{JOBS_SCHEMA} snapshot of every live and queued job")
     ap.add_argument("--ledger", help="the JSONL the drain reads; dedupe and hourly cap")
     ap.add_argument("--emitter", action="store_true", help="tick mode: print emitter records")
     ap.add_argument("--backlog", action="store_true", help="one-shot TSV census of all open PRs")
@@ -546,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
         configs = [pl.load_config(c) for c in args.config]
         if len({c.forge for c in configs}) != len(configs):
             raise pl.ConfigError("one config per forge")
-        configured = {identity({"forge": c.forge, "repo": repo}) for c in configs for repo in c.repos}
+        configured = {repository_key(repo, c.forge) for c in configs for repo in c.repos}
         if set(settings.stale_hours) - configured:
             raise pl.ConfigError("stale_hours names an unconfigured repository")
         if args.fixture:
@@ -556,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
                 judged.append((by_forge[pr.get("forge", "github")], pr))
         else:
             judged = read_all(configs)
-        return run(settings, judged, args, now)
+        return run(settings, judged, args, now, clock=lambda: dt.datetime.now(dt.UTC))
     except (pl.ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"pr-state-backstop: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
