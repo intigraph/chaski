@@ -1511,14 +1511,24 @@ _READ_SPAN = re.compile(
 )
 
 
+def successful_read_span(stderr, operation):
+    span = _READ_SPAN.fullmatch(stderr) if isinstance(stderr, bytes) else None
+    return bool(span and span[1] == operation.encode())
+
+
+class TrackerReadError(RuntimeError):
+    """Safe to display without forwarding tracker output or credentials."""
+
+
 def tracker(cfg: Config, *args):
     command = [*cfg.sd, "--quipu", cfg.quipu_url, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(command, capture_output=True, timeout=cfg.timeout_s, check=False)
     if result.returncode:
+        if args[0] in ("show", "list", "search"):
+            raise TrackerReadError(f"tracker {args[0]} failed, check reader credentials and query support")
         raise RuntimeError(f"tracker {args[0]} failed")
     if result.stderr.strip():
-        span = _READ_SPAN.fullmatch(result.stderr) if isinstance(result.stderr, bytes) else None
-        if not span or span[1] != args[0].encode():
+        if not successful_read_span(result.stderr, args[0]):
             raise RuntimeError(f"tracker {args[0]} returned diagnostics")
     doc = json.loads(result.stdout)
     op = " ".join(args[:2]) if args[0] == "comments" else args[0]
@@ -1555,12 +1565,16 @@ def _count(value):
     return value
 
 
-def _complete_page(page, limit, *, reject_full=False):
+def complete_tracker_page(page, limit, *, reject_full=False):
+    """Verify a complete sd page. A requested limit of zero means unlimited."""
     rows = page["issues"]
     if (not isinstance(rows, list) or page["has_more"] is not False or _count(page["offset"]) != 0
-            or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or len(rows) > limit
-            or (reject_full and len(rows) == limit)
-            or page.get("partial") or page.get("truncated") or len({r["id"] for r in rows}) != len(rows)):
+            or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or (limit and len(rows) > limit)
+            or (reject_full and len(rows) == limit) or page.get("error") is not None
+            or page.get("ok", True) is not True
+            or page.get("partial") or page.get("truncated")
+            or any(r.get("partial") or r.get("truncated") for r in rows if isinstance(r, dict))
+            or len({r["id"] for r in rows}) != len(rows)):
         raise ValueError("incomplete tracker page")
     return rows
 
@@ -1590,7 +1604,7 @@ def _clear_relations(cfg, row):
 
     # Check reverse-edge coverage against the exact target, including closed dependents.
     page = tracker(cfg, "list", "--id", item, "--deferred", "--limit", "1")
-    target = _single_issue(_complete_page(page, 1), item)
+    target = _single_issue(complete_tracker_page(page, 1), item)
     if (_count(target["dependent_count"]) != len(dependents)
             or _count(target["revision"]) != _count(row["revision"])
             or target["status"] != row["status"]):
@@ -1600,7 +1614,7 @@ def _clear_relations(cfg, row):
     prefix = item + "."
     page = tracker(cfg, "search", item, "--full", "--deferred", "--limit", "100")
     _count(page["hidden_closed_count"])
-    for child in _complete_page(page, 100, reject_full=True):
+    for child in complete_tracker_page(page, 100, reject_full=True):
         if not _active(child) or (child["parent"] is not None and not isinstance(child["parent"], str)):
             raise ValueError("invalid active issue")
         if child["parent"] == item or child["id"].startswith(prefix):
@@ -1776,7 +1790,8 @@ def drain_merges(cfg: Config, *, fresh=None):
                             merged=(event["repository"]["full_name"], pr["number"]), observed=observed)
             path.unlink()
         except errors as exc:
-            print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
+            detail = str(exc) if isinstance(exc, TrackerReadError) else type(exc).__name__
+            print(f"pr-lifecycle: unresolved merge delivery {path.name}: {detail}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
