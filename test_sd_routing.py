@@ -91,7 +91,7 @@ def endpoint(tmp_path, monkeypatch, mode, operation):
 
 
 @pytest.mark.parametrize("mode", ["legacy", "split", "missing", "refused"])
-@pytest.mark.parametrize("operation", ["intake", "lifecycle", "show", "blocked", "ready", "search"])
+@pytest.mark.parametrize("operation", ["intake", "lifecycle", "show", "owner", "blocked", "ready", "search"])
 def test_sd_routing(endpoint, mode, operation):
     sd, url, reads, ephemeral = endpoint
     cfg = ready_work.Config(url, GRAPH, (), sd=(sd,))
@@ -102,6 +102,7 @@ def test_sd_routing(endpoint, mode, operation):
         "lifecycle": lambda: pr_lifecycle.tracker(
             lifecycle, "list", "--id", "demo-ab", "--deferred", "--limit", "1")["issues"][0]["id"],
         "show": lambda: pr_lifecycle.tracker(lifecycle, "show", "demo-ab")[0]["id"],
+        "owner": lambda: stale_blocker.read(cfg, "show", "--comments-limit", "1", "demo-ab")[0]["id"],
         "search": lambda: pr_lifecycle.tracker(
             lifecycle, "search", "demo-ab", "--full", "--deferred", "--limit", "100"),
         "blocked": lambda: stale_blocker.snapshot(cfg),

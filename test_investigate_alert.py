@@ -107,7 +107,9 @@ def test_two_polls_write_one_triage_action(tmp_path):
     sink = em.JsonlSink(tmp_path / "actions.jsonl", project="action")
     with closing(em.connect(tmp_path / "state.db")) as conn:
         for revision, fraction in enumerate(("120000000", "12"), 1):
-            board.write_text(json.dumps(dict(ok=True, graph=CFG.graph, data=[OWNER | dict(revision=revision)])))
+            board.write_text(json.dumps(dict(
+                schema="tracker-result/v1", ok=True, operation="show", graph=CFG.graph, phase="READ", error=None,
+                exit_code=0, mutation_outcome="NOT_APPLICABLE", data=[OWNER | dict(revision=revision)])))
             poll = snapshot(startsAt=f"2020-01-01T00:00:00.{fraction}Z")
             generation.write_text(json.dumps(poll | dict(observed_ns=time.time_ns())))
             record, = em.run_adapter(rule)
