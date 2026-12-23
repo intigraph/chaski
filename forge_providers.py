@@ -154,3 +154,12 @@ def triage_provider(rules):
 
 def supports_deadlines(name):
     return isinstance(name, str) and name in _PROVIDERS and provider_for(name).supports_deadlines
+
+
+def repository_from_identity(identity: str) -> str:
+    """Only canonical provider identities can match live PR jobs."""
+    prefix, separator, repo = identity.partition(":")
+    if not separator:
+        return identity
+    provider = _PROVIDERS.get(prefix)
+    return repo if provider and provider.identity(repo) == identity else ""

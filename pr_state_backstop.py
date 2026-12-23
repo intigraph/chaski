@@ -44,7 +44,7 @@ from pathlib import Path
 import yaml
 
 import pr_lifecycle as pl
-from forge_providers import provider_for
+from forge_providers import provider_for, repository_from_identity
 from chaski_version import add_version_argument
 
 CONDITION = "pr_state_backstop"
@@ -257,7 +257,7 @@ def read_jobs(path: Path) -> tuple[set, set]:
         if (repo is not None and not isinstance(repo, str)) or (number is not None and type(number) is not int) \
                 or (item is not None and not isinstance(item, str)):
             raise Unreadable("job entry malformed")
-        valid_pr = (repo and pl.REPO_RE.fullmatch(repo.removeprefix("forgejo:"))
+        valid_pr = (repo and pl.REPO_RE.fullmatch(repository_from_identity(repo))
                     and number is not None and number > 0)
         valid_item = item and not re.search(r"\s", item)
         if not (valid_pr or valid_item):

@@ -15,6 +15,7 @@ import emitter
 from chaski import parse_emitters
 from chaski_version import add_version_argument
 from external_event import MAX_BYTES
+from forge_providers import provider_for
 from pr_lifecycle import REPO_RE, SHA_RE
 from ready_work import EXCLUDED, ITEM_RE
 from stale_blocker import timestamp
@@ -42,9 +43,10 @@ def describe(row):
         return row["item"], timestamp(row["updated_at"])
 
     repo = row["repo"]
-    if row["forge"] not in ("github", "forgejo") or not REPO_RE.fullmatch(repo):
+    provider = provider_for(row["forge"])
+    if not REPO_RE.fullmatch(repo):
         raise ValueError("invalid repository")
-    name = f"{row['forge']} {repo}"
+    name = f"{provider.name} {repo}"
     if kind == "branch":
         if row["merged"] is True or row["has_open_pr"] is True or row["deleted"] is True:
             return None

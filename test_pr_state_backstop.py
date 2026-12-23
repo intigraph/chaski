@@ -148,6 +148,17 @@ def test_new_head_is_a_new_event():
     assert bs.event_id(a) == bs.event_id(rows(pr(checks=RED))[0])
 
 
+def test_live_jobs_preserve_provider_keys(tmp_path):
+    path = tmp_path / "jobs.json"
+    repos = ["owner/name", "forgejo:owner/name"]
+    path.write_text(json.dumps([{"repo": repo, "pr": 1} for repo in repos]))
+    assert bs.read_jobs(path) == ({(repo, 1) for repo in repos}, set())
+    for prefix in ("gitlab:", "github:", "forgejo:forgejo:"):
+        path.write_text(json.dumps([{"repo": prefix + "owner/name", "pr": 1}]))
+        with pytest.raises(bs.Unreadable):
+            bs.read_jobs(path)
+
+
 @pytest.mark.parametrize("text", ["{", '{"a": 1}', '[1]', '[{"repo": 3}]', '[{"pr": "7"}]'])
 def test_unreadable_job_list_fails_closed(tmp_path, text):
     path = tmp_path / "jobs.json"
