@@ -324,3 +324,22 @@ def test_haul_owner_and_reports(config, capsys, reports, emits):
     assert candidates[-1]["labels"] == ["retry-after:x:1"]
     assert candidates[-1]["updated_at"] == NOW.isoformat()
     assert [json.loads(line)["item"] for line in capsys.readouterr().out.splitlines()] == (["h-1"] if emits else [])
+
+
+@pytest.mark.parametrize("bad", [
+    dict(assignee=False), dict(unreadable_deps=None), dict(open_blockers={}), dict(truncated=0),
+    dict(blocker_kind=False), dict(issue_type=[]), dict(directive_ordering="partial"),
+])
+def test_malformed_member_invalidates_even_unfocused_groups(bad):
+    members = [dict(HEAD, parent="elsewhere"), dict(TAIL, **bad)]
+    with pytest.raises(ValueError):
+        offline_records(GROUPED, [ROW, dict(HAUL, bound_members=members)], NOW)
+
+
+def test_haul_order_and_action_limit():
+    other = dict(HEAD, id="m-3")
+    first, = offline_records(GROUPED, [dict(HAUL, bound_members=[HEAD, other])], NOW)
+    second, = offline_records(GROUPED, [dict(HAUL, bound_members=[other, HEAD])], NOW)
+    assert first["event_id"] != second["event_id"]
+    with pytest.raises(ValueError, match="action limit"):
+        offline_records(GROUPED, [ROW, dict(HAUL, bound_members=[HEAD, dict(TAIL, id="x" * 4096)])], NOW)

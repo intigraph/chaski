@@ -1,4 +1,9 @@
-"""Emit a task event for each open, ready revision in a focus epic."""
+"""Emit a task event for each open, ready revision in a focus epic.
+
+Set hauls: true in the configuration to request bound groups from the
+tracker. Only the first member selects focus. All members and the haul
+must pass admission before the ordered revisions travel in one action.
+"""
 import argparse
 import datetime as dt
 import hashlib
@@ -111,7 +116,7 @@ def event_id(item: str, revision: int) -> str:
     return hashlib.sha256(f"chaski.ready-work/v1\n{item}|{revision}|task".encode()).hexdigest()
 
 
-def validate_row(row: dict) -> None:
+def validate_row(row: dict, *, grouped: bool) -> None:
     if not isinstance(row, dict):
         raise ValueError("expected an item")
     item, revision, status = row["id"], row["revision"], row["status"]
@@ -124,6 +129,14 @@ def validate_row(row: dict) -> None:
         raise ValueError("invalid labels")
     if any(type(row.get(k, False)) is not bool for k in EXCLUDED):
         raise ValueError("invalid item flag")
+    if grouped:
+        if any(type(row.get(k, False)) is not bool for k in ("partial", "truncated")):
+            raise ValueError("invalid completeness flag")
+        if type(row.get("unreadable_deps", 0)) is not int or not isinstance(row.get("open_blockers", []), list):
+            raise ValueError("invalid dependency state")
+        for key in ("assignee", "blocker_kind", "issue_type"):
+            if row.get(key) is not None and not isinstance(row[key], str):
+                raise ValueError(f"invalid {key}")
     if (row.get("unreadable_deps", 0) or row.get("partial") or row.get("truncated")
             or "directive_ordering" in row):
         raise ValueError("incomplete ready item")
@@ -154,7 +167,7 @@ def ready_groups(cfg: Config, rows: list[dict]):
     """Reserve identities even for groups that later fail admission."""
     seen = {}
     for row in rows:
-        validate_row(row)
+        validate_row(row, grouped=cfg.hauls)
         item = row["id"]
         haul = row.get("issue_type") == "haul"
         if haul != ("bound_members" in row) or (haul and not cfg.hauls):
@@ -164,10 +177,12 @@ def ready_groups(cfg: Config, rows: list[dict]):
             if not isinstance(members, list) or len(members) < 2:
                 raise ValueError("invalid bound members")
             for member in members:
-                validate_row(member)
+                validate_row(member, grouped=True)
                 if member.get("issue_type") == "haul" or "bound_members" in member:
                     raise ValueError("nested haul")
             head = members[0]
+            if row.get("rank") is not None and not isinstance(row["rank"], str):
+                raise ValueError("invalid haul rank")
             if (type(row["priority"]) is not int or type(head["priority"]) is not int
                     or row["priority"] != head["priority"] or row.get("rank") != head.get("rank")):
                 raise ValueError("haul ordering differs from head")
@@ -190,14 +205,20 @@ def haul_event_id(item: str, revision: int, members: list[dict]) -> str:
 
 
 def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
-            stopped_crew: frozenset[str] = frozenset(), offline: bool = False) -> list[dict]:
+            stopped_crew: frozenset[str] | None = None, offline: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
     if not isinstance(rows, list):
         raise ValueError("expected a ready list")
+    groups = list(ready_groups(cfg, rows))
+    if stopped_crew is None:
+        stopped_crew = frozenset()
+        if not offline and cfg.stopped_crew_command and any(
+                part.get("assignee") for row, members in groups for part in (row, *members)):
+            stopped_crew = read_stopped(cfg)
     observed = now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     candidates = []
     out = {}
-    for row, members in ready_groups(cfg, rows):
+    for row, members in groups:
         focus = members[0] if members else row
         if not any(focus["id"].startswith(e + ".") or focus.get("parent") == e for e in cfg.focus_epics):
             continue
@@ -241,12 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(args.config)
         rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)
-        stopped = frozenset()
-        if (not args.fixture and cfg.stopped_crew_command and isinstance(rows, list)
-                and any(part.get("assignee") for row, members in ready_groups(cfg, rows)
-                        for part in (row, *members))):
-            stopped = read_stopped(cfg)
-        out = records(cfg, rows, dt.datetime.now(dt.UTC), stopped_crew=stopped, offline=bool(args.fixture))
+        out = records(cfg, rows, dt.datetime.now(dt.UTC), offline=bool(args.fixture))
     except subprocess.CalledProcessError:
         print("ready-work: tracker read failed, check graph and reader credentials", file=sys.stderr)
         return 1
