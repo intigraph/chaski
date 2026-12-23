@@ -87,6 +87,8 @@ from pathlib import Path
 
 import yaml
 
+from forge_providers import provider_for
+
 from chaski_version import add_version_argument
 
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -146,6 +148,13 @@ class Config:
     graph: str | None = None
     sd: tuple[str, ...] = ("sd",)
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
+
+    @property
+    def provider(self):
+        try:
+            return provider_for(self.forge)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
 
     def __post_init__(self):
         prefixes = "|".join(re.escape(p) for p in self.item_prefixes)
@@ -214,10 +223,12 @@ def load_config(path: Path | str) -> Config:
     if quipu is not None and not (isinstance(quipu, str) and URL_RE.fullmatch(quipu)):
         raise ConfigError("quipu_url must be an http(s) URL")
     forge = doc.get("forge", "github")
-    if forge not in ("github", "forgejo"):
-        raise ConfigError("forge must be github or forgejo")
+    try:
+        provider = provider_for(forge)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     forgejo_url = doc.get("forgejo_url")
-    if forge == "forgejo":
+    if provider.requires_origin:
         if not isinstance(forgejo_url, str):
             raise ConfigError("forgejo_url must be an http(s) origin without credentials")
         parsed = urllib.parse.urlsplit(forgejo_url or "")
@@ -322,7 +333,7 @@ def _read_publication(directory, name):
 
 def _publication(cfg, repo, number, branch, head):
     """Return ordered items from the controller's final record for this exact publication."""
-    if not cfg.publication_dir or cfg.forge != "github":
+    if not cfg.publication_dir or not cfg.provider.supports_publications:
         return None
     name = branch.removeprefix("wt/")
     if not branch.startswith("wt/") or not _JOB.fullmatch(name):
@@ -366,7 +377,7 @@ def _publication(cfg, repo, number, branch, head):
 def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
     """Explicit references win. A job branch only selects a private receipt."""
     item = explicit_item(cfg, pr)
-    if item or not cfg.publication_dir or cfg.forge != "github":
+    if item or not cfg.publication_dir or not cfg.provider.supports_publications:
         return item
     repo, number = pr.get("repo"), pr.get("number")
     head, branch = pr.get("head_ref_oid"), pr.get("head_ref")
@@ -399,7 +410,7 @@ RELEASE_FILES = frozenset({
 def release_candidate(cfg: Config, pr: dict) -> bool:
     """Permit a detail read only. The listed branch cannot prove the diff."""
     branch = pr.get("head_ref") or ""
-    return (cfg.forge == "github" and pr.get("author_is_bot") is True
+    return (cfg.provider.supports_release_bot and pr.get("author_is_bot") is True
             and pr.get("author") in {"github-actions", "github-actions[bot]", "app/github-actions"}
             and pr.get("cross_repository") is False
             and not pr.get("draft") and pr["author"] not in cfg.skip_authors
@@ -488,7 +499,7 @@ def comment_verdict(cfg: Config, comment: dict) -> tuple[str, str] | None:
         return None
     word = "approve" if match[1].upper() == "APPROVE" else "changes"
     if login in cfg.verdict_logins or (
-            cfg.forge == "github" and word == "changes" and login in cfg.trusted_logins):
+            cfg.provider.trusts_change_comments and word == "changes" and login in cfg.trusted_logins):
         return word, match[2].lower()
     return None
 
@@ -558,7 +569,7 @@ def churn_counts(cfg: Config, pr: dict) -> tuple[int, int] | None:
     """Distinct visible entries give a lower bound even on a truncated GitHub thread."""
     if pr.get("repo") not in cfg.repo_lanes or pr.get("draft"):
         return None
-    if cfg.forge != "github" and not (pr.get("reviews_complete") and pr.get("comments_complete")):
+    if cfg.provider.requires_complete_thread and not (pr.get("reviews_complete") and pr.get("comments_complete")):
         return None
 
     def distinct(rows):
@@ -613,7 +624,7 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
     elif triage and verdicts is not None and not held(cfg, pr):
         out.append(("task", "unbound-triage"))
     elif (pr.get("review_mode") == "none"
-          and (cfg.forge != "github" or pr.get("workflow_change") is False)):
+          and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False)):
         # No review needed: hand pending CI to GitHub without recruiting an agent.
         # Unknown verdicts may hide a veto and still wait.
         if verdicts is not None:
@@ -622,9 +633,7 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
         out.append(("review", "new-head-unreviewed"))
     elif verdicts and verdicts[-1] == "approve":
         out.append(("auto-merge", "review-satisfied"))
-    if cfg.forge == "forgejo":
-        out = forgejo_landing(cfg, pr, verdicts, checks, out)
-    return out
+    return cfg.provider.landing(cfg, pr, verdicts, checks, out, forgejo_landing)
 
 
 def forgejo_landing(cfg: Config, pr: dict, verdicts: list[str] | None, checks: str,
@@ -728,7 +737,7 @@ class DraftJobs:
 def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime, *, lookup=None) -> list[dict]:
     """Keep inventory observations separate from the projected action stream."""
     rows = []
-    if cfg.forge != "github":
+    if not cfg.provider.supports_publications:
         return rows
     for pr in inventory:
         if (pr.get("state", "OPEN") not in ("OPEN", "open") or pr.get("merged")
@@ -774,7 +783,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
                     and not skipped(cfg, {**pr, "draft": False})):
                 actions = [("task", "stale-draft")]
         for job, reason in actions:
-            identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
+            identity = cfg.provider.identity(pr["repo"])
             # Marking ready can expose a CI fix task at the very same head.
             kind = reason if reason in ("stale-draft", "unbound-triage") else job
             # Intervention belongs to the PR, even after a push or another verdict.
@@ -802,8 +811,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
                               changes_requested=verdicts is None or bool(verdicts and verdicts[-1] == "changes"),
                               task="Diagnose the repeated reviews or comments and coordinate correction. "
                                    "Respect holds and vetoes. Do not request another review or merge.")
-            if cfg.forge == "forgejo":
-                action["forge"] = "forgejo"
+            action.update(cfg.provider.action_fields)
             out.append({"item": f"{identity}#{pr['number']}{scope}:{kind}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
     return out + attention
@@ -1342,10 +1350,10 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
 
 
 def _merge_get(cfg: Config, path: str):
-    if cfg.forge == "forgejo":
-        if not os.environ.get(cfg.forgejo_token_env, "").strip():
-            raise RuntimeError("merge observation requires Forgejo authentication")
-        return _forgejo_get(cfg, path)
+    return cfg.provider.merge_read(cfg, path, _github_merge_get, _forgejo_get)
+
+
+def _github_merge_get(cfg: Config, path: str):
     result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
                             capture_output=True, timeout=cfg.timeout_s, check=False)
     if result.returncode or len(result.stdout) > 4_000_000:
@@ -1377,7 +1385,7 @@ def _sync_dir(directory: Path):
 
 def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime):
     root = f"repos/{repo}/pulls"
-    sort = "sort=updated&direction=desc&per_page=50" if cfg.forge == "github" else "sort=recentupdate&limit=50"
+    sort = cfg.provider.closed_sort
     previous = None
     details = 0
     seen = set()
@@ -1434,7 +1442,7 @@ def observe_merges(cfg: Config, now: dt.datetime):
     inbox = Path(cfg.merge_inbox)
     fresh = {}
     for repo in cfg.repos:
-        source = [cfg.forge, cfg.forgejo_url if cfg.forge == "forgejo" else "github.com", cfg.graph, repo]
+        source = [cfg.forge, cfg.provider.cursor_host(cfg), cfg.graph, repo]
         key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
         cursor = inbox / f".{key}.cursor"
         try:
@@ -1487,7 +1495,7 @@ def merge_targets(cfg: Config, event: dict):
     author, branch = pr["user"], pr["head"]["ref"]
     if skipped(cfg, {"author": author["login"], "head_ref": branch,
                      "author_is_bot": author.get("type", "").lower() == "bot",
-                     "author_association": pr.get("author_association") if cfg.forge == "github" else None}):
+                     "author_association": cfg.provider.association(pr)}):
         return
     labels = _rest_labels(pr)
     if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
@@ -1633,12 +1641,7 @@ def _external_pr(cfg: Config, ref):
         return None
     if url.scheme not in ("http", "https"):
         return None
-    providers = []
-    if cfg.forge == "github":
-        providers.append(("github", "github.com", "pull"))
-    if cfg.forgejo_url:
-        providers.append(("forgejo", urllib.parse.urlsplit(cfg.forgejo_url).netloc.lower(), "pulls"))
-    for forge, host, route in providers:
+    for forge, host, route in cfg.provider.references(cfg):
         if url.netloc.lower() != host:
             continue
         match = re.fullmatch(rf"/({REPO_RE.pattern})/{route}/([1-9][0-9]*)/?", url.path)
@@ -1726,7 +1729,7 @@ def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: 
     reservation = receipts / f"{read_key}.read"
     items = " ".join(row[0] for row in targets)
     evidence = targets[0][2]
-    if cfg.forge == "forgejo":
+    if cfg.provider.batch_reservation:
         # Legacy reservations bind the entire ordered batch, including completed
         # siblings. A separate exclusive claim survives crashes and failed reads.
         if not _matching_receipt(reservation, items, evidence):
@@ -1808,14 +1811,10 @@ def main(argv: list[str] | None = None) -> int:
             drain_merges(cfg, fresh=fresh)
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
-        elif cfg.forge == "forgejo":
-            prs = forgejo_prs(cfg)
         else:
-            inventory = list_open(cfg)
-            prs = add_details(cfg, inventory)
+            inventory, prs = cfg.provider.inventory(cfg, list_open, add_details, forgejo_prs)
         prs = add_review_modes(cfg, prs)
-        if cfg.forge == "github":
-            prs = add_merge_proofs(cfg, prs)
+        prs = cfg.provider.merge_proofs(cfg, prs, add_merge_proofs)
         out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:

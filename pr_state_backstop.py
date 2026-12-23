@@ -44,6 +44,7 @@ from pathlib import Path
 import yaml
 
 import pr_lifecycle as pl
+from forge_providers import provider_for
 from chaski_version import add_version_argument
 
 CONDITION = "pr_state_backstop"
@@ -131,7 +132,7 @@ def item_of(cfg: pl.Config, pr: dict) -> str | None:
 
 def identity(pr: dict) -> str:
     forge = pr.get("forge", "github")
-    return pr["repo"] if forge == "github" else f"{forge}:{pr['repo']}"
+    return provider_for(forge).identity(pr["repo"])
 
 
 def holder(cfg: pl.Config, settings: Settings, pr: dict, item: str | None) -> str | None:
@@ -168,11 +169,13 @@ def _approved(cfg: pl.Config, pr: dict, verdicts: list[str]) -> bool:
     if verdicts and verdicts[-1] == "approve":
         return True
     return (not verdicts and pr.get("review_mode") == "none"
-            and (pr.get("forge", "github") != "github" or pr.get("workflow_change") is False))
+            and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False))
 
 
 def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> dict:
     """One census row: class, job, action, item and holder for this PR."""
+    if provider_for(pr.get("forge", "github")) is not cfg.provider:
+        raise ValueError("PR forge differs from configuration")
     item = item_of(cfg, pr)
     row = {"forge": pr.get("forge", "github"), "repo": pr["repo"], "pr": pr["number"],
            "head": pr.get("head"), "item": item, "held_by": None, "class": "unknown", "job": None,
@@ -230,8 +233,9 @@ def action_of(settings: Settings, row: dict, now: dt.datetime, mode: str) -> dic
               "mode": mode, "observed_at": now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}
     if row["job"] == "arm":
         # Forgejo never uses merge_when_checks_succeed: pr-risk merges at complete green.
-        action["lane"] = "pr-risk-arm" if row["forge"] == "github" else "pr-risk-merge"
-        action["diff_bound"] = row["forge"] == "github" and row["repo"] in settings.diff_bound_repos
+        provider = provider_for(row["forge"])
+        action["lane"] = provider.landing_lane
+        action["diff_bound"] = provider.supports_diff_bound and row["repo"] in settings.diff_bound_repos
     return action
 
 
@@ -372,10 +376,9 @@ def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get) -> list[dict]:
 def read_all(configs: list[pl.Config]) -> list[dict]:
     prs = []
     for cfg in configs:
-        batch = forgejo_prs(cfg) if cfg.forge == "forgejo" else github_prs(cfg)
+        batch = cfg.provider.census(cfg, github_prs, forgejo_prs)
         batch = pl.add_review_modes(cfg, batch)
-        if cfg.forge == "github":
-            batch = pl.add_merge_proofs(cfg, batch)
+        batch = cfg.provider.merge_proofs(cfg, batch, pl.add_merge_proofs)
         prs.extend((cfg, p) for p in batch)
     return prs
 
@@ -439,7 +442,7 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
                 dispatch = f"dry-run:{verdicts[event_id(row)]}" if verdicts else "dry-run"
             else:
                 dispatch = {"admit": "queued"}.get(verdicts[event_id(row)], verdicts[event_id(row)])
-            repo = row["repo"] if row["forge"] == "github" else f"{row['forge']}:{row['repo']}"
+            repo = identity(row)
             print("\t".join([repo, str(row["pr"]), row["class"], row["action"], row["item"] or "-",
                              row["held_by"] or "-", dispatch]), file=out)
         counts: dict[str, int] = {}

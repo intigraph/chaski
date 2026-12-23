@@ -21,6 +21,7 @@ import yaml
 
 import graph_sink
 import pr_lifecycle as pl
+from forge_providers import supports_deadlines
 from chaski_version import add_version_argument
 
 EXPIRES_AT = "https://quipu.dev/ontology/expiresAt"
@@ -168,7 +169,7 @@ def pr_observations(cfg: pl.Config, settings: Settings, pr: dict,
     confirm clearance. Otherwise they are omitted. Clearance is never inferred.
     """
     repo, number = pr.get("repo"), pr.get("number")
-    if (cfg.forge != "github" or pr.get("forge") != "github" or repo not in cfg.repos
+    if (not cfg.provider.supports_deadlines or not supports_deadlines(pr.get("forge")) or repo not in cfg.repos
             or type(number) is not int or number < 1):
         raise Unknown("invalid GitHub PR scope")
     subject = subject_iri(pr.get("node_id"))
@@ -349,7 +350,7 @@ def include_departures(current, unknown, seen, complete, state):
             continue
         old = entry["row"]
         repo, number = old.get("repo"), old.get("pr")
-        if (old.get("kind") == "pr" and old.get("forge") == "github"
+        if (old.get("kind") == "pr" and supports_deadlines(old.get("forge"))
                 and ("github", repo) in complete and type(number) is int and number > 0
                 and (repo, number) not in seen and subject == old.get("subject") == subject_iri(old.get("node_id"))):
             current[subject] = {**mapping(old), "state": "closed", "trusted": False}
@@ -478,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         settings = load_settings(args.settings)
         cfg = pl.load_config(args.config)
-        if cfg.forge != "github":
+        if not cfg.provider.supports_deadlines:
             raise pl.ConfigError("GitHub only")
         if args.fixture:
             if not args.plan:

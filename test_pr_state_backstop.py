@@ -97,6 +97,15 @@ def test_item_prefers_bead_line_then_branch():
     assert bs.item_of(CFG, pr(body="", title="t")) is None
 
 
+@pytest.mark.parametrize("cfg, other", [(CFG, FJ), (FJ, CFG)])
+def test_provider_scope_and_holds(cfg, other):
+    with pytest.raises(ValueError, match="forge differs"):
+        bs.classify(cfg, ON, pr(forge=other.forge), NOW)
+    for labels in ({"labels": ["hold"]}, {"labels_complete": False}):
+        row = bs.classify(cfg, ON, pr(repo=cfg.repos[0], forge=cfg.forge, **labels), NOW)
+        assert row["job"] is None and row["held_by"]
+
+
 def test_arm_lane_per_forge_and_diff_bound():
     settings = bs.Settings(enabled=True, diff_bound_repos=frozenset({"intigraph/quipu"}))
     gh = bs.action_of(settings, bs.classify(CFG, settings, pr(comments=approve()), NOW), NOW, "tick")
@@ -207,7 +216,8 @@ BACKLOG = [pr(number=1, checks=RED), pr(number=2, labels=["hold"]), pr(number=3,
 
 
 def backlog_judged():
-    return [(FJ if p.get("forge") == "forgejo" else CFG, p) for p in BACKLOG]
+    configs = {cfg.forge: cfg for cfg in (CFG, FJ)}
+    return [(configs[p.get("forge", CFG.forge)], p) for p in BACKLOG]
 
 
 def test_backlog_dry_run_writes_nothing(tmp_path):
