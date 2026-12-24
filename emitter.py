@@ -20,7 +20,7 @@ here, in one SQLite file:
   item's generation, so a later genuine re-block and unblock is a new event.
 - An item missing from a complete run is UNTRACKED (closed, or no blockers
   left), never unblocked. If it comes back, that is a new baseline.
-  KNOWN LIMIT (sattler, review of 88842e53): a transition that happens WHILE
+  KNOWN LIMIT: a transition that happens WHILE
   an item is absent emits nothing on its return, because the return is a
   baseline. An emitter whose consumers must hear such a return sets
   baseline_emits (the review-age emitter does); the blocked-by one does not,
@@ -222,7 +222,7 @@ class Emitter:
     change_driven: bool = False
     externally_triggered: bool = False
     renew_interval_s: int = 0
-    # aegis-ssvr: minimum seconds between two incremental drain ticks while a
+    # minimum seconds between two incremental drain ticks while a
     # change backlog or past-due deadlines exist. 0 restores back-to-back ticks.
     drain_interval_s: int = 300
     persist_runs: bool = False
@@ -614,7 +614,7 @@ def sink_setup_allowed(conn, sink, now, emitter, resolve_recovery):
     return allowed
 
 
-# aegis-ssvr: a refused one-time sink setup write (e.g. HTTP 400) was retried on
+# a refused one-time sink setup write (e.g. HTTP 400) was retried on
 # every pass, ~every 12 s per emitter, for as long as the process ran. Back off
 # exponentially per emitter (30 s doubling, capped at one hour); success resets.
 SETUP_BACKOFF_BASE_S = 30
@@ -652,7 +652,7 @@ def deliver_pending(conn: sqlite3.Connection, sink: Sink, now: float, emitter: s
     # A redirected bound firing must not set up the changed receiver either.
     if setup is not None and setup() and setup_allowed:
         if now < setup_retry_at(emitter):
-            return 0, 0  # backing off a refused setup write (aegis-ssvr)
+            return 0, 0  # backing off a refused setup write
         if budget is not None and not budget.try_take(now):
             return 0, 0
         try:
@@ -663,7 +663,7 @@ def deliver_pending(conn: sqlite3.Connection, sink: Sink, now: float, emitter: s
             return 0, 1
         _SETUP_FAILURES.pop(emitter, None)
     tables = ("outbox", "recovery_outbox") if resolve_recovery else ("outbox",)
-    # aegis-se8: a sink with a delivery TTL (scheduled heartbeat) never selects a
+    # a sink with a delivery TTL (scheduled heartbeat) never selects a
     # firing queued longer ago. It stays retained, undelivered and counted as
     # pending, but cannot take budget or receiver capacity from a newer slot.
     ttl = getattr(sink, "delivery_ttl_s", None)
@@ -1016,13 +1016,13 @@ def undisposed(alias):
     only the fingerprint here could accidentally release a changed row.
     """
     if alias == 'recovery_outbox':
-        # aegis-ssvr: a reviewed one-time recovery migration may expire a
+        # a reviewed one-time recovery migration may expire a
         # recovery (recovery_migration.py). Same identity fence, own ledger.
         return ("NOT EXISTS (SELECT 1 FROM recovery_dispositions disposition WHERE "
                 "disposition.event_id=recovery_outbox.event_id)")
     if alias not in ('outbox', 'o'):
         raise ValueError('invalid outbox alias')
-    # aegis-se8: a reviewed scheduled expiry (scheduled_expiry.py) fences an
+    # a reviewed scheduled expiry (scheduled_expiry.py) fences an
     # attempted/bound scheduled firing by the same immutable identity.
     return ("NOT EXISTS (SELECT 1 FROM outbox_dispositions disposition WHERE "
             f"disposition.source_table='outbox' AND disposition.event_id={alias}.event_id)"
@@ -1071,7 +1071,7 @@ def recovery_identity(row):
 
 
 def verify_recovery_dispositions(conn):
-    """An expired recovery stays retained, undelivered and unchanged (aegis-ssvr)."""
+    """An expired recovery stays retained, undelivered and unchanged."""
     rows = conn.execute("SELECT event_id,row_sha256 FROM recovery_dispositions").fetchall()
     for event_id, expected in rows:
         cur = conn.execute("SELECT * FROM recovery_outbox WHERE event_id=?", (event_id,))
@@ -1092,7 +1092,7 @@ def scheduled_identity(row):
 
 
 def verify_scheduled_dispositions(conn):
-    """An expired scheduled firing stays retained, undelivered and unchanged (aegis-se8)."""
+    """An expired scheduled firing stays retained, undelivered and unchanged."""
     rows = conn.execute("SELECT event_id,identity_sha256 FROM scheduled_dispositions").fetchall()
     for event_id, expected in rows:
         row = disposition_row(conn, event_id)

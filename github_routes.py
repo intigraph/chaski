@@ -95,7 +95,7 @@ WAIT, READY = "WAIT", "READY"
 KINDS = ("review", "merge", "outside-contribution", "triage", "install", "announce", "conflict", "merge-stalled",
          "release-assets")
 # Kinds a repo gets when it does not list enabled_kinds. release-assets is
-# opt-in only (aegis-7zkl): it must be named explicitly to run anywhere.
+# opt-in only: it must be named explicitly to run anywhere.
 OPT_IN_KINDS = ("release-assets",)
 DEFAULT_KINDS = tuple(k for k in KINDS if k not in OPT_IN_KINDS)
 RELEASE_JOBS = ("install", "announce")

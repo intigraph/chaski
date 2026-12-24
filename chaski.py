@@ -172,7 +172,7 @@ class Reactor:
         self.change_feed = None
         self.change_stream = None
         self.runners: list = []  # stage 2 emitters, attached by main()
-        self.request_budget = None  # aegis-ssvr C1: one process-wide quipu request budget
+        self.request_budget = None  # one process-wide quipu request budget
         self.reconciler = None
         self.suspended_emitters = {}  # label -> reason its startup --describe failed
         self.scheduled = None  # Quipu ScheduledJobs runner; only with an enabled config block
@@ -740,9 +740,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="GLOBAL minimum seconds between sink writes, across all emitters")
     ap.add_argument("--adapter-drain-interval", type=float, default=600.0,
                     help="GLOBAL minimum seconds between incremental adapter drain ticks,"
-                         " across all change-driven emitters (aegis-ssvr)")
+                         " across all change-driven emitters")
     ap.add_argument("--request-budget-rate", type=float, default=0.0,
-                    help="ONE process-wide quipu request budget in req/s (aegis-ssvr C1);"
+                    help="ONE process-wide quipu request budget in req/s;"
                          " 0 keeps the per-tick drain budget. Requires budget-capped adapters")
     ap.add_argument("--request-budget-burst", type=int, default=40,
                     help="token bucket size in requests; also the largest single reservation")

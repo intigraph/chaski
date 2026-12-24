@@ -1,4 +1,4 @@
-"""PR lifecycle verdict adapter (aegis-za4f.21, docs/pr-lifecycle.md).
+"""PR lifecycle verdict adapter (docs/pr-lifecycle.md).
 
 Chaski recruits the next PR step from PR state, so no crew member has to
 notice it. Each run reads the open PRs of the configured repos from GitHub
@@ -41,8 +41,8 @@ one operator login, so the comment form is how crew reviews are recorded;
 the st auto-merge consumer re-verifies independence and the current head.
 On GitHub, trusted_logins can also request changes using this format.
 
-Main moving does not re-arm review (Stiwi 2026-11-28, "Stop re reviewing
-things, even when main change[s]"): a verdict on an earlier PR commit still
+Main moving does not re-arm review (operator rule: no
+re-review when only main changed): a verdict on an earlier PR commit still
 counts for the head when every commit from it to the head is a merge commit
 that only brings in base-branch commits ("Update branch"). That is judged
 from the PR's complete commit list. A REQUEST CHANGES carries on that shape
@@ -52,7 +52,7 @@ its two parents with no conflict, so a conflict resolution or any extra edit
 in the merge is new code and needs a review. A truncated list, a rebase, a
 real commit after the verdict or an unprovable merge needs a fresh review.
 
-Review policy comes from Quipu (Stiwi 2026-11-28): the stored query
+Review policy comes from Quipu: the stored query
 `repo_review_mode`, the same one st's merge gate reads, is asked once per run
 per repo. For an ordinary PR whose repo mode is "none", a ready non-draft
 head emits `auto-merge` with reason `review-satisfied`; GitHub waits for CI.

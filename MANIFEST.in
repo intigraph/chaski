@@ -1,5 +1,5 @@
 include primer.md docs/agent-primer.md skills/chaski/SKILL.md
-include rules.example.yaml github-routing.example.yaml ruff.toml uv.lock
-include test_*.py
-recursive-include scripts *.py
-recursive-include fixtures *.json *.md
+include rules.example.yaml github-routing.example.yaml
+# Tests, fixtures and repository scripts stay in the repository.
+prune tests
+global-exclude test_*.py conftest.py
