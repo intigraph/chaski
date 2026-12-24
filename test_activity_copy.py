@@ -562,7 +562,7 @@ def test_the_wal_is_copied_without_the_lock_before_it_is_made_short(tmp_path, mo
     assert "with the write lock" in caplog.text
 
 
-def test_the_time_that_makes_the_wal_short_counts_as_a_lock(tmp_path, monkeypatch):
+def test_the_time_that_makes_the_wal_short_is_a_lock_of_unknown_length(tmp_path, monkeypatch):
     """TRUNCATE holds the write lock too, but it says nothing about the size of the next step."""
     f = Follower(tmp_path / "emitter.db", 1)
     f.conn.execute("PRAGMA journal_mode=WAL")
@@ -570,10 +570,11 @@ def test_the_time_that_makes_the_wal_short_counts_as_a_lock(tmp_path, monkeypatc
     monkeypatch.setattr(ac, "WAL_BYTES", 0)
     now = [0.0]
     monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(ac._Step, "longest", 0.0)
+    monkeypatch.setattr(ac._Step, "longest", dict.fromkeys(ac._Step.longest, 0.0))
     f.conn.set_trace_callback(lambda s: now.__setitem__(0, now[0] + 3) if "TRUNCATE" in s else None)
     ac.begin(f.conn, G, SOURCE)
-    assert (ac._Step.longest, ac._Step.rows) == (3, 50_000)
+    assert ac._Step.longest == {"wait": 0, "lock": 0, "commit": 0, "passive": 0, "truncate": 3, "lock_unknown": 3}
+    assert ac._Step.rows == 50_000
 
 
 def test_a_step_that_does_not_get_the_lock_leaves_the_connection_as_it_was(tmp_path):
@@ -584,3 +585,42 @@ def test_a_step_that_does_not_get_the_lock_leaves_the_connection_as_it_was(tmp_p
         with ac._Step(conn):
             pass
     assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
+
+
+@pytest.mark.parametrize("statement,times", [
+    ("BEGIN IMMEDIATE", {"wait": 5}),                      # waiting for another writer is no lock of ours
+    ("CREATE TABLE activity_copy_state", {"lock": 5}),
+    ("COMMIT", {"lock": 5, "commit": 5}),
+    ("PRAGMA wal_checkpoint(PASSIVE)", {"passive": 5}),
+])
+def test_each_time_of_a_step_has_its_own_name(tmp_path, monkeypatch, statement, times):
+    f = Follower(tmp_path / "emitter.db", 1)
+    f.conn.execute("PRAGMA journal_mode=WAL")
+    monkeypatch.setattr(ac, "CHECKPOINT_BYTES", 0)
+    monkeypatch.setattr(ac._Step, "longest", dict.fromkeys(ac._Step.longest, 0.0))
+    now = [0.0]
+    monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+    f.conn.set_trace_callback(lambda s: now.__setitem__(0, now[0] + 5) if s.startswith(statement) else None)
+    ac.begin(f.conn, G, SOURCE)
+    assert {k: v for k, v in ac._Step.longest.items() if v} == times
+
+
+def test_a_commit_that_fails_leaves_the_time_of_the_lock_unknown(monkeypatch):
+    class Broken:
+        in_transaction = True
+
+        def execute(self, sql):
+            if sql == "COMMIT":
+                now[0] = 7.0
+                raise sqlite3.OperationalError("disk I/O error")
+            return self
+
+        def fetchone(self):
+            return [1000]
+    now = [0.0]
+    monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ac._Step, "longest", dict.fromkeys(ac._Step.longest, 0.0))
+    with pytest.raises(sqlite3.OperationalError, match="disk"):
+        with ac._Step(Broken()):
+            pass
+    assert (ac._Step.longest["lock"], ac._Step.longest["lock_unknown"]) == (0, 7)

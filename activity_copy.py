@@ -215,20 +215,31 @@ class _Step:
     SQLite's automatic checkpoint would run inside the COMMIT call, after the
     lock is free. It is off for the step, so that the clock shows only the lock."""
     rows = STEP_ROWS[1]  # learned; shared by all steps of this process
-    longest = 0.0        # the longest time one held the write lock; a fill run resets it
+    # The longest time of each kind; a fill run resets them. "lock" is from BEGIN to
+    # the end of COMMIT. "lock_unknown" is around a lock whose own time is not known.
+    longest = dict.fromkeys(("wait", "lock", "commit", "passive", "truncate", "lock_unknown"), 0.0)
 
     def __init__(self, conn):
         self.conn = conn
+
+    @staticmethod
+    def note(kind, start):
+        seconds = time.monotonic() - start
+        _Step.longest[kind] = max(_Step.longest[kind], seconds)
+        return seconds
 
     def __enter__(self):
         self.conn.execute(f"PRAGMA cache_size=-{CACHE_KIB}")
         self.automatic = self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
         self.conn.execute("PRAGMA wal_autocheckpoint=0")
+        asked = time.monotonic()
         try:
             self.conn.execute("BEGIN IMMEDIATE")
         except BaseException:  # another writer has the lock; __exit__ will not run
             self.conn.execute(f"PRAGMA wal_autocheckpoint={self.automatic}")
             raise
+        finally:
+            self.note("wait", asked)
         self.start = time.monotonic()
         self.left = _Step.rows
         return self
@@ -243,13 +254,17 @@ class _Step:
         return self.left > 0 and time.monotonic() - self.start < STEP_SECONDS
 
     def __exit__(self, kind, exc, trace):
+        ending = time.monotonic()
         try:
             if self.conn.in_transaction:
                 self.conn.execute("COMMIT" if kind is None else "ROLLBACK")
-            held = time.monotonic() - self.start
+            held = self.note("lock", self.start)
+        except BaseException:  # SQLite does not say when, or if, the lock was free
+            self.note("lock_unknown", self.start)
+            raise
         finally:
+            self.note("commit", ending)
             self.conn.execute(f"PRAGMA wal_autocheckpoint={self.automatic}")
-        _Step.longest = max(_Step.longest, held)
         if held > STEP_SECONDS:
             _Step.rows = max(STEP_ROWS[0], int(_Step.rows * STEP_SECONDS / held))
         elif self.left <= 0 and held < STEP_SECONDS / 2:
@@ -270,7 +285,9 @@ class _Step:
         then a later step does it."""
         if self._wal() <= CHECKPOINT_BYTES:
             return
+        start = time.monotonic()
         self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        self.note("passive", start)
         if self._wal() <= WAL_BYTES:
             return
         wait = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -283,7 +300,8 @@ class _Step:
         except sqlite3.OperationalError as exc:
             LOG.warning("the WAL stays as it is after this step (%.2f s): %s", time.monotonic() - start, exc)
         finally:
-            _Step.longest = max(_Step.longest, time.monotonic() - start)
+            self.note("truncate", start)
+            self.note("lock_unknown", start)  # a part of it was waiting for the lock and for readers
             self.conn.execute(f"PRAGMA busy_timeout={wait}")
 
 

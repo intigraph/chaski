@@ -105,7 +105,7 @@ def server():
 @pytest.fixture(autouse=True)
 def quick(monkeypatch):
     monkeypatch.setattr(af, "PAGE_PAUSE_SECONDS", 0)
-    monkeypatch.setattr(ac._Step, "longest", 99.0)   # what an earlier run left
+    monkeypatch.setattr(ac._Step, "longest", dict.fromkeys(ac._Step.longest, 99.0))   # what an earlier run left
 
 
 def start(tmp_path, target=10):
@@ -225,6 +225,7 @@ ENDS = [
     ("protocol_error", None, [split(4, 9, two(9, "x", "y"))[:-40]], {"hold": False}),   # cut in the last frame
     ("protocol_error", "does not follow it", [single(5, 9, two(9, "x", "y"))], {}),      # a gap
     ("protocol_error", "does not follow it", [single(4, 9, two(9, "x", "y"), watermark=8)], {}),
+    ("protocol_error", "does not follow it", [single(None, 9, two(9, "x", "y"))], {}),   # a gap could hide here
     ("copy_unknown", "store or its log epoch", [single(4, 9, two(9, "x", "y"), source=OTHER)], {}),
     ("copy_unknown", "tombstone", [single(4, 9, [rec(9, 0, "x", op="tombstone")])], {}),
 ]
@@ -337,11 +338,53 @@ def test_time_and_a_long_lock_end_the_run(tmp_path, server, monkeypatch):
     assert line["detail"] >= 0.03
     monkeypatch.setattr(ac, "_apply", apply)
     monkeypatch.setattr(af, "LOCK_SECONDS", 60)
-    ac._Step.longest = 61                                  # the next run starts with a new count
+    ac._Step.longest["lock"] = 61                                  # the next run starts with a new count
     server.stream(single(4, 10, two(10, "x", "y")))
     line, _ = go(f, server)
     assert (line["outcome"], line["since"], line["position"]) == ("complete", 4, 10)
     assert len(facts(f.conn)) == 4
+
+
+@pytest.mark.parametrize("kind,outcome", [("lock", "lock_too_long"), ("lock_unknown", "lock_unknown")])
+@pytest.mark.parametrize("by_get", [False, True])
+@pytest.mark.parametrize("seconds,ends", [(4.0, False), (4.001, True)])
+def test_a_long_lock_on_the_last_page_stops_before_the_waiting_facts(
+        tmp_path, server, monkeypatch, kind, outcome, by_get, seconds, ends):
+    f, fill = start(tmp_path), ac.fill
+    f.take([rec(11, 0, "live")], 11)
+
+    def slow(*a, **k):
+        at = fill(*a, **k)
+        ac._Step.longest[kind] = seconds
+        return at
+    monkeypatch.setattr(ac, "fill", slow)
+    if by_get:
+        server.stream(HEARTBEAT)
+        server.get(answer(0, 0, [], watermark=10))
+    else:
+        server.stream(single(0, 10, two(10, "a", "b")))
+    line, _ = go(f, server)
+    assert (line["outcome"], line["position"]) == (outcome if ends else "complete", 10)
+    assert line[f"longest_{kind}_seconds"] == seconds
+    assert ac.load(f.conn)["status"] == ("filling" if ends else "complete")
+
+
+def test_other_long_times_do_not_stop_and_have_their_own_fields(tmp_path, server):
+    f = start(tmp_path)
+    server.stream(single(0, 10, two(10, "a", "b")))
+    line, _ = go(f, server, check=lambda: ac._Step.longest.update(wait=9, commit=2, passive=8, truncate=1))
+    assert line["outcome"] == "complete"
+    assert [line[f"longest_{k}_seconds"] for k in ("wait", "commit", "passive", "truncate")] == [9, 2, 8, 1]
+    assert line["follower_wait"].startswith("UNKNOWN")
+
+
+@pytest.mark.parametrize("body", [answer(4, 7, [], watermark=10), answer(None, 4, [], watermark=10)])
+def test_only_an_empty_page_at_the_position_proves_the_end(tmp_path, server, body):
+    f = start(tmp_path)
+    server.stream(single(0, 4, two(4, "a", "b")), HEARTBEAT)
+    server.get(body)
+    line, _ = go(f, server)
+    assert (line["outcome"], line["position"]) == ("protocol_error", 4)
 
 
 def test_only_the_waiting_facts_are_left(tmp_path, server):

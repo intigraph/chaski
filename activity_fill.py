@@ -21,7 +21,11 @@ a page, so it never says more than what is stored.
   facts. It reads the same transaction again. No fact is lost or counted twice.
 * A run that is killed is the same case as `writer_busy`.
 * One step that held the lock over LOCK_SECONDS ends the run with
-  `lock_too_long`. Lock errors of the follower are for `check` to count.
+  `lock_too_long`. When only the time around a lock is known, and that is over
+  LOCK_SECONDS, it ends with `lock_unknown`. No further step starts, also not to
+  apply the waiting facts. Lock errors of the follower are for `check` to count.
+
+Nothing starts the next run by itself: after any end, a person decides.
 
 The lines say nothing about the memory of Quipu. See `server_memory`.
 """
@@ -199,7 +203,7 @@ def _stream(base, graph, since, client, line):
                 if (not staged and not isinstance(page.get("records"), list)
                         or type(page.get("watermark_tx")) is not int
                         or page.get("next_tx") != tx or not since < tx <= page["watermark_tx"]
-                        or page.get("since", since) != since):
+                        or page.get("since") != since):
                     raise ProtocolError(f"the page after tx {since} does not follow it")
                 yield page, _page_line(line, "split" if staged else "single", page, since, body.bytes,
                                        body.start, body.first, end)
@@ -221,7 +225,8 @@ def _get(base, graph, since, client, line, limit=1):
             raise _Stop("http_error", request.status)
         first = time.monotonic()
         page, size = _json(request)
-        if page["next_tx"] < since or page["watermark_tx"] < page["next_tx"] and page["records"]:
+        if (page.get("since") != since or page["next_tx"] < since or not page["records"] and page["next_tx"] != since
+                or page["records"] and not since < page["next_tx"] <= page["watermark_tx"]):
             raise ProtocolError(f"the page after tx {since} does not follow it")
         return page, _page_line(line, "get", page, since, size, start, first, time.monotonic())
 
@@ -249,10 +254,13 @@ def run(conn, base, client, check, *, follower_connected, max_seconds, emit=_emi
     line = _Line("change_fill", client, graph, at, follower_connected, labels)
     line.update(target_tx=target, store_id=state["store_id"], log_epoch=state["log_epoch"])
 
+    longest = activity_copy._Step.longest
+
     def go_on():
+        for kind, outcome in (("lock", "lock_too_long"), ("lock_unknown", "lock_unknown")):
+            if longest[kind] > LOCK_SECONDS:
+                raise _Stop(outcome, round(longest[kind], 2))
         _ask(check)
-        if activity_copy._Step.longest > LOCK_SECONDS:
-            raise _Stop("lock_too_long", round(activity_copy._Step.longest, 2))
         if time.monotonic() - line.clock >= max_seconds:
             raise _Stop("time_limit")
 
@@ -266,7 +274,7 @@ def run(conn, base, client, check, *, follower_connected, max_seconds, emit=_emi
             page_line["position"] = at
             emit(page_line)
 
-    activity_copy._Step.longest = 0.0
+    longest.update(dict.fromkeys(longest, 0.0))
     try:
         go_on()
         if at < target:
@@ -293,13 +301,15 @@ def run(conn, base, client, check, *, follower_connected, max_seconds, emit=_emi
                 raise _Stop("stalled", "the stream was quiet, but history goes on" if page["records"]
                             else f"the store ends at tx {page['watermark_tx']}, before the target")
             write(page, page_line, target)
+        go_on()
         while not activity_copy.drain(conn):
             go_on()
         line["outcome"] = "complete"
     except Exception as exc:  # noqa: BLE001 — every end is one outcome, and none is retried
         line["outcome"], line["detail"] = _outcome(exc)
     finally:
-        line.update(position=at, longest_lock_seconds=round(activity_copy._Step.longest, 3))
+        line.update({f"longest_{kind}_seconds": round(seconds, 3) for kind, seconds in longest.items()}, position=at)
+        line["follower_wait"] = "UNKNOWN: only the follower can measure it"
         line["outcome"] = line["outcome"] or "interrupted"
         line.end(emit)
     return line
