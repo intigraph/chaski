@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -26,6 +27,13 @@ from emitter import Emitter, connect, observe
 HERE = Path(__file__).parent
 EPISODES = {e["delivery"].removesuffix(".json"): e["episode"]
             for e in json.loads((HERE / "fixtures/github/episodes.json").read_text())["episodes"]}
+# The recorded run's own values for the fields camayoc's next mapper adds.
+RUN_FACTS = {"githubWorkflowId": 328359837, "githubRunEvent": "push"}
+RUNS = "https://github.com/intigraph/camayoc/actions/runs/"
+for _name, _body in EPISODES.items():
+    if _name.startswith("workflow_run."):
+        _body["nodes"][0]["properties"]["githubCreatedAt"] = "2026-10-27T18:56:21Z"
+        _body["nodes"][1]["properties"].update(RUN_FACTS)
 REPO = "intigraph/camayoc"
 PR177 = gr.AEGIS + "github.PR_kwDOTvaTnM8AAAABLF8ZkA"
 HEAD = "256a7e1433679ba0ccbff647d46738a65fdfc6af"   # PR 177's recorded head
@@ -297,8 +305,9 @@ def test_main_ci_red_requests_triage_and_a_later_green_supersedes_it():
     assert d[item].verdict == gr.READY
     assert d[item].facts["failed"][0]["name"] == "ci"
     assert decide([ep("workflow_run.completed")], ts("2026-10-27T19:10:00Z")) == {}
-    fixed = variant("workflow_run.completed", "fixed", {"commitSha": "3" * 40, "occurredAt": "2026-10-27T19:20:00Z"},
-                    subject="github.WFR_next", subject_props={"commitSha": "3" * 40})
+    fixed = variant("workflow_run.completed", "fixed", {"commitSha": "3" * 40, "occurredAt": "2026-10-27T19:20:00Z",
+                                                          "githubCreatedAt": "2026-10-27T19:15:00Z"},
+                    subject="github.WFR_next", subject_props={"commitSha": "3" * 40, "githubUrl": RUNS + "9"})
     assert not only(decide([red, fixed], ts("2026-10-27T19:30:00Z"), required_checks=["ci"]), "triage")
 
 
@@ -349,7 +358,11 @@ def test_quipu_release_discovery_accepts_known_curie_and_iri_only(etype, expecte
     class RecordedQuipu(gr.QuipuFacts):
         def _post(self, path, body):
             assert path == "/query"  # no network or verdict writes
-            return {"rows": [raw] if "?etype" in body["query"] else []}
+            q = body["query"]
+            return {"rows": [] if "?etype" not in q else hour_counts([raw]) if "?hour" in q else [raw]}
+
+        def _head(self):
+            return 7
 
     cfg = config()
     facts = RecordedQuipu("https://quipu.example", cfg.graph, cfg.window_days)
@@ -435,6 +448,10 @@ def test_quipu_read_failure_is_unknown_not_empty():
 def test_queries_are_bounded_to_the_one_graph_and_validated():
     q = gr.activity_query("https://camayoc.local/operational/github", REPO, "2026-10-01T00:00:00Z")
     assert "GRAPH <https://camayoc.local/operational/github>" in q and '"intigraph/camayoc"' in q
+    # Speed: the repository comes before the class, and the group with the time
+    # filter closes before any optional field.
+    assert q.index("inGitHubRepository>") < q.index("GitHubActivity>")
+    assert q.index('FILTER(STR(?at) >= "2026-10-01T00:00:00Z") } ') < q.index("OPTIONAL")
     with pytest.raises(ValueError):
         gr.activity_query("https://camayoc.local/operational/github", 'x/y" } DROP', "2026")
     vq = gr.verdict_query(config().graph, REPO, [gr.review_target(REPO, 177, HEAD)])
@@ -474,6 +491,14 @@ def test_documented_emitter_definition_loads(tmp_path):
 
 # ---------------------------------------------------------------- the real quipu read path (HTTP)
 
+HEAD_READ = "/changes?since=9223372036854775807&limit=1"
+
+
+def hour_counts(rows):
+    hours = [h for h, _ in {(r["at"][:13], r["a"]) for r in rows}]
+    return [{"hour": h, "n": hours.count(h)} for h in sorted(set(hours))]
+
+
 class FakeQuipu:
     """A local HTTP quipu answering /query by query shape and /verdict/verify
     from a trust table: QuipuFacts runs unmodified against it."""
@@ -497,8 +522,15 @@ class FakeQuipu:
                 else:
                     q = body["query"]
                     rows = (author_rows if "authoredByAgent" in q else verdict_rows if "SELECT ?v ?target" in q
-                            else activity_rows)
+                            else hour_counts(activity_rows) if "?hour" in q else activity_rows)
                     out = {"rows": rows}
+                self._reply(out)
+
+            def do_GET(self):  # noqa: N802
+                fake.requests.append((self.path, self.headers.get("X-Quipu-Operation"), None))
+                self._reply({"records": [], "watermark_tx": 7})
+
+            def _reply(self, out):
                 data = json.dumps(out).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
@@ -616,14 +648,21 @@ def test_triage_only_reads_are_bounded_keyed_and_attributed():
     finally:
         fake.close()
     assert routed["items"] == [gr.item_key("triage", REPO, "branch/main", MAIN_SHA)]
-    assert len(fake.requests) == 1
-    path, operation, body = fake.requests[0]
+    assert [p for p, _, _ in fake.requests] == [HEAD_READ, "/query", "/query"]
+    assert {op for _, op, _ in fake.requests} == {"github-main-red"}
+    count = fake.requests[1][2]["query"]
+    _assert_bounded(count, cfg.graph)
+    path, operation, body = fake.requests[2]
     q = body["query"]
     assert path == "/query" and operation == "github-main-red"
     _assert_bounded(q, cfg.graph)
     assert "GRAPH ?g" not in q and "STRSTARTS" not in q
-    assert f"GRAPH <{cfg.graph}>" in q and q.endswith(f" LIMIT {gr.ACTIVITY_LIMIT + 1}")
-    assert f"VALUES ?etype {{ <{gr.AEGIS}GitHubWorkflowRun> <{gr.AEGIS}GitHubCheckRun> }}" in q
+    assert f"GRAPH <{cfg.graph}>" in q and q.endswith(f" LIMIT {gr.SLICE_LIMIT + 1}")
+    # Speed: one branch for each type, never a VALUES list or a filter on the type.
+    for query in (count, q):
+        assert "VALUES" not in query and "STR(?etype)" not in query
+        assert (f"{{ {{ ?e a <{gr.AEGIS}GitHubWorkflowRun> . BIND(<{gr.AEGIS}GitHubWorkflowRun> AS ?etype) }} UNION "
+                f"{{ ?e a <{gr.AEGIS}GitHubCheckRun> . BIND(<{gr.AEGIS}GitHubCheckRun> AS ?etype) }} }}") in query
     assert "authoredByAgent" not in q and "targetRef" not in q
     assert "githubState" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
 
@@ -637,12 +676,13 @@ def test_pr_check_trigger_reads_only_runs_and_pr_heads(monkeypatch):
         assert facts.snapshot(REPO, ts("2026-10-27T19:10:00Z")).rows[0]["sha"] == MAIN_SHA
     finally:
         fake.close()
-    [(path, operation, body)] = fake.requests
+    assert [p for p, _, _ in fake.requests] == [HEAD_READ, "/query", "/query"]
+    path, operation, body = fake.requests[2]
     assert (path, operation) == ("/query", "github-pr-check-red")
     q = body["query"]
     _assert_bounded(q, cfg.graph)
     assert "STRSTARTS" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
-    assert "VALUES ?etype { " + " ".join(f"<{gr.AEGIS}{t}>" for t in gr.PR_CHECK_TYPES) + " }" in q
+    assert re.findall(r"\?e a <([^>]+)>", q) == [gr.AEGIS + t for t in gr.PR_CHECK_TYPES]
     assert "GitHubPullRequest" in q and "githubState" in q and "githubNumber" in q
     assert all("?" + field in q for field in ("sha", "base", "name", "attempt", "status", "conclusion", "url"))
 
@@ -660,11 +700,11 @@ def test_pr_rule_reads_key_verdicts_and_authors_by_exact_values():
     d, _, fake = quipu_decide([good], authors, {good["v"]: True})
     assert d[gr.item_key("merge", REPO, "pr/177", HEAD)].verdict == gr.READY
     queries = [b["query"] for p, _, b in fake.requests if p == "/query"]
-    assert len(queries) == 3  # activity, verdicts of the open heads, authors of the open PRs
+    assert len(queries) == 4  # activity count, activity, verdicts of the open heads, authors of the open PRs
     for q in queries:
         _assert_bounded(q, config().graph)
-    assert "STRSTARTS" not in queries[1] and f'"{gr.review_target(REPO, 177, HEAD)}"' in queries[1]
-    assert f"VALUES ?pr {{ <{PR177}> }}" in queries[2]
+    assert "STRSTARTS" not in queries[2] and f'"{gr.review_target(REPO, 177, HEAD)}"' in queries[2]
+    assert f"VALUES ?pr {{ <{PR177}> }}" in queries[3]
     assert {op for _, op, _ in fake.requests} == {"github-routes"}
 
 
@@ -675,15 +715,132 @@ def test_no_open_heads_issue_no_verdict_or_author_read():
         gr.QuipuFacts(fake.url, cfg.graph, 30).snapshot(REPO, ts("2026-10-27T19:10:00Z"), cfg.repos[REPO].enabled_kinds)
     finally:
         fake.close()
-    assert len(fake.requests) == 1
+    assert [p for p, _, _ in fake.requests] == [HEAD_READ, "/query", "/query"]
 
 
-def test_a_read_that_reaches_its_limit_is_unknown_not_partial():
-    class Full(gr.QuipuFacts):
-        def _post(self, path, body):
-            return {"rows": [{}] * (gr.ACTIVITY_LIMIT + 1)}
-    with pytest.raises(gr.FactsUnknown, match="LIMIT"):
-        Full("https://quipu.example", config().graph, 30).snapshot(REPO, 1.0e9, ("triage",))
+class Sliced(gr.QuipuFacts):
+    """Answers activity reads from `stored` (activity, time), applying the time
+    bounds of the query text the way Quipu does: as text."""
+
+    def __init__(self, stored):
+        super().__init__("https://quipu.example", config().graph, 30)
+        self.stored, self.reads, self.answer = stored, [], lambda n, out: out
+
+    def _send(self, path, body):
+        if body is None:
+            return {"watermark_tx": 41}
+        q = body["query"]
+        since, until = (re.findall(r'STR\(\?at\) '+op+' "([^"]*)"', q) for op in (">=", "<"))
+        rows = [{"a": a, "at": at} for a, at in self.stored
+                if at >= since[0] and all(at < u for u in until)]
+        if "?hour" in q:
+            assert body["tx"] == 41
+            return {"rows": hour_counts(rows)}
+        self.reads.append((since[0], until[0] if until else None, body["tx"]))
+        return self.answer(len(self.reads), {"rows": rows})
+
+    def read(self):
+        return self._activity(REPO, "2026-10-01T00:30:00Z", ("GitHubWorkflowRun",))
+
+
+def test_activity_slices_lose_nothing_and_repeat_nothing_at_their_edges(monkeypatch):
+    monkeypatch.setattr(gr, "SLICE_TARGET", 2)
+    monkeypatch.setattr(gr.activity_slices, "__defaults__", (2,))
+    edges = ["2026-10-01T00:29:59Z",   # before the window
+             "2026-10-01T00:30:00Z", "2026-10-01T00:59:59Z", "2026-10-01T00:59:59.999Z",
+             "2026-10-01T01:00:00Z", "2026-10-01T01:00:00.000Z", "2026-10-01T01:59:59Z",
+             "2026-10-02T00:00:00Z", "2026-10-09T23:59:59+02:00", "2026-10-10T00:00:00Z", "2027-01-01T00:00:00Z"]
+    facts = Sliced([(f"a{i}", at) for i, at in enumerate(edges)] + [("twice", edges[4]), ("twice", edges[7])])
+    rows = facts.read()
+    assert sorted((r["a"], r["at"]) for r in rows) == sorted(x for x in facts.stored if x[1] >= "2026-10-01T00:30:00Z")
+    # Newest first, each slice ending where the one before it began, one state.
+    assert len(facts.reads) > 3 and {tx for _, _, tx in facts.reads} == {41}
+    assert facts.reads[0][1] is None and facts.reads[-1][0] == "2026-10-01T00:30:00Z"
+    assert all(b[1] == a[0] > b[0] for a, b in zip(facts.reads, facts.reads[1:]))
+
+
+def test_activity_slices_are_whole_hours_up_to_the_target():
+    hours = {"2026-10-01T05": 3, "2026-10-01T04": 3, "2026-10-01T03": 9, "2026-10-01T01": 1, "2026-09-30T23": 4}
+    since = "2026-09-30T23:10:00Z"
+    assert gr.activity_slices(hours, since, 6) == [
+        ("2026-10-01T04", None, 6), ("2026-10-01T03", "2026-10-01T04", 9), (since, "2026-10-01T03", 5)]
+    assert gr.activity_slices({}, since) == []
+
+
+def test_an_activity_about_an_unlisted_type_is_incomplete_not_a_silent_gap():
+    """All kinds: the count takes every GitHub type, the slices only the named ones."""
+    count = gr.activity_hours_query(config().graph, REPO, "2026")
+    q = gr.activity_query(config().graph, REPO, "2026")
+    assert f'?e a ?etype . FILTER(STRSTARTS(STR(?etype), "{gr.AEGIS}GitHub"))' in count and "AS ?etype" not in count
+    assert re.findall(r"\?e a <([^>]+)>", q) == [gr.AEGIS + t for t in gr.GITHUB_TYPES]
+    assert "?e a ?etype" not in q and set(gr.PR_CHECK_TYPES) < set(gr.GITHUB_TYPES)
+    stored = [{"a": "known", "at": "2026-10-02T00:00:00Z", "etype": "GitHubIssue"},
+              {"a": "new", "at": "2026-10-02T00:01:00Z", "etype": "GitHubNewThing"}]
+
+    class Typed(gr.QuipuFacts):
+        def _send(self, path, body):
+            if body is None:
+                return {"watermark_tx": 41}
+            named = re.findall(r"\?e a <[^>]*/(\w+)>", body["query"])
+            rows = [r for r in stored if not named or r["etype"] in named]
+            return {"rows": hour_counts(rows) if "?hour" in body["query"] else rows}
+    facts = Typed("https://quipu.example", config().graph, 30)
+    with pytest.raises(gr.FactsUnknown, match="incomplete: activity slice 1 of 1: 1 of 2 activities"):
+        facts.snapshot(REPO, 1.0e9)
+    stored.pop()
+    assert [r["a"] for r in facts.snapshot(REPO, 1.0e9).rows] == ["known"]
+
+
+def test_an_activity_with_two_times_in_one_slice_is_not_a_short_slice():
+    facts = Sliced([("twice", "2026-10-02T00:00:00Z"), ("twice", "2026-10-02T03:00:00Z")])
+    assert len(facts.read()) == 2 and len(facts.reads) == 1
+
+
+@pytest.mark.parametrize("why, answer", [
+    ("timed out", None),
+    ("truncated", lambda out: {**out, "truncated": True}),
+    ("LIMIT", lambda out: {"rows": out["rows"] * (gr.SLICE_LIMIT + 1)}),
+    ("0 of 1 activities", lambda out: {"rows": []}),
+    ("incomplete", lambda out: {"error": "deadline"}),
+])
+def test_a_slice_that_fails_or_falls_short_makes_the_whole_read_unknown(monkeypatch, why, answer):
+    monkeypatch.setattr(gr.activity_slices, "__defaults__", (1,))
+    facts = Sliced([(f"a{h}", f"2026-10-02T0{h}:00:00Z") for h in range(4)])
+
+    def second(n, out):
+        if n != 2:
+            return out
+        if answer is None:
+            raise gr.FactsUnknown("timed out")
+        return answer(out)
+    facts.answer = second
+    with pytest.raises(gr.FactsUnknown, match="incomplete: activity slice 2 of 4: .*" + why):
+        facts.read()
+    assert len(facts.reads) == 2  # it stops there: no retry, no older slice
+
+
+@pytest.mark.parametrize("head", [{}, {"watermark_tx": None}, {"watermark_tx": True}, {"watermark_tx": 0}, []])
+def test_activity_is_unknown_without_the_newest_transaction(head):
+    class NoHead(Sliced):
+        def _send(self, path, body):
+            return head if body is None else super()._send(path, body)
+    facts = NoHead([("a", "2026-10-02T00:00:00Z")])
+    with pytest.raises(gr.FactsUnknown, match="transaction"):
+        facts.read()
+    assert facts.reads == []
+
+
+@pytest.mark.parametrize("counts, why", [
+    ([{"hour": "2026-10-02T00", "n": gr.ACTIVITY_LIMIT}, {"hour": "2026-10-02T01", "n": 1}], "LIMIT"),
+    ([{"hour": None, "n": 1}], "unreadable"), ([{"hour": "2026-10-02T00", "n": "many"}], "unreadable"),
+    ([{"hour": "2026-10-02T00", "n": 1}] * 2, "unreadable"),
+])
+def test_too_many_or_unreadable_activity_counts_are_unknown(counts, why):
+    class Counted(gr.QuipuFacts):
+        def _send(self, path, body):
+            return {"watermark_tx": 41} if body is None else {"rows": counts}
+    with pytest.raises(gr.FactsUnknown, match=why):
+        Counted("https://quipu.example", config().graph, 30).snapshot(REPO, 1.0e9, ("triage",))
 
 
 def test_repository_lookup_is_chunked_exact_keys():
@@ -713,8 +870,10 @@ def test_client_deadline_is_below_the_server_deadline_and_fails_as_unknown():
     release = threading.Event()
 
     class Slow(BaseHTTPRequestHandler):
-        def do_POST(self):  # noqa: N802
+        def do_GET(self):  # noqa: N802
             release.wait(5)
+
+        do_POST = do_GET  # noqa: N815
 
         def log_message(self, *_):
             pass
