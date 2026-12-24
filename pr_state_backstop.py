@@ -536,10 +536,30 @@ def _locked_ledger(path: Path):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def confirm_arms(settings: Settings, rows: list[dict], observed: dict, verdicts: dict, reread) -> None:
+    """Refuse each admitted arm that a last read does not prove open and unheld.
+
+    A refused arm is not written, so a later tick can still offer it."""
+    pulls: dict = {}
+    for row in rows:
+        if row["job"] == "arm" and verdicts.get(event_id(row)) == "admit":
+            cfg, pr = observed[repo_key(row), row["pr"]]
+            pulls.setdefault(cfg.forge, (cfg, []))[1].append((row, pr))
+    for cfg, group in pulls.values():
+        facts = reread(cfg, [pr for _, pr in group])
+        for row, pr in group:
+            fresh = facts.get((pr["repo"], pr["number"]))
+            if not pl.landing_open(cfg, pr, fresh) or holder(cfg, settings, {**pr, **fresh}, row["item"]):
+                verdicts[event_id(row)] = "recheck-refused"
+                print(f"pr-state-backstop: {identity(row)}#{row['pr']}: held, changed or unreadable just "
+                      "before the arm; not sent", file=sys.stderr)
+
+
 def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.datetime, out=None,
-        clock=None) -> int:
+        clock=None, reread=None) -> int:
     """`clock` gives the time the job snapshot is used: reading PRs or waiting for
-    the ledger can outlast it. It defaults to `now`."""
+    the ledger can outlast it. It defaults to `now`. `reread` reads a PR again
+    just before an arm is written; only an offline fixture leaves it out."""
     out = out or sys.stdout
     clock = clock or (lambda: now)
     rows = []
@@ -547,10 +567,10 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
     for cfg, pr in judged:
         key = repo_key(pr), pr["number"]
         if key in observed:
-            if observed[key] != pr:
+            if observed[key][1] != pr:
                 raise Unreadable("conflicting observations for one pull request")
             continue
-        observed[key] = pr
+        observed[key] = cfg, pr
         rows.append(classify(cfg, settings, pr, now))
     mode = "backlog" if args.backlog else "tick"
     dispatching = not args.backlog or args.execute
@@ -569,6 +589,8 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
             with _locked_ledger(Path(args.ledger)) as stream:
                 live = read_jobs(Path(args.jobs), clock())
                 verdicts = admit(settings, rows, (live.prs, live.items), read_ledger(stream), now, one_shot=True)
+                if reread:
+                    confirm_arms(settings, rows, observed, verdicts, reread)
                 live.require_current(clock())
                 stream.seek(0, 2)
                 for row in rows:
@@ -584,6 +606,8 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
             live = read_jobs(Path(args.jobs), clock())
             verdicts = admit(settings, rows, (live.prs, live.items), read_ledger(io.StringIO(text)), now,
                              one_shot=bool(args.backlog))
+            if reread and dispatching:
+                confirm_arms(settings, rows, observed, verdicts, reread)
             live.require_current(clock())
     if args.backlog:
         print("\t".join(CENSUS), file=out)
@@ -648,7 +672,8 @@ def main(argv: list[str] | None = None) -> int:
                 judged.append((by_forge[pr.get("forge", "github")], pr))
         else:
             judged = read_all(configs)
-        return run(settings, judged, args, now, clock=lambda: dt.datetime.now(dt.UTC))
+        return run(settings, judged, args, now, clock=lambda: dt.datetime.now(dt.UTC),
+                   reread=None if args.fixture else pl.reread)
     except (pl.ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"pr-state-backstop: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)

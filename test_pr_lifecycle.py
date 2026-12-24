@@ -309,6 +309,7 @@ def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tm
                     "number": 127, "isDraft": False, "headRefOid": H1, "headRefName": "fix/transforms",
                     "title": "fix(transforms): parse colors", "body": "", "authorAssociation": "OWNER",
                     "isInMergeQueue": False, "mergeQueueEntry": None,
+                    "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
                     "author": {"login": "scbrown", "__typename": "User"}}]}},
             }
         assert 'p0: repository(owner: "scbrown", name: "pixelsrc")' in query
@@ -961,6 +962,98 @@ def test_hold_only_gates_the_ci_red_fix():
     assert jobs(pr(**held)) == [("review", "new-head-unreviewed")]
 
 
+def test_hold_keeps_the_one_landing_request_of_the_head():
+    held = dict(labels=["hold"], labels_complete=True)
+    for ready in (dict(review_mode="none"), dict(comments=[verdict("APPROVE", H1)])):
+        assert jobs(pr(**ready, **held)) == []
+        assert jobs(pr(**ready, labels=["bug"], labels_complete=True)) == [("auto-merge", "review-satisfied")]
+        assert jobs(pr(**ready, labels=[], labels_complete=False)) == []
+
+
+def live(oid=H1, labels=(), state="OPEN", draft=False, more=False):
+    return {"state": state, "isDraft": draft, "headRefOid": oid,
+            "labels": {"nodes": [{"name": n} for n in labels], "pageInfo": {"hasNextPage": more}}}
+
+
+@pytest.fixture
+def tick(tmp_path, monkeypatch):
+    """One scheduled run and its contract sink: `seen` is the inventory read and
+    `now` is the answer to the last read before the landing request."""
+    config = _write(tmp_path, "repos: [intigraph/quipu]\nverdict_logins: [scbrown]\n")
+    sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
+    sink.path.touch()
+
+    def run(seen, now):
+        def graphql(cfg, query):
+            assert "labels(first: 20)" in query and "headRefOid" in query
+            if isinstance(now, Exception):
+                raise now
+            return {"p0": {"pullRequest": now}}
+
+        monkeypatch.setattr(pl, "list_open", lambda cfg: [seen])
+        monkeypatch.setattr(pl, "add_details", lambda cfg, listed: listed)
+        monkeypatch.setattr(pl, "_graphql", graphql)
+        out = []
+        monkeypatch.setattr(pl.json, "dump", lambda rows, *a, **kw: out.extend(rows))
+        assert pl.main(["--config", str(config)]) == 0
+        monkeypatch.undo()
+        for row in out:
+            if "action" in row:
+                sink.deliver(row)
+        return [json.loads(line) for line in sink.path.read_text().splitlines()]
+    return run
+
+
+def ready(labels=(), **kw):
+    return pr(comments=[verdict("APPROVE", kw.pop("approved", H1))], labels=list(labels),
+              labels_complete=True, **kw)
+
+
+def test_hold_added_then_removed_gives_exactly_one_landing_request(tick):
+    assert tick(ready(["hold"]), live(labels=["hold"])) == []
+    assert tick(ready(["hold"]), live(labels=["hold"])) == []  # still held
+    [line] = tick(ready(), live())
+    assert (line["job"], line["head"]) == ("auto-merge", H1)
+    assert tick(ready(), live()) == [line]  # replay
+    assert tick(ready(["hold"]), live(labels=["hold"])) == [line]
+    assert tick(ready(), live()) == [line]  # one request for each head
+
+
+@pytest.mark.parametrize("now", [
+    live(labels=["hold"]), live(labels=["bug", "hold"]), live(more=True), live(oid=H2),
+    live(draft=True), live(state="MERGED"), {**live(), "labels": None},
+    {**live(), "labels": {"nodes": [None], "pageInfo": {"hasNextPage": False}}},
+    {**live(), "labels": {"nodes": []}}, None, RuntimeError("read failed"),
+])
+def test_a_change_or_unknown_just_before_the_write_gives_no_request(tick, now, capsys):
+    assert tick(ready(), now) == []
+    assert "not sent" in capsys.readouterr().err
+    assert len(tick(ready(), live())) == 1  # nothing was spent
+
+
+def test_a_review_at_an_old_head_gives_no_landing_request(tick):
+    [line] = tick(ready(approved=H2), live())
+    assert line["job"] == "review"
+
+
+def test_a_failed_landing_read_keeps_the_other_records(monkeypatch):
+    prs = [ready(), pr(number=2)]
+    rows = pl.records(CFG, prs, NOW)
+    monkeypatch.setattr(pl, "_graphql", lambda *a: (_ for _ in ()).throw(RuntimeError()))
+    assert [r["work_kind"] for r in pl.confirm_landings(CFG, prs, rows)] == ["review"]
+
+
+@pytest.mark.parametrize("change,sent", [
+    ({}, True), ({"labels": [{"name": "hold"}]}, False), ({"labels": None}, False),
+    ({"head": {"sha": H2}}, False), ({"draft": True}, False), ({"state": "closed"}, False)])
+def test_forgejo_landing_is_read_again_before_the_request(monkeypatch, change, sent):
+    p = fj_modes("none", statuses=[FJ_GREEN])[0]
+    rows = pl.records(FJ, [p], NOW)
+    node = {"state": "open", "draft": False, "head": {"sha": H1}, "labels": [], **change}
+    monkeypatch.setattr(pl, "_forgejo_get", lambda cfg, path: node)
+    assert pl.confirm_landings(FJ, [p], rows) == (rows if sent else [])
+
+
 def test_hold_labels_are_configurable(tmp_path):
     cfg = pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\nhold_labels: [parked]\n"))
     assert jobs(pr(checks=RED, labels=["parked"], labels_complete=True), cfg) == []
@@ -1245,7 +1338,8 @@ def test_held_approved_thread_1654_recruits_once_across_heads(tmp_path):
     assert (a["job"], a["reason"], a["lane"], a["lead"]) == ("lead", "review-churn", "tools", "maintainer")
     assert (a["change_rounds"], a["trusted_comments"], a["held"], a["changes_requested"]) == (5, 9, True, False)
     assert a["head"] == H1 and "title check" not in json.dumps(a)
-    assert pl.judge(CFG, p) == [("auto-merge", "review-satisfied")]
+    assert pl.judge(CFG, p) == []
+    assert pl.judge(CFG, dict(p, labels=[])) == [("auto-merge", "review-satisfied")]
     e = em.Emitter(label="pr-lifecycle", owner="example", interval_s=120, command=["true"],
                    event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
     conn = em.connect(tmp_path / "state.db")
@@ -1415,6 +1509,7 @@ def test_actions_release_lifecycle(monkeypatch, login, branch, mode, expected):
     listed = {"number": 131, "title": "chore(main): release rikuy 0.13.0",
               "headRefName": branch, "headRefOid": H1, "isDraft": False, "isCrossRepository": False,
               "isInMergeQueue": False, "authorAssociation": "NONE",
+              "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}},
               "author": {"login": login, "__typename": "Bot"}}
     checks = [{"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
                "isRequired": True} for name in ("build", "lint", "test", "docs")]

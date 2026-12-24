@@ -77,6 +77,9 @@ class GitHub:
     def landing(self, cfg, pr, verdicts, checks, jobs, direct):
         return jobs
 
+    def landing_facts(self, cfg, prs, github, forgejo):
+        return github(cfg, prs)
+
 
 class Forgejo:
     name = "forgejo"
@@ -145,6 +148,9 @@ class Forgejo:
 
     def landing(self, cfg, pr, verdicts, checks, jobs, direct):
         return direct(cfg, pr, verdicts, checks, jobs)
+
+    def landing_facts(self, cfg, prs, github, forgejo):
+        return forgejo(cfg, prs)
 
 
 _GITHUB = GitHub()

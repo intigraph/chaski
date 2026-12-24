@@ -196,9 +196,26 @@ in a reviewed rollout and watch offers, queue and duplicates for one hour.
 `hold`) recruits no `ci-red` fix task: a hold gate fails its own check by
 design, so the red is the hold working. Labels that could not be read in full
 (more than 20, or missing from the answer) count as held, so unknown never
-emits. The hold gates only `ci-red`; a change request still recruits a fix and
-an unreviewed head still recruits a review. Removing the label lets the next
-run emit `ci-red` for the same head, once.
+emits. A change request still recruits a fix and an unreviewed head still
+recruits a review. Removing the label lets the next run emit `ci-red` for the
+same head, once.
+
+A held head also makes no landing request (`auto-merge`, or `merge` on
+Forgejo). A head has one landing request, ever. If it were spent during the
+hold, the consumer would refuse it, let it expire, and nothing would be left
+to send when the label came off. No label event is needed: the first run that
+reads the PR without the label emits the request, and the consumer lands it
+with its usual guards. An opt-in backstop finds the same PR as `unarmed`.
+
+Labels are read again just before a landing request is written, together with
+the head, draft flag and state. A hold that arrived since the first read, a
+moved head or an answer that cannot be read in full sends nothing. The request
+stays unspent, so a later run can make it.
+
+Two cases are not covered here. If the request was already sent before the
+hold, no second one is made for that head: the consumer must arm it again, or
+a push gives a new head. A change under `.github/` still needs the attended
+workflow approval, with or without a hold.
 
 A red head gets a fix task rather than a review, so a review and a fix do not
 race on the same head; the fix's push re-arms the review. Approved with
@@ -336,7 +353,9 @@ red. CANCELLED and STALE are neither red nor green.
 
 Two GraphQL calls per run for up to 20 non-draft PRs (one more per further
 20): an open-PR list across all repos, then head checks, the PR's commit list
-(last 100, with parents), reviews and comments.
+(last 100, with parents), reviews and comments. A run with a landing request
+adds one small call per 20 of them to read the labels again (on Forgejo, one
+read per PR).
 At PT2M that is about 60 calls an hour, far below the 5000 an hour limit.
 It uses the `gh` login of the chaski runner. Quipu: one `/ask` per repo with
 a judged PR per run (at most 10). Git: only when an APPROVE would carry
@@ -591,6 +610,11 @@ Everything else gets no action: `armed`, `pending`, `queued`,
 `changes-requested` (the lifecycle adapter recruits that fix), `not-judged`
 (bot, untrusted or release branches) and `unknown` (any unreadable fact).
 Unknown never acts. Unreadable mergeability is not a conflict.
+
+An admitted `arm` is checked once more before it is written: the PR must be
+open, not a draft, on the same head and free of every hold above. Otherwise
+the census shows `recheck-refused`, the ledger gets no line and a later tick
+can offer it again.
 
 The item comes from a `Bead:` line in the PR body, then the title, branch and
 body. Arm actions carry `lane`: `pr-risk-arm` on GitHub (with `diff_bound`
