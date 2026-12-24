@@ -87,6 +87,7 @@ from pathlib import Path
 
 import yaml
 
+import code_change_routes as ccr
 from forge_providers import provider_for
 
 from chaski_version import add_version_argument
@@ -147,6 +148,7 @@ class Config:
     merge_inbox: str | None = None
     graph: str | None = None
     sd: tuple[str, ...] = ("sd",)
+    code_change: ccr.Settings | None = None
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
 
     @property
@@ -257,7 +259,12 @@ def load_config(path: Path | str) -> Config:
     if inbox is not None and (not isinstance(inbox, str) or not Path(inbox).is_absolute()
                               or not quipu or not isinstance(graph, str) or not graph.strip()):
         raise ConfigError("merge_inbox requires an absolute directory, quipu_url and graph")
-    return Config(publication_dir=publications, merge_inbox=inbox, graph=graph, sd=command("sd", "sd"),
+    try:
+        code_change = ccr.parse_settings(doc.get("code_change"))
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from None
+    return Config(code_change=code_change,
+                  publication_dir=publications, merge_inbox=inbox, graph=graph, sd=command("sd", "sd"),
                   unbound_hours=hours, unbound_triage=triage,
                   repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
                   churn_bot_logins=frozenset(strings("churn_bot_logins")),
@@ -756,7 +763,10 @@ def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime, *, l
 
 
 def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
-            inventory: list[dict] | None = None) -> list[dict]:
+            inventory: list[dict] | None = None, runs: dict | None = None) -> list[dict]:
+    """Emitter records. `runs` (run name -> code_change_routes.Run) routes a
+    PR by its signed code-change transition; None is the state-based
+    judgement alone (code_change off, or its status UNKNOWN)."""
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
     lookup = functools.cache(functools.partial(_publication, cfg))
@@ -769,6 +779,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             drafts = DraftJobs.read(cfg, now)
         except (OSError, TypeError, ValueError) as exc:
             print(f"pr-lifecycle: draft jobs unknown: {exc}", file=sys.stderr)
+    planned = []
     for pr in prs:
         if queued(pr) and not skipped(cfg, pr):
             print(f"pr-lifecycle: {pr['repo']}#{pr['number']}@{str(pr.get('head'))[:8]}: "
@@ -782,6 +793,17 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             if (isinstance(head, str) and SHA_RE.fullmatch(head) and pr.get("head_ref_oid", head) == head
                     and not skipped(cfg, {**pr, "draft": False})):
                 actions = [("task", "stale-draft")]
+        elif runs is not None:
+            run = runs.get(ccr.run_id(pr["repo"], pr["number"], cfg.provider.name))
+            routed = ccr.route(sys.modules[__name__], cfg, pr, run, actions)
+            if routed is not None:
+                actions = routed
+        planned.append((pr, item, actions))
+    lane_rows = []
+    if runs is not None:
+        waiting, lane_rows = ccr.serialize(cfg, [(p, a) for p, _, a in planned])
+        planned = [(p, i, [] if (p["repo"], p["number"]) in waiting else a) for p, i, a in planned]
+    for pr, item, actions in planned:
         for job, reason in actions:
             identity = cfg.provider.identity(pr["repo"])
             # Marking ready can expose a CI fix task at the very same head.
@@ -814,6 +836,9 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             action.update(cfg.provider.action_fields)
             out.append({"item": f"{identity}#{pr['number']}{scope}:{kind}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
+    if runs is not None:
+        open_prs = {(p["repo"], p["number"]) for p in (prs if inventory is None else inventory)}
+        out += lane_rows + ccr.run_rows(cfg, runs, open_prs)
     return out + attention
 
 
@@ -1836,7 +1861,14 @@ def main(argv: list[str] | None = None) -> int:
             inventory, prs = cfg.provider.inventory(cfg, list_open, add_details, forgejo_prs)
         prs = add_review_modes(cfg, prs)
         prs = cfg.provider.merge_proofs(cfg, prs, add_merge_proofs)
-        out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory)
+        runs = None
+        if cfg.code_change is not None:
+            try:
+                runs = ccr.runs_for(cfg.code_change, ccr.read_status(cfg.code_change))
+            except ccr.StatusUnknown as exc:
+                print(f"pr-lifecycle: code-change runs UNKNOWN ({exc}); state-based routes only",
+                      file=sys.stderr)
+        out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory, runs=runs)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
         print(f"pr-lifecycle: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
