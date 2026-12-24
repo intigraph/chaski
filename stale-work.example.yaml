@@ -1,0 +1,36 @@
+stale_work:
+  recruit_enabled: false
+  hours: [24, 72, 168, 336]
+  leads: {product: product-lead, ops: ops-lead}
+  escalation: coordinator
+  repositories: {example/service: product, example/platform: ops}
+
+emitters:
+  - &external
+    label: stale-recruit
+    trigger: external
+    baseline_emits: true
+    schedule: PT1M
+    owner: automation
+    event: stale.recruit
+    sink:
+      jsonl: {path: /var/lib/chaski/finish-or-close-candidates.jsonl, project: action}
+  - <<: *external
+    label: stale-alert
+    event: stale.alert
+    sink:
+      graph:
+        severity: warning
+        action: [alert]
+        condition: entity.lapsed
+        comment: Work has exceeded its inactivity threshold.
+      alertmanager:
+        url: http://alertmanager.example.org
+        alertname: StaleWork
+        severity: warning
+        summary: "{evidence_summary}"
+  - <<: *external
+    label: stale-brief
+    event: stale.brief
+    sink:
+      jsonl: {path: /var/lib/chaski/stale-brief.jsonl, project: action}

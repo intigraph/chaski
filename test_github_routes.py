@@ -387,7 +387,7 @@ def test_replays_and_flaps_queue_one_request_per_item(tmp_path):
     rows = conn.execute("SELECT event_id, payload FROM outbox").fetchall()
     assert len(rows) == 1
     payload = json.loads(rows[0][1])
-    assert payload["work_kind"] == "merge" and payload["recipient"] == "hammond"
+    assert payload["work_kind"] == "merge" and payload["recipient"] is None  # lifecycle work, no lead
     assert payload["event_id"] == gr.request_id(gr.item_key("merge", REPO, "pr/177", HEAD))
 
 
@@ -437,14 +437,14 @@ def test_queries_are_bounded_to_the_one_graph_and_validated():
     assert "GRAPH <https://camayoc.local/operational/github>" in q and '"intigraph/camayoc"' in q
     with pytest.raises(ValueError):
         gr.activity_query("https://camayoc.local/operational/github", 'x/y" } DROP', "2026")
-    vq = gr.verdict_query(REPO, [gr.review_target(REPO, 177, HEAD)])
+    vq = gr.verdict_query(config().graph, REPO, [gr.review_target(REPO, 177, HEAD)])
     assert "<https://w3id.org/intigraph/quipu/ns#Verdict>" in vq
     assert "<http://aegis.gastown.local/ontology/Verdict>" in vq
     assert "<https://w3id.org/intigraph/camayoc/core/ns#signature> ?sig" in vq
     assert f'VALUES ?target {{ "github:pr:intigraph/camayoc#177@{HEAD}" }}' in vq
     assert "STRSTARTS" not in vq and vq.endswith(f" LIMIT {gr.KEYED_LIMIT + 1}")
     with pytest.raises(ValueError):
-        gr.verdict_query(REPO, [gr.review_target("other/repo", 177, HEAD)])
+        gr.verdict_query(config().graph, REPO, [gr.review_target("other/repo", 177, HEAD)])
 
 
 def test_config_refuses_unknown_fields_and_needs_members():
@@ -596,11 +596,9 @@ def _red_main_rows():
 
 
 def _assert_bounded(query, graph):
-    assert f"GRAPH <{graph}>" in query or "VALUES ?" in query
+    assert f"GRAPH <{graph}>" in query and "GRAPH ?" not in query
     assert "CONTAINS" not in query
     assert " LIMIT " in query
-    if "GRAPH ?g" in query:  # any-graph reads only for exact keys
-        assert "VALUES ?target" in query or "VALUES ?pr" in query
 
 
 def test_triage_only_reads_are_bounded_keyed_and_attributed():
@@ -627,6 +625,33 @@ def test_triage_only_reads_are_bounded_keyed_and_attributed():
     assert f"GRAPH <{cfg.graph}>" in q and q.endswith(f" LIMIT {gr.ACTIVITY_LIMIT + 1}")
     assert f"VALUES ?etype {{ <{gr.AEGIS}GitHubWorkflowRun> <{gr.AEGIS}GitHubCheckRun> }}" in q
     assert "authoredByAgent" not in q and "targetRef" not in q
+    assert "githubState" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
+
+
+def test_pr_check_trigger_reads_only_runs_and_pr_heads(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["/bin/pr-check-failure-trigger.py", "--changes"])
+    cfg = config()
+    fake = FakeQuipu(_red_main_rows(), [], [], {})
+    try:
+        facts = gr.QuipuFacts(fake.url, cfg.graph, 1)
+        assert facts.snapshot(REPO, ts("2026-10-27T19:10:00Z")).rows[0]["sha"] == MAIN_SHA
+    finally:
+        fake.close()
+    [(path, operation, body)] = fake.requests
+    assert (path, operation) == ("/query", "github-pr-check-red")
+    q = body["query"]
+    _assert_bounded(q, cfg.graph)
+    assert "STRSTARTS" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
+    assert "VALUES ?etype { " + " ".join(f"<{gr.AEGIS}{t}>" for t in gr.PR_CHECK_TYPES) + " }" in q
+    assert "GitHubPullRequest" in q and "githubState" in q and "githubNumber" in q
+    assert all("?" + field in q for field in ("sha", "base", "name", "attempt", "status", "conclusion", "url"))
+
+
+def test_review_queries_reject_invalid_graph():
+    with pytest.raises(ValueError):
+        gr.author_query("?g", [PR177])
+    with pytest.raises(ValueError):
+        gr.verdict_query("?g", REPO, [gr.review_target(REPO, 177, HEAD)])
 
 
 def test_pr_rule_reads_key_verdicts_and_authors_by_exact_values():

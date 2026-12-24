@@ -4,8 +4,13 @@ This extends the existing GitHub routing adapter and work receiver. It does
 not add a poller, a merge authority, or a second review verifier.
 
 `stale_prs.enabled: true` on a repository enables conflict work for its declared
-author and a `merge-stalled` request after an approved, green head waits 120
-minutes. `approved_after_minutes` changes that interval. `review_after_minutes`
+author. An approved, green head is landing work for the PR lifecycle (the
+merge lane here, or `chaski-pr-lifecycle` auto-merge), never a lead item, so
+the adapter emits no `merge-stalled` request; `--brief` still reports the
+`approved` state and its age. `merge-stalled` stays a valid `enabled_kinds`
+name and `approved_after_minutes` still parses, but neither emits work. A
+`merge-stalled` request still pending from an older adapter is received
+without filing an item or spawning a job. `review_after_minutes`
 continues to govern the existing green/unreviewed deadline. Head changes and
 closures retire candidates through the existing deadline protocol. Requests
 reuse the existing deterministic request IDs and delivery ledger.
@@ -60,10 +65,11 @@ runtime gates are satisfied. No timer, job or receiver is armed by this change.
 
 ## Staged event-to-review acceptance
 
-The staged deployment separates two paths. Conflict work stays assigned to its
-declared author, and merge-stalled work goes to the queue owner. Neither path
-is counted as an ephemeral job. Restrict that Chaski lane with
-`enabled_kinds: [conflict, merge-stalled]`; keep its other job routes disabled.
+The staged deployment routes conflict work to its declared author. It is not
+counted as an ephemeral job. Restrict that Chaski lane with
+`enabled_kinds: [conflict]` (a listed `merge-stalled` is accepted and inert);
+keep its other job routes disabled. Approved heads land through the PR
+lifecycle, not a lead.
 
 The real event-launched-job acceptance belongs to the review lane: an exact
 head that remains green and unreviewed for two hours becomes eligible for the
@@ -81,3 +87,19 @@ startup delivery. Retain refusal or unknown launch results without replaying
 them as new attempts. Runtime installation and activation remain under their
 own gates, together with the held Chaski restart/watch and brief serving cutover;
 this documentation supplies no listener, credential move or activation.
+
+
+## Lead routing
+
+Leads dispatch ephemeral tasks and prepare their context; they do not monitor
+PRs. Lifecycle work (review, merge, triage and release jobs, and approved or
+change-requested heads) carries no person as the emitter event's recipient:
+its receiver dispatches it. Only these name a person:
+
+* an outside contribution, which needs an administrator decision;
+* a conflict, which names the PR's declared author;
+* `chaski-pr-lifecycle`'s `review-churn` action, the change-request cap
+  escalation to the owning lead (docs/pr-lifecycle.md).
+
+Ephemeral job results (DONE, BLOCKED) reach a lead through st's report path,
+not through Chaski.
