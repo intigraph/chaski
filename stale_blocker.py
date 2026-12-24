@@ -8,8 +8,9 @@ import sys
 
 import yaml
 
+from adapter_stderr import stderr_diagnostic
 from chaski_version import add_version_argument
-from pr_lifecycle import REPO_RE, complete_tracker_page
+from pr_lifecycle import REPO_RE, complete_tracker_page, successful_read_span
 from ready_work import EXCLUDED, ITEM_RE, Config, load_config
 
 SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-needed", "gate", "human"}
@@ -19,8 +20,11 @@ LIMIT = 512
 def read(cfg: Config, *args: str):
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
+    # A read of a second or more prints one timing line. It says nothing about completeness.
+    if result.stderr.strip() and not successful_read_span(result.stderr, args[0]):
+        raise ValueError(f"tracker {args[0]} returned diagnostics: {stderr_diagnostic(result.stderr)}")
     doc = json.loads(result.stdout)
-    if (result.stderr.strip() or doc["schema"] != "tracker-result/v1" or doc["ok"] is not True
+    if (doc["schema"] != "tracker-result/v1" or doc["ok"] is not True
             or doc["graph"] != cfg.graph or doc["operation"] != args[0] or doc["error"] is not None
             or doc["exit_code"] != 0 or doc["phase"] not in ("READ", "PREPARE")
             or doc["mutation_outcome"] != "NOT_APPLICABLE" or doc.get("partial") or doc.get("truncated")):

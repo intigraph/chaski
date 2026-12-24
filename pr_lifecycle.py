@@ -1518,7 +1518,7 @@ def merge_targets(cfg: Config, event: dict):
 
 # Slow push reads emit one client span directly to stderr, outside the result envelope.
 _READ_SPAN = re.compile(
-    rb"sd read-stream: phase_span side=client category=(show|list) "
+    rb"sd read-stream: phase_span side=client category=(show|list|blocked) "
     rb"connect_ms=\d+ connect_to_reply_ms=\d+ observed_ms=\d+ failed=false\n?"
 )
 
