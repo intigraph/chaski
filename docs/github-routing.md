@@ -81,9 +81,21 @@ Anything the facts do not show is WAIT, never READY. A Quipu read that fails
 or comes back truncated makes the whole adapter call fail, so chaski records
 UNKNOWN and keeps every previous verdict.
 
-Every read is bounded and attributed. The activity read names the one
-`graph` and declares `LIMIT 10001`, and reaching the limit counts as
-truncation (UNKNOWN). Verdict, author and repository lookups are keyed by
+Every read is bounded and attributed, and names the one `graph`. A busy
+repository's activity is too much for one read, so it is read in slices:
+
+1. `GET /changes` gives the newest transaction. Every activity read names it, so
+   all slices show the same state.
+2. One query counts the activities of each hour. More than 10,000 in the window
+   is UNKNOWN.
+3. The slices are read newest first. Each holds whole hours, about 1,000
+   activities, and has its own `LIMIT 2001` and client deadline.
+
+A slice that fails, reaches its limit or returns fewer activities than counted
+ends the read as `incomplete`, which is UNKNOWN. Nothing of a partial read is
+used, and nothing is retried in the same call.
+
+Verdict, author and repository lookups are keyed by
 exact values (signed targets of open heads, PR IRIs, activity IRIs) in chunks
 of at most 50, each with a LIMIT in the same configured graph. A
 triage-only config reads only workflow and check runs, never verdicts or

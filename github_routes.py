@@ -119,7 +119,9 @@ LANE_RECHECK_S = 300
 # query deadline, so a slow read fails here first and the emitter backs off.
 QUIPU_TIMEOUT_S = 5.0
 QUIPU_SERVER_DEADLINE_S = 15.0
-ACTIVITY_LIMIT = 10000   # rows per repository snapshot; more is truncation, so UNKNOWN
+ACTIVITY_LIMIT = 10000   # activities per repository snapshot; more is UNKNOWN
+SLICE_TARGET = 1000      # activities one slice is planned to hold
+SLICE_LIMIT = 2000       # rows one slice may return; more is truncation, so UNKNOWN
 KEYED_LIMIT = 1000       # rows per exact-key lookup (verdicts, authors, repositories)
 VALUES_MAX = 50          # exact keys per lookup; larger sets are read in chunks
 # Kinds whose rules read PR state, signed verdicts and author agents. A repo
@@ -506,12 +508,15 @@ def _limit(limit: int) -> str:
     return f" LIMIT {limit + 1}"  # one extra row tells a complete answer from a truncated one
 
 
-def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | None = None,
-                   limit: int = ACTIVITY_LIMIT) -> str:
-    """One repository's activity since `since`, in the ONE github graph.
+def _activity_scope(graph: str, repo: str, since: str, until: str | None,
+                    etypes: tuple[str, ...] | None) -> tuple[str, str]:
+    """The patterns every activity read shares: (which activities, their subject).
 
-    `etypes` (local names) keys the subject type to exact IRIs; without it
-    every aegis:GitHub* subject type is read (the PR rules need them all)."""
+    For speed. Quipu reads a group in the written order, so the repository comes
+    first: with the class first it lists the activities of every repository. The
+    braces make the time filter run before anything else is read, not after it.
+    Times are compared as text on both sides, so neighbouring slices share no
+    activity and leave none out."""
     if not IRI.match(graph) or not REPO.match(repo):
         raise ValueError("invalid graph or repo")
     if etypes is not None and (not etypes or any(not re.fullmatch(r"GitHub[A-Za-z]{1,64}", t) for t in etypes)):
@@ -519,6 +524,49 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
     typed = ("VALUES ?etype { " + " ".join(f"<{AEGIS + t}>" for t in etypes) + " } ?e a ?etype . "
              if etypes else
              "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))")
+    which = ("{ " + _read_pattern("?repo", "githubFullName", _q(repo))
+             + _read_pattern("?a", "inGitHubRepository", "?repo")
+             + _read_class("?a", "GitHubActivity")
+             + _read_pattern("?a", "occurredAt", "?at")
+             + "FILTER(STR(?at) >= "+_q(since)+") "
+             + ("" if until is None else "FILTER(STR(?at) < "+_q(until)+") ") + "} ")
+    return which, (_read_pattern("?a", "githubEventKind", "?kind")
+                   + _read_pattern("?a", "aboutGitHubEntity", "?e") + typed)
+
+
+def activity_hours_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | None = None,
+                         limit: int = ACTIVITY_LIMIT) -> str:
+    """How many activities each hour holds: what the slices are cut from."""
+    which, about = _activity_scope(graph, repo, since, None, etypes)
+    return ("SELECT ?hour (COUNT(DISTINCT ?a) AS ?n) WHERE { GRAPH <"+graph+"> { " + which + about
+            + "} BIND(SUBSTR(STR(?at), 1, 13) AS ?hour) } GROUP BY ?hour" + _limit(limit))
+
+
+def activity_slices(hours: dict[str, int], since: str, target: int = SLICE_TARGET):
+    """(since, until, activities) for each slice, newest first.
+
+    A slice is whole hours, and as many as fit `target`; one busy hour is a slice
+    of its own. The newest slice has no end and the oldest starts at `since`, so
+    together they cover exactly what one read of the whole window covers."""
+    slices, until, start, count = [], None, None, 0
+    for hour in sorted(hours, reverse=True):
+        if count and count + hours[hour] > target:
+            slices.append((start, until, count))
+            until, count = start, 0
+        start, count = hour, count + hours[hour]
+    if count:
+        slices.append((since, until, count))
+    return slices
+
+
+def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | None = None,
+                   limit: int = ACTIVITY_LIMIT, until: str | None = None) -> str:
+    """One repository's activity from `since`, and before `until` if given, in
+    the ONE github graph.
+
+    `etypes` (local names) keys the subject type to exact IRIs; without it
+    every aegis:GitHub* subject type is read (the PR rules need them all)."""
+    which, about = _activity_scope(graph, repo, since, until, etypes)
     activity = [("commitSha", "sha"), ("githubBaseRef", "base"), ("githubStatus", "status"),
                 ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
                 ("githubRunStartedAt", "started"), ("githubRunPullRequests", "prs"),
@@ -543,18 +591,7 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
     opt = "".join(" OPTIONAL { " + _read_pattern(subject, p, "?"+v) + "}" for subject, p, v in fields)
     return ("SELECT ?a ?kind ?at ?e ?etype " + projection + (" ?thread ?tnum" if thread else "")
             + " WHERE { GRAPH <"+graph+"> { "
-            # For speed. Quipu reads this group in the written order, so the
-            # repository comes first: with the class first it lists the activities
-            # of every repository. The braces make the time filter run before any
-            # optional field is read, not after all of them.
-            + "{ " + _read_pattern("?repo", "githubFullName", _q(repo))
-            + _read_pattern("?a", "inGitHubRepository", "?repo")
-            + _read_class("?a", "GitHubActivity")
-            + _read_pattern("?a", "githubEventKind", "?kind")
-            + _read_pattern("?a", "occurredAt", "?at")
-            + _read_pattern("?a", "aboutGitHubEntity", "?e")
-            + "FILTER(STR(?at) >= "+_q(since)+") } "
-            + typed + opt + thread + " } }" + _limit(limit))
+            + which + about + opt + thread + " } }" + _limit(limit))
 
 
 def verdict_query(graph: str, repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: int = KEYED_LIMIT) -> str:
@@ -633,16 +670,29 @@ class QuipuFacts:
         self.base, self.graph, self.window_days, self.timeout = base.rstrip("/"), graph, window_days, timeout
         self.predicate, self.operation = predicate, operation
 
-    def _post(self, path: str, body: dict) -> dict:
+    def _send(self, path: str, body: dict | None) -> dict:
         req = urllib.request.Request(
-            self.base + path, data=json.dumps(body).encode(), method="POST",
+            self.base + path, data=None if body is None else json.dumps(body).encode(),
+            method="GET" if body is None else "POST",
             headers={"Content-Type": "application/json", "User-Agent": "chaski-github-routes/1",
                      "X-Quipu-Client": "chaski", "X-Quipu-Operation": self.operation})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.load(resp)
         except Exception as exc:  # noqa: BLE001 — every failure is UNKNOWN
-            raise FactsUnknown(f"quipu {path} failed: {exc}") from exc
+            raise FactsUnknown(f"quipu {path.partition('?')[0]} failed: {exc}") from exc
+
+    def _post(self, path: str, body: dict) -> dict:
+        return self._send(path, body)
+
+    def _head(self) -> int:
+        """The newest committed transaction. Asking for changes after the largest
+        number returns no history."""
+        out = self._send("/changes?since=9223372036854775807&limit=1", None)
+        tx = out.get("watermark_tx") if isinstance(out, dict) else None
+        if type(tx) is not int or tx < 1:
+            raise FactsUnknown("quipu /changes names no newest transaction")
+        return tx
 
     def verify(self, row: dict) -> dict | None:
         """quipu's signed-verdict check, as of when the store recorded the
@@ -659,13 +709,44 @@ class QuipuFacts:
             return None
         return out["as_of"]
 
-    def _rows(self, sparql: str, limit: int = KEYED_LIMIT) -> list[dict]:
-        out = self._post("/query", {"query": sparql})
+    def _rows(self, sparql: str, limit: int = KEYED_LIMIT, tx: int | None = None) -> list[dict]:
+        out = self._post("/query", {"query": sparql} if tx is None else {"query": sparql, "tx": tx})
         if not isinstance(out, dict) or "error" in out or out.get("truncated") or not isinstance(out.get("rows"), list):
             raise FactsUnknown(f"quipu /query incomplete: {str(out)[:200]}")
         if len(out["rows"]) > limit:
             raise FactsUnknown(f"quipu /query reached its declared LIMIT {limit}: truncated")
         return out["rows"]
+
+    def _activity(self, repo: str, since: str, etypes: tuple[str, ...] | None) -> list[dict]:
+        """The repository's activity since `since`, all of it or FactsUnknown.
+
+        One read of a busy repository can pass the deadline, so it is read in
+        slices, newest first, each with its own row limit and deadline. All reads
+        name one transaction: a write between two slices cannot show a later
+        success without the failure before it. The first slice that fails, is cut
+        short or holds fewer activities than counted ends the read, and no row of
+        it is used."""
+        tx = self._head()
+        hours: dict[str, int] = {}
+        for row in self._rows(activity_hours_query(self.graph, repo, since, etypes), ACTIVITY_LIMIT, tx):
+            hour, n = row.get("hour"), _intv(row.get("n"))
+            if not isinstance(hour, str) or not hour or n is None or n < 1 or hour in hours:
+                raise FactsUnknown("quipu /query returned an unreadable activity count")
+            hours[hour] = n
+        if sum(hours.values()) > ACTIVITY_LIMIT:
+            raise FactsUnknown(f"more than LIMIT {ACTIVITY_LIMIT} activities in the window")
+        rows: list[dict] = []
+        slices = activity_slices(hours, since)
+        for i, (start, until, count) in enumerate(slices, 1):
+            try:
+                part = self._rows(activity_query(self.graph, repo, start, etypes, SLICE_LIMIT, until), SLICE_LIMIT, tx)
+                found = len({(r.get("a"), str(r.get("at"))[:13]) for r in part})
+                if found < count:
+                    raise FactsUnknown(f"{found} of {count} activities returned")
+            except FactsUnknown as exc:
+                raise FactsUnknown(f"incomplete: activity slice {i} of {len(slices)}: {exc}") from exc
+            rows += part
+        return rows
 
     def snapshot(self, repo: str, now: float, kinds=None) -> Snapshot:
         """`kinds` are the repo's enabled kinds; None reads everything (brief).
@@ -676,8 +757,7 @@ class QuipuFacts:
         etypes = None if kinds is None or pr_rules or set(kinds) - {"triage"} else TRIAGE_TYPES
         if self.check_trigger and kinds is None:
             etypes, pr_rules = PR_CHECK_TYPES, False
-        rows = [normalize_row(r) for r in self._rows(activity_query(self.graph, repo, since, etypes),
-                                                     ACTIVITY_LIMIT)]
+        rows = [normalize_row(r) for r in self._activity(repo, since, etypes)]
         if not pr_rules:
             return Snapshot(rows)
         open_prs = [p for p in _prs(rows).values() if p["state"] == "open"]
