@@ -446,7 +446,8 @@ def _intv(value):
 
 ROW_FIELDS = ("a", "kind", "at", "actor", "sha", "state", "merged", "draft", "base", "status", "conclusion",
               "attempt", "review", "pre", "e", "etype", "num", "author", "name", "tag", "url", "thread", "tnum",
-              "mergeable", "mergeable_state", "base_sha", "created", "ref", "merge_sha")
+              "mergeable", "mergeable_state", "base_sha", "created", "ref", "merge_sha",
+              "app", "workflow", "event", "prs", "started")
 
 
 def normalize_row(raw: dict) -> dict:
@@ -454,13 +455,14 @@ def normalize_row(raw: dict) -> dict:
     row = {k: raw.get(k) for k in ROW_FIELDS}
     for k in ("merged", "draft", "pre", "mergeable"):
         row[k] = _bool(row[k])
-    for k in ("attempt", "num", "tnum"):
+    for k in ("attempt", "num", "tnum", "app", "workflow"):
         row[k] = _intv(row[k])
     row["etype"] = local(row["etype"])
     for k in ("a", "e", "thread"):
         row[k] = None if row[k] is None else str(expand_ref(row[k]))
     for k in ("kind", "at", "actor", "sha", "state", "base", "status", "conclusion", "review", "author", "name",
-              "tag", "url", "mergeable_state", "base_sha", "created", "ref", "merge_sha"):
+              "tag", "url", "mergeable_state", "base_sha", "created", "ref", "merge_sha", "event", "prs",
+              "started"):
         row[k] = None if row[k] is None else str(row[k])
     if row["review"]:
         row["review"] = row["review"].lower()
@@ -518,8 +520,10 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
              if etypes else
              "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))")
     activity = [("commitSha", "sha"), ("githubBaseRef", "base"), ("githubStatus", "status"),
-                ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt")]
-    entity = [("githubName", "name"), ("githubUrl", "url")]
+                ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
+                ("githubRunStartedAt", "started"), ("githubRunPullRequests", "prs")]
+    entity = [("githubName", "name"), ("githubUrl", "url"), ("githubCreatedAt", "created"),
+              ("githubAppId", "app"), ("githubWorkflowId", "workflow"), ("githubRunEvent", "event")]
     if etypes != TRIAGE_TYPES:
         activity.append(("githubState", "state"))
         entity.append(("githubNumber", "num"))
@@ -530,7 +534,7 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
                          ("githubPrerelease", "pre"), ("githubMergeable", "mergeable"),
                          ("githubMergeableState", "mergeable_state"), ("githubBaseSha", "base_sha")])
         entity.extend([("githubAuthorLogin", "author"), ("githubTagName", "tag"),
-                       ("githubCreatedAt", "created"), ("githubRef", "ref")])
+                       ("githubRef", "ref")])
         thread = (" OPTIONAL { "+_read_pattern("?e", "onGitHubThread", "?thread")
                   + _read_pattern("?thread", "githubNumber", "?tnum")+" }")
     fields = [(subject, p, v) for subject, pairs in (("?a", activity), ("?e", entity)) for p, v in pairs]
@@ -734,7 +738,10 @@ def rows_from_episodes(episodes: list[dict]) -> list[dict]:
                 "num": sp.get("githubNumber"), "author": sp.get("githubAuthorLogin"), "name": sp.get("githubName"),
                 "tag": sp.get("githubTagName"), "url": sp.get("githubUrl"), "ref": sp.get("githubRef"),
                 "thread": AEGIS + thread["name"] if thread else None,
-                "tnum": (thread or {}).get("properties", {}).get("githubNumber")}))
+                "tnum": (thread or {}).get("properties", {}).get("githubNumber"),
+                "app": sp.get("githubAppId"), "workflow": sp.get("githubWorkflowId"),
+                "event": sp.get("githubRunEvent"), "prs": p.get("githubRunPullRequests"),
+                "started": p.get("githubRunStartedAt")}))
     return out
 
 
@@ -806,33 +813,148 @@ def _latest(rows: list[dict], key=None) -> dict | None:
     return max(rows, key=key) if rows else None
 
 
-def ci_state(rows: list[dict], sha: str, required: tuple[str, ...], branch: str | None = None) -> dict:
-    """green / pending / red / none for one commit, from the latest run of each
-    workflow and check (re-runs: the latest attempt wins)."""
-    runs: dict[str, list[dict]] = {}
+RUN_TYPES = ("GitHubWorkflowRun", "GitHubCheckRun")
+ACTIONS_APP_ID = 15368
+RUN_URL = re.compile(re.escape(provider_for("github").origin(None))
+                     + r"/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/([1-9][0-9]*)(/job/[1-9][0-9]*)?"
+                     r"(?:/attempts/[1-9][0-9]*)?")
+
+
+def _ended(run: dict, conclusions) -> bool:
+    return run["status"] == TERMINAL_RUN and run["conclusion"] in conclusions
+
+
+def _clears(run: dict) -> bool:
+    """Only a pass or a newer failure ends an earlier result. A skipped,
+    cancelled or unfinished run proves nothing about it."""
+    return _ended(run, {"success"}) or _ended(run, RED)
+
+
+def _run_entity(acts: list[dict], repo: str | None) -> dict:
+    """The latest state of one run, with the identity its facts prove.
+
+    `known`: the run is identified well enough to act on its failure.
+    `conflict`: its facts contradict each other, so it proves nothing."""
+    # At one instant a completion follows its request, and a failure is kept.
+    last = max(acts, key=lambda r: (r["attempt"] or 0, r["ts"] or 0, r["status"] == TERMINAL_RUN,
+                                    r["conclusion"] not in GREEN, r["conclusion"] in RED, r["a"] or ""))
+    seen = {k: {r[k] for r in acts if r[k] is not None}
+            for k in ("sha", "name", "url", "app", "workflow", "event", "base", "prs")}
+    seen["created_ts"] = {epoch(r["created"]) for r in acts if r["created"] is not None}
+    facts = {k: next(iter(v)) if len(v) == 1 else None for k, v in seen.items()}
+    # The PR list holds every open PR of the head and changes over time. Only
+    # one number, never another, says which PR the run belongs to.
+    facts["prs"] = facts["prs"] if (facts["prs"] or "").isdigit() else None
+    conflict = any(len(v) > 1 for k, v in seen.items() if k != "prs")
+    m = RUN_URL.fullmatch(facts["url"] or "")
+    job = last["etype"] == "GitHubCheckRun"
+    run_id = m and (m.group(1), m.group(2)) if m and bool(m.group(3)) == job else None
+    if run_id and repo is not None and run_id[0] != repo:
+        run_id = None
+    if job and facts["app"] not in (None, ACTIONS_APP_ID):
+        run_id = None
+    return {**last, **facts, "run_id": run_id, "conflict": conflict,
+            "acts": acts, "known": bool(run_id and not conflict and facts["name"] and (
+                job or facts["workflow"] and facts["event"]))}
+
+
+def _newer_runs(runs: list[dict], across_commits: bool) -> list[dict]:
+    """Workflow runs that no newer run of the same workflow replaces."""
+    groups: dict[tuple, list[dict]] = {}
+    for r in runs:
+        pull = (r["event"] or "").startswith("pull_request")
+        if r["known"] and r["base"] and r["created_ts"] is not None and (r["prs"] or not pull):
+            groups.setdefault((r["workflow"], r["event"], r["base"], r["prs"] if pull else None,
+                               None if across_commits else r["sha"]), []).append(r)
+    replaced = set()
+    for group in groups.values():
+        # Creation orders runs. A stale run that finishes late stays older.
+        newest = max((r["created_ts"] for r in group if _clears(r)), default=None)
+        replaced |= {r["e"] for r in group if newest is not None and r["created_ts"] < newest}
+    return [r for r in runs if r["e"] not in replaced]
+
+
+def _newer_jobs(jobs: list[dict], runs: list[dict]) -> list[dict]:
+    """Job results that no later attempt of the same run replaces.
+
+    A rerun keeps the run ID but not the check run. Two jobs of one attempt may
+    share a name, so a result is replaced only across the start of an attempt,
+    and only when as many jobs of that name ran again. A second job may be
+    missing from the facts; its run then still reports the failure itself."""
+    parents: dict[tuple, list[dict]] = {}
+    for r in runs:
+        if r["run_id"]:
+            parents.setdefault(r["run_id"], []).append(r)
+    groups: dict[tuple, list[dict]] = {}
+    for j in jobs:
+        parent = parents.get(j["run_id"], [])
+        if j["known"] and j["ts"] is not None and len(parent) == 1 and not parent[0]["conflict"] \
+                and parent[0]["sha"] == j["sha"]:
+            groups.setdefault((j["run_id"], j["name"]), []).append(j)
+    replaced = set()
+    for (run_id, _), group in groups.items():
+        acts = [a for a in parents[run_id][0]["acts"] if a["attempt"] is not None]
+        latest = max((a["attempt"] for a in acts), default=0)
+        starts = {epoch(a["started"]) for a in acts if a["attempt"] > 1} - {None}
+        ends = {a["ts"] for a in acts if a["attempt"] < latest and a["status"] == TERMINAL_RUN} - {None}
+        attempts: dict[int, list[dict]] = {}
+        for j in group:
+            attempts.setdefault(sum(j["ts"] >= t for t in starts) + sum(j["ts"] > t for t in ends), []).append(j)
+        for n, old in attempts.items():
+            if any(m > n and len(new) >= len(old) and all(map(_clears, new)) for m, new in attempts.items()):
+                replaced |= {j["e"] for j in old}
+    return [j for j in jobs if j["e"] not in replaced]
+
+
+def current_runs(rows: list[dict], repo: str | None = None, across_commits: bool = False) -> list[dict]:
+    """The workflow runs and check runs that still describe these rows' commits.
+
+    An earlier result is replaced only by a proven newer one of the same
+    workflow, event and branch or PR, or of the same job of the same run.
+    An equal name proves nothing: whatever is not proven stays in the list."""
+    entities: dict[str, list[dict]] = {}
     for r in rows:
-        if r["sha"] != sha or r["etype"] not in ("GitHubWorkflowRun", "GitHubCheckRun"):
-            continue
-        if not (r["kind"] or "").startswith(("workflow_run.", "check_run.")):
-            continue
-        if branch is not None and r["base"] != branch:
-            continue
-        runs.setdefault(r["e"], []).append(r)
-    latest_per_entity = [_latest(v, key=lambda r: (r["attempt"] or 0, r["ts"] or 0, r["a"] or ""))
-                         for v in runs.values()]
-    per_name: dict[tuple, dict] = {}
-    for r in latest_per_entity:
-        k = (r["etype"], r["name"] or r["e"])
-        if k not in per_name or (r["ts"] or 0, r["a"]) > (per_name[k]["ts"] or 0, per_name[k]["a"]):
-            per_name[k] = r
-    checks = sorted(per_name.values(), key=lambda r: (r["etype"], r["name"] or ""))
+        if r["etype"] in RUN_TYPES and (r["kind"] or "").startswith(("workflow_run.", "check_run.")):
+            entities.setdefault(r["e"], []).append(r)
+    found = [_run_entity(acts, repo) for acts in entities.values()]
+    runs = [r for r in found if r["etype"] == "GitHubWorkflowRun"]
+    ids = [r["run_id"] for r in runs if r["run_id"]]
+    for r in runs:
+        if ids.count(r["run_id"]) > 1:  # two records claim one run ID
+            r.update(conflict=True, known=False)
+    jobs = [r for r in found if r["etype"] == "GitHubCheckRun"]
+    return _newer_runs(runs, across_commits) + _newer_jobs(jobs, runs)
+
+
+def branch_health(repo_cfg: RepoConfig, rows: list[dict]) -> dict:
+    """Required workflows on the default branch: `failed` may start a repair,
+    `unknown` holds failures whose workflow or event the facts do not show."""
+    # A pull request run names the PR's own branch, and a fork's may be "main".
+    runs = current_runs([r for r in rows if r["etype"] == "GitHubWorkflowRun"
+                         and r["base"] == repo_cfg.default_branch], repo_cfg.name, across_commits=True)
+    red = [r for r in runs if r["name"] in repo_cfg.required_checks and _ended(r, {"failure", "timed_out"})
+           and not (r["event"] or "").startswith("pull_request")
+           and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])]
+    return {"failed": [r for r in red if r["known"]], "unknown": [r for r in red if not r["known"]]}
+
+
+def ci_state(rows: list[dict], sha: str, required: tuple[str, ...], branch: str | None = None,
+             repo: str | None = None) -> dict:
+    """green / pending / red / unknown / none for one commit.
+
+    `unknown`: a failure, or contradicting facts, that cannot be tied to a
+    run. It is never green."""
+    current = current_runs([r for r in rows if r["sha"] == sha and (branch is None or r["base"] == branch)], repo)
+    checks = sorted(current, key=lambda r: (r["etype"], r["name"] or "", r["ts"] or 0, r["e"]))
     detail = [{"name": r["name"], "type": r["etype"], "status": r["status"], "conclusion": r["conclusion"],
-               "at": r["at"], "url": r["url"]} for r in checks]
+               "at": r["at"], "url": r["url"], "identity": "known" if r["known"] else "unknown"} for r in checks]
     names = {r["name"] for r in checks}
     if not checks:
         return {"state": "none", "checks": detail, "green_at": None}
-    if any(r["status"] == TERMINAL_RUN and (r["conclusion"] or "") in RED for r in checks):
+    if any(r["known"] and _ended(r, RED) for r in checks):
         return {"state": "red", "checks": detail, "green_at": None}
+    if any(r["conflict"] or _ended(r, RED) for r in checks):
+        return {"state": "unknown", "checks": detail, "green_at": None}
     if any(r["status"] != TERMINAL_RUN or (r["conclusion"] or "") not in GREEN for r in checks):
         return {"state": "pending", "checks": detail, "green_at": None}
     missing = [c for c in required if c not in names]
@@ -968,7 +1090,7 @@ def pr_flow(pr: dict, ci: dict, appr: dict, now: float) -> dict:
         state, since, who = "needs-review", max(ci["green_at"], pr["head_since"]), "non-author-reviewer"
     elif appr["blocking"]:
         state, who = "changes-requested", appr["author_agent"]
-    elif ci["state"] == "none":
+    elif ci["state"] in ("none", "unknown"):
         state = "UNKNOWN"
     return {"state": state, "since": iso(since), "age_seconds": max(0, now - since),
             "first_review_at": iso(appr["first_review_at"]),
@@ -982,17 +1104,21 @@ def pr_flow(pr: dict, ci: dict, appr: dict, now: float) -> dict:
 
 def flow_summary(cfg: Config, snapshots: dict[str, Snapshot], now: float) -> dict:
     """Bounded observed PR states, not a second workflow engine or a live census."""
-    records, counts, unknown = [], {}, []
+    records, counts, unknown, branches = [], {}, [], []
     for repo in sorted(cfg.repos):
         snap = snapshots.get(repo)
         if snap is None or not _prs(snap.rows):
             unknown.append(repo)
             continue
         reviews = _github_reviews(snap.rows)
+        health = branch_health(cfg.repos[repo], snap.rows)
+        branches.append({"repo": repo, "branch": cfg.repos[repo].default_branch, **{
+            k: sorted(({"name": r["name"], "head": r["sha"], "url": r["url"]} for r in runs),
+                      key=lambda r: (r["name"], r["head"], r["url"] or "")) for k, runs in health.items()}})
         for pr in _prs(snap.rows).values():
             if pr["state"] != "open":
                 continue
-            ci = ci_state(snap.rows, pr["head"], cfg.repos[repo].required_checks)
+            ci = ci_state(snap.rows, pr["head"], cfg.repos[repo].required_checks, repo=repo)
             appr = approval(pr, snap, reviews.get(pr["number"], []), cfg.repos[repo].approval_sources)
             flow = pr_flow(pr, ci, appr, now)
             counts[flow["state"]] = counts.get(flow["state"], 0) + 1
@@ -1003,7 +1129,7 @@ def flow_summary(cfg: Config, snapshots: dict[str, Snapshot], now: float) -> dic
             "state": "UNKNOWN" if unknown else "observed", "unknown_repos": unknown,
             "counts": counts if not unknown else None,
             "oldest_age_seconds": max((r["age_seconds"] for r in records), default=None),
-            "records": records,
+            "records": records, "default_branches": branches,
             "metrics": {"main_only_repushes": None, "time_to_first_review_seconds": None,
                         "reason": ("requires complete historical review and verified "
                                    "unchanged-proposal refresh evidence")}}
@@ -1027,7 +1153,7 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
 
     merge_candidates = []
     for pr in open_prs:
-        ci = ci_state(rows, pr["head"], repo_cfg.required_checks)
+        ci = ci_state(rows, pr["head"], repo_cfg.required_checks, repo=repo)
         appr = approval(pr, snap, gh.get(pr["number"], []), repo_cfg.approval_sources)
         subject = f"pr/{pr['number']}"
         flow = pr_flow(pr, ci, appr, now)
@@ -1063,28 +1189,11 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
     if merge_candidates:
         _merge_lane(cfg, repo_cfg, prs, merge_candidates, lane, rows, now, put)
 
-    # (c) triage: latest run per workflow/check on the default branch is red
+    # (c) triage: a required workflow is red on the default branch
     if repo_cfg.triage_enabled:
-        branch_rows = [r for r in rows if r["base"] == repo_cfg.default_branch
-                       and r["etype"] in ("GitHubWorkflowRun", "GitHubCheckRun")
-                       and (r["kind"] or "").startswith(("workflow_run.", "check_run."))]
-        per_entity: dict[str, list[dict]] = {}
-        for r in branch_rows:
-            per_entity.setdefault(r["e"], []).append(r)
-        latest_runs = [_latest(v, key=lambda r: (r["attempt"] or 0, r["ts"] or 0, r["a"] or ""))
-                       for v in per_entity.values()]
-        per_name: dict[tuple, dict] = {}
-        for r in latest_runs:
-            k = (r["etype"], r["name"] or r["e"])
-            if k not in per_name or (r["ts"] or 0, r["a"]) > (per_name[k]["ts"] or 0, per_name[k]["a"]):
-                per_name[k] = r
         red: dict[str, list[dict]] = {}
-        for r in per_name.values():
-            if (r["etype"] == "GitHubWorkflowRun" and r["kind"] == "workflow_run.completed"
-                    and r["name"] in repo_cfg.required_checks
-                    and r["status"] == TERMINAL_RUN and r["conclusion"] in {"failure", "timed_out"}
-                    and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])):
-                red.setdefault(r["sha"], []).append(r)
+        for r in branch_health(repo_cfg, rows)["failed"]:
+            red.setdefault(r["sha"], []).append(r)
         for sha, failed in red.items():
             decision = triage_decision(repo_cfg, sha, [
                 {"name": r["name"], "type": r["etype"], "conclusion": r["conclusion"], "at": r["at"],
