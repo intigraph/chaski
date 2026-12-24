@@ -28,7 +28,7 @@ defaults, then per-repository overrides.
 | `review` | PR open, not draft, CI green on its head, and no non-author review of that head for `review_after_minutes` (timer starts at the later of CI green and the head's first sighting) | `st … --job review` |
 | `merge` | An approving verdict from an agent other than the PR's author agent, and CI green, both on the **same head**; the author is a declared member; the PR holds the head of its repo's merge lane | `st … --job merge` |
 | `outside-contribution` | Same condition, but the author is not in `members` | none: a seeds item assigned to the administrator |
-| `triage` | The latest completed run of an explicitly required workflow on the default branch concludes `failure` or `timed_out` (a newer run of the same workflow and event, or a passing re-run, supersedes it) | `st … --job task --head <sha>` |
+| `triage` | The latest completed run of an explicitly required workflow on the default branch concludes `failure` or `timed_out` (a newer green run or passing re-run supersedes it) | `st … --job task --head <sha>` |
 | `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
 | `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 
@@ -52,52 +52,13 @@ CI green means every workflow run and check run reported for that commit has
 completed with success, skipped or neutral, at least one exists, and every
 name in `required_checks` is among them. A run's latest attempt counts.
 
-An earlier result stops counting only when a proven newer pass or failure
-replaces it. An equal name proves nothing:
-
-- **Workflow run:** same repository, workflow ID, event, branch and commit, and a
-  later creation time. The first attempt gives the creation, because a run held for
-  approval gets a new time when it starts. Pull request runs must also name the same single PR.
-- **Job:** same Actions run ID and job name, it passed in a later attempt of that
-  run, and the run itself then ended in success. A pass of another run never
-  repairs it. If an attempt holds several jobs of that name, as many must run again
-  in one later attempt. A job that ended in the second an attempt changed, or
-  whose attempt is not in the facts, clears nothing.
-- **Default branch:** the workflow rule, across commits. A failed manual run stays
-  red until the next manual run or until it leaves the window.
-
-A failure whose run, or whose workflow or event, is not in the facts makes the
-state `unknown`, and so do contradicting facts. `unknown` is never green, so the PR
-is not merge-ready, and it never starts a triage job. `--brief` lists such failures
-under `default_branches[].unknown`. A check from another app has no run ID, so its
-failure stays until the next commit.
-
-These rules read `githubAppId`, `githubWorkflowId`, `githubRunEvent`,
-`githubCreatedAt`, `githubRunPullRequests` and `githubRunStartedAt`. Deploy a
-camayoc release that writes them first. Without them every default-branch failure
-is `unknown`, and triage starts nothing.
-
 Anything the facts do not show is WAIT, never READY. A Quipu read that fails
 or comes back truncated makes the whole adapter call fail, so chaski records
 UNKNOWN and keeps every previous verdict.
 
-Every read is bounded and attributed, and names the one `graph`. A busy
-repository's activity is too much for one read, so it is read in slices:
-
-1. `GET /changes` gives the newest transaction. Every activity read names it, so
-   all slices show the same state.
-2. One query counts the activities of each hour. More than 10,000 in the window
-   is UNKNOWN.
-3. The slices are read newest first. Each holds whole hours, about 2,000
-   activities, and has its own `LIMIT 4001` and client deadline.
-
-A slice that fails, reaches its limit or returns fewer activities than counted
-ends the read as `incomplete`, which is UNKNOWN. Nothing of a partial read is
-used, and nothing is retried in the same call. An activity about a GitHub type
-that `GITHUB_TYPES` does not name is counted but not read, so a config that reads
-all types stays UNKNOWN for that repository until the type is added.
-
-Verdict, author and repository lookups are keyed by
+Every read is bounded and attributed. The activity read names the one
+`graph` and declares `LIMIT 10001`, and reaching the limit counts as
+truncation (UNKNOWN). Verdict, author and repository lookups are keyed by
 exact values (signed targets of open heads, PR IRIs, activity IRIs) in chunks
 of at most 50, each with a LIMIT in the same configured graph. A
 triage-only config reads only workflow and check runs, never verdicts or
