@@ -1267,8 +1267,11 @@ def _unique_rows(rows, key):
         yield row
 
 
-def _forgejo_pages(cfg: Config, path: str, get, *, key="id") -> list[dict]:
-    """Bounded pagination, including an empty terminal page. A cap is UNKNOWN."""
+def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False) -> list[dict]:
+    """Bounded pagination, including an empty terminal page. A cap is UNKNOWN.
+
+    `stable` is for a path whose order cannot shift between pages: a repeated
+    row then proves that another row was missed."""
     rows = []
     sep = "&" if "?" in path else "?"
     for page in range(1, 12):
@@ -1276,7 +1279,10 @@ def _forgejo_pages(cfg: Config, path: str, get, *, key="id") -> list[dict]:
         if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
             raise ValueError("Forgejo list unreadable")
         if not batch:
-            return list(_unique_rows(rows, key))
+            unique = list(_unique_rows(rows, key))
+            if stable and len(unique) != len(rows):
+                raise IncompleteInventory("Forgejo list repeated a row between pages")
+            return unique
         rows.extend(batch)
     raise IncompleteInventory("Forgejo pagination bound reached")
 
@@ -1346,7 +1352,10 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
                 comments = get(cfg, f"{root}/issues/{number}/comments")
                 if not isinstance(comments, list) or not all(isinstance(c, dict) for c in comments):
                     raise ValueError("Forgejo comments unreadable")
-                statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}", get)
+                # Forgejo's default order is not stable between pages.
+                # `highestindex` is its name for oldest first.
+                statuses = _forgejo_pages(cfg, f"{root}/statuses/{head}?sort=highestindex", get,
+                                          stable=True)
                 comments = list(_unique_rows(comments, "id"))
             except IncompleteInventory as exc:
                 print(f"pr-lifecycle: {repo}#{number}: {exc}", file=sys.stderr)
