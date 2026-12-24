@@ -215,6 +215,7 @@ class _Step:
     SQLite's automatic checkpoint would run inside the COMMIT call, after the
     lock is free. It is off for the step, so that the clock shows only the lock."""
     rows = STEP_ROWS[1]  # learned; shared by all steps of this process
+    longest = 0.0        # the longest time one held the write lock; a fill run resets it
 
     def __init__(self, conn):
         self.conn = conn
@@ -223,7 +224,11 @@ class _Step:
         self.conn.execute(f"PRAGMA cache_size=-{CACHE_KIB}")
         self.automatic = self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
         self.conn.execute("PRAGMA wal_autocheckpoint=0")
-        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+        except BaseException:  # another writer has the lock; __exit__ will not run
+            self.conn.execute(f"PRAGMA wal_autocheckpoint={self.automatic}")
+            raise
         self.start = time.monotonic()
         self.left = _Step.rows
         return self
@@ -244,6 +249,7 @@ class _Step:
             held = time.monotonic() - self.start
         finally:
             self.conn.execute(f"PRAGMA wal_autocheckpoint={self.automatic}")
+        _Step.longest = max(_Step.longest, held)
         if held > STEP_SECONDS:
             _Step.rows = max(STEP_ROWS[0], int(_Step.rows * STEP_SECONDS / held))
         elif self.left <= 0 and held < STEP_SECONDS / 2:
@@ -277,6 +283,7 @@ class _Step:
         except sqlite3.OperationalError as exc:
             LOG.warning("the WAL stays as it is after this step (%.2f s): %s", time.monotonic() - start, exc)
         finally:
+            _Step.longest = max(_Step.longest, time.monotonic() - start)
             self.conn.execute(f"PRAGMA busy_timeout={wait}")
 
 
@@ -325,7 +332,7 @@ def _filling(conn):
     return state
 
 
-def fill(conn, records, since, through, source, *, max_bytes=MAX_BYTES, floor=DISK_FLOOR_BYTES):
+def fill(conn, records, since, through, source, *, max_bytes=MAX_BYTES, floor=DISK_FLOOR_BYTES, between=None):
     """Apply history after `since` up to and including `through`; the new position.
 
     `through` is what the page proves it covers, not its last record. History
@@ -333,7 +340,9 @@ def fill(conn, records, since, through, source, *, max_bytes=MAX_BYTES, floor=DI
 
     The page is checked whole before anything is written. A large one takes
     several steps, and only the last moves the position. After a stop the same
-    history is applied again from there, in order, which gives the same facts."""
+    history is applied again from there, in order, which gives the same facts.
+
+    `between` is called between two steps, without the lock; its error stops here."""
     state = _filling(conn)
     if type(through) is not int or through < since:
         raise CopyUnknown(f"the page covers {since} to {through}")
@@ -365,6 +374,8 @@ def fill(conn, records, since, through, source, *, max_bytes=MAX_BYTES, floor=DI
                          (position if done else since, grown))
         if done:
             return position
+        if between is not None:
+            between()
 
 
 def drain(conn, limit=1_000_000):

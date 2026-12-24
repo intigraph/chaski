@@ -560,3 +560,27 @@ def test_the_wal_is_copied_without_the_lock_before_it_is_made_short(tmp_path, mo
     order = [s for s in statements if s == "COMMIT" or "checkpoint(" in s]
     assert order[:3] == ["COMMIT", "PRAGMA wal_checkpoint(PASSIVE)", "PRAGMA wal_checkpoint(TRUNCATE)"]
     assert "with the write lock" in caplog.text
+
+
+def test_the_time_that_makes_the_wal_short_counts_as_a_lock(tmp_path, monkeypatch):
+    """TRUNCATE holds the write lock too, but it says nothing about the size of the next step."""
+    f = Follower(tmp_path / "emitter.db", 1)
+    f.conn.execute("PRAGMA journal_mode=WAL")
+    monkeypatch.setattr(ac, "CHECKPOINT_BYTES", 0)
+    monkeypatch.setattr(ac, "WAL_BYTES", 0)
+    now = [0.0]
+    monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ac._Step, "longest", 0.0)
+    f.conn.set_trace_callback(lambda s: now.__setitem__(0, now[0] + 3) if "TRUNCATE" in s else None)
+    ac.begin(f.conn, G, SOURCE)
+    assert (ac._Step.longest, ac._Step.rows) == (3, 50_000)
+
+
+def test_a_step_that_does_not_get_the_lock_leaves_the_connection_as_it_was(tmp_path):
+    conn, other = connect(tmp_path / "x.db"), connect(tmp_path / "x.db")
+    conn.execute("PRAGMA busy_timeout=20")
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        with ac._Step(conn):
+            pass
+    assert conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0] == 1000
