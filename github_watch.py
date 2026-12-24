@@ -60,8 +60,8 @@ JOBS = ("triage", "task")
 ITEM = re.compile(r"^[a-z][a-z0-9]{0,15}-[a-z0-9]{2,12}(?:\.[0-9]+)*$")
 KEY = re.compile(r"^github-watch:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]{1,9}):(github\.activity\.[0-9a-f]{8,64})$")
 INSTRUCTIONS = ("Draft a reply or a disposition for this outside GitHub thread as ONE comment on the work "
-                "item, for the operator or administrator to act on. Never post, react, label or close on GitHub. If the "
-                "thread is a pull request, say so and leave it to the administrator.")
+                "item, for the operator or administrator to act on. Never post, react, label or close on "
+                "GitHub. If the thread is a pull request, say so and leave it to the administrator.")
 
 
 class ConfigError(ValueError):

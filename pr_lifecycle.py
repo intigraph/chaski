@@ -41,8 +41,7 @@ one operator login, so the comment form is how crew reviews are recorded;
 the st auto-merge consumer re-verifies independence and the current head.
 On GitHub, trusted_logins can also request changes using this format.
 
-Main moving does not re-arm review (operator rule: no
-re-review when only main changed): a verdict on an earlier PR commit still
+Main moving does not re-arm review: a verdict on an earlier PR commit still
 counts for the head when every commit from it to the head is a merge commit
 that only brings in base-branch commits ("Update branch"). That is judged
 from the PR's complete commit list. A REQUEST CHANGES carries on that shape
