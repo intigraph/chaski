@@ -1,4 +1,4 @@
-"""One-time, reviewed migration of retained recovery rows (aegis-ssvr A).
+"""One-time, reviewed migration of retained recovery rows.
 
 chaski #79 (8673f3c8) added ``vocabulary`` to the Quipu sink's delivery scope.
 Recovery rows frozen before it carry the older scope shape, so the unchanged
@@ -237,7 +237,7 @@ def main(argv=None):
     import argparse
     from consumer_lease import ConsumerLease
     from chaski_version import add_version_argument
-    ap = argparse.ArgumentParser(description="One-time reviewed recovery scope migration (aegis-ssvr)")
+    ap = argparse.ArgumentParser(description="One-time reviewed recovery scope migration")
     add_version_argument(ap, "chaski-recovery-migration")
     ap.add_argument("action", choices=("plan", "apply", "verify"))
     ap.add_argument("--db", type=Path, required=True)

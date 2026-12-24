@@ -93,7 +93,7 @@ class AsyncScheduledSink:
                 self._slots.pop(identity, None)
 
     def _evict_expired(self, keep):
-        """aegis-se8: release finished work whose slot is past the delivery TTL.
+        """Release finished work whose slot is past the delivery TTL.
 
         The emitter never selects such a firing again, so its unacknowledged
         future would hold capacity forever. receive() persisted the terminal

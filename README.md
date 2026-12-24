@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/thread-workshop/chaski.png" width="704" alt="chaski: A winged envelope carries an event onward. Original pixel art in the Thread Workshop style."/></p>
+<p align="center"><img src="https://raw.githubusercontent.com/intigraph/chaski/main/assets/thread-workshop/chaski.png" width="704" alt="chaski: A winged envelope carries an event onward. Original pixel art in the Thread Workshop style."/></p>
 
 # Chaski
 
@@ -14,7 +14,7 @@ notification delivery separate from the facts that triggered it.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/scbrown/chaski/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/intigraph/chaski/main/install.sh | sh
 ```
 
 Python 3.11+ with venv/pip, curl, and a Linux or macOS shell. Downloads the latest checksummed wheel into its own virtual environment;
@@ -22,15 +22,15 @@ command links go in `~/.local/bin`. Add that directory to `PATH`.
 
 Set `STACK_INSTALL_ROOT` on the receiving shell for another prefix.
 Pinned releases, alternatives, configuration and removal are in the
-[installation and usage reference](docs/installation-reference.md).
+[installation and usage reference](https://github.com/intigraph/chaski/blob/main/docs/installation-reference.md).
 
 ## First success in three commands
 
-![Animated terminal: Chaski preserves a firing state through UNKNOWN, then resolves it](docs/demos/terminal/demo.svg)
+![Animated terminal: Chaski preserves a firing state through UNKNOWN, then resolves it](https://raw.githubusercontent.com/intigraph/chaski/main/docs/demos/terminal/demo.svg)
 
 The real reactor uses synthetic offline query outcomes; no graph or notification
-sink is connected. [Read the transcript](docs/demos/terminal/transcript.txt) or
-[reproduce the recording](docs/demos/terminal.md).
+sink is connected. [Read the transcript](https://github.com/intigraph/chaski/blob/main/docs/demos/terminal/transcript.txt) or
+[reproduce the recording](https://github.com/intigraph/chaski/blob/main/docs/demos/terminal.md).
 
 Inspect the installed receiver's options:
 
@@ -38,28 +38,28 @@ Inspect the installed receiver's options:
 chaski --help
 ```
 
-Then choose an explicit source and sink in the [configuration guide](docs/installation-reference.md).
+Then choose an explicit source and sink in the [configuration guide](https://github.com/intigraph/chaski/blob/main/docs/installation-reference.md).
 Installation alone starts no receiver or scheduled job.
 
-![Conceptual mechanism: Unknown preserves the last known verdict](docs/demos/mechanism.svg)
+![Conceptual mechanism: Unknown preserves the last known verdict](https://raw.githubusercontent.com/intigraph/chaski/main/docs/demos/mechanism.svg)
 
 ## On your own data
 
 Choose a rule, source and notification sink in the
-[configuration guide](docs/installation-reference.md). Rules select the nodes
+[configuration guide](https://github.com/intigraph/chaski/blob/main/docs/installation-reference.md). Rules select the nodes
 currently firing; a conclusive result can resolve them, while UNKNOWN retains
-the prior verdict. Use the [offline demo](docs/demos/terminal.md) to observe that
+the prior verdict. Use the [offline demo](https://github.com/intigraph/chaski/blob/main/docs/demos/terminal.md) to observe that
 lifecycle before configuring a receiver. Adapter setup and actual event coverage
 must be verified separately.
 
-See [GitHub merge notices](docs/github-merge-notice.md) to show a short text
+See [GitHub merge notices](https://github.com/intigraph/chaski/blob/main/docs/github-merge-notice.md) to show a short text
 notification on a PiPup-compatible display after a pull request merges.
 
 ## Wire it into your agent
 
 Run `chaski prime` (`--brief`, `--json`, `--static`, or `--section core`) before
-receiver setup. See the [primer](docs/agent-primer.md) and
-[skill](skills/chaski/SKILL.md). Prime reads only explicit sources and starts no
+receiver setup. See the [primer](https://github.com/intigraph/chaski/blob/main/docs/agent-primer.md) and
+[skill](https://github.com/intigraph/chaski/blob/main/skills/chaski/SKILL.md). Prime reads only explicit sources and starts no
 receiver, adapter or delivery. Give the agent the explicit source and sink
 configuration rather than assuming installation activated them.
 
@@ -72,18 +72,18 @@ synthetic offline query outcomes and sends no notifications.
 
 ## What's next
 
-- [Documentation](docs/installation-reference.md): receiver and adapter setup.
-- [Configuration inventory and proposed shapes](docs/configuration/README.md) for review.
-- [Agent primer](docs/agent-primer.md): bounded orientation.
-- [Offline demo](docs/demos/terminal.md): reproduce the lifecycle without a graph or sink.
+- [Documentation](https://github.com/intigraph/chaski/blob/main/docs/installation-reference.md): receiver and adapter setup.
+- [Configuration inventory and proposed shapes](https://github.com/intigraph/chaski/blob/main/docs/configuration/README.md) for review.
+- [Agent primer](https://github.com/intigraph/chaski/blob/main/docs/agent-primer.md): bounded orientation.
+- [Offline demo](https://github.com/intigraph/chaski/blob/main/docs/demos/terminal.md): reproduce the lifecycle without a graph or sink.
 
 A published book root has not been verified; these links use checked-in source.
 
 ### Related tools and repository knowledge
 
 - [Tambo](https://github.com/intigraph/tambo): guided stack installation and verification.
-- [Camayoc](https://github.com/scbrown/camayoc): governed memory and vocabulary.
-- [Detailed examples and agent setup](docs/installation-reference.md).
+- [Camayoc](https://github.com/intigraph/camayoc): governed memory and vocabulary.
+- [Detailed examples and agent setup](https://github.com/intigraph/chaski/blob/main/docs/installation-reference.md).
 
 **Load this repository’s graph:** public repository-pendant assets have not yet been verified. When a release supplies the archive, checksum and provenance, follow the [verified import workflow](https://intigraph.github.io/quipu/sharing/index.html): extract the share directory and use `quipu import SHARE_DIR --db repository.db`. Import stages knowledge; ROOT stays unchanged.
 
@@ -120,7 +120,7 @@ See the repository tests and documentation checks before submitting a change.
 
 ## 📜 License
 
-[License](LICENSE).
+[License](https://github.com/intigraph/chaski/blob/main/LICENSE).
 
 ### Daily directive backlog
 
