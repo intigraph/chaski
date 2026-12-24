@@ -1,9 +1,11 @@
 """PR-flow deadlines share the existing rules and queue named crew work."""
 import copy
+import io
 import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 import github_routes as gr
 import github_work as gw
@@ -14,7 +16,8 @@ SHA = 'f' * 64
 
 
 def cfg(tmp_path, crew=False):
-    doc = cfg_doc(tmp_path, crew_reviews={'enabled': crew, 'sdk_sha256': SHA, 'reviewers': ['reviewer']})
+    doc = cfg_doc(tmp_path, crew_reviews={'enabled': crew, 'sdk_sha256': SHA, 'reviewers': ['reviewer'],
+                                         'reviewer_roles': {'reviewer': 'worker'}})
     doc['repos'][REPO].update(review_after_minutes=120,
                              stale_prs={'enabled': True, 'approved_after_minutes': 120})
     return gr.parse_config(doc)
@@ -280,6 +283,60 @@ def test_review_only_candidate_respects_two_hour_deadline(tmp_path):
     after = adapter.evaluate(adapter.discover(now + 7200), now + 7200)['records']
     assert len(after) == 1 and after[0]['work_kind'] == 'review'
     assert after[0]['verdict'] == gr.READY
+
+
+def test_render_reviewers_uses_tree_role(tmp_path):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Other'])
+    doc = cfg_doc(tmp_path, crew_reviews=crew)
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='peer', tree_role='lead', role='worker,reviewer'),
+        dict(name='Other', tree_role='worker')])
+    assert gr.render_reviewers(doc, roster) == dict(
+        crew, reviewers=['Other'], reviewer_roles={'Other': 'worker'})
+    with pytest.raises(gr.ConfigError, match='registry'):
+        gr.render_reviewers(doc, dict(roster, complete=False))
+    with pytest.raises(gr.ConfigError, match='non-lead'):
+        gr.render_reviewers(doc, dict(roster, agents=roster['agents'][:1]))
+    crew['reviewers'] = ['Peer']
+    with pytest.raises(gr.ConfigError, match='pool'):
+        gr.render_reviewers(doc, roster)
+
+
+def test_rendered_worker_matches_routing_observation(tmp_path):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Reviewer'])
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='peer', tree_role='lead'), dict(name='reviewer', tree_role='worker')])
+    rendered = gr.render_reviewers(cfg_doc(tmp_path, crew_reviews=crew), roster)
+    assert rendered['reviewer_roles'] == {'reviewer': 'worker'}
+    now = ts(GREEN_AT)
+    assert gw.review_recipient(profile(now), 'author', SHA, now, SHA, rendered['reviewers']) == 'reviewer'
+
+
+@pytest.mark.parametrize('roles', [None, {}, {'peer': 'lead'}, {'peer': 'unknown'}])
+def test_enabled_reviewers_require_non_lead_roles(tmp_path, roles):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['peer'], reviewer_roles=roles)
+    with pytest.raises(gr.ConfigError, match='non-lead'):
+        gr.parse_config(cfg_doc(tmp_path, crew_reviews=crew))
+
+
+@pytest.mark.parametrize('source', ['--config', '--config-json'])
+def test_render_reviewers_cli(tmp_path, monkeypatch, capsys, source):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Other'])
+    doc = cfg_doc(tmp_path, crew_reviews=crew)
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='Peer', tree_role='lead'), dict(name='Other', tree_role='worker')])
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(roster)))
+    if source == '--config':
+        path = tmp_path / 'candidate.yaml'
+        path.write_text(yaml.safe_dump(doc))
+        value = str(path)
+    else:
+        value = json.dumps(doc)
+    assert gr.main([source, value, '--render-reviewers']) == 0
+    output = capsys.readouterr()
+    assert ('deprecated' in output.err) == (source == '--config')
+    assert yaml.safe_load(output.out) == {'crew_reviews': dict(
+        crew, reviewers=['Other'], reviewer_roles={'Other': 'worker'})}
 
 
 def test_legacy_stalled_request_is_received_without_a_lead_item_or_spawn(tmp_path):
