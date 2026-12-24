@@ -415,7 +415,7 @@ def mock_pull_read(monkeypatch, pulls, *, parent_count=1, moved=False):
 
 @pytest.mark.parametrize("parent_count", [1, 2], ids=["squash", "merge"])
 def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monkeypatch, parent_count):
-    from test_github_routes import MAIN_SHA, RUNS, variant
+    from test_github_routes import MAIN_SHA, variant
 
     doc = cfg_doc(tmp_path)
     doc['repos'][REPO]['required_checks'] = ['ci', 'other']
@@ -424,8 +424,7 @@ def test_main_red_recruits_one_pinned_task_with_revert_procedure(tmp_path, monke
     items, spawner = gw.make_ports(cfg)
     red = variant('workflow_run.completed', 'red', {'githubConclusion': 'failure'})
     second = variant('workflow_run.completed', 'second', {'githubConclusion': 'timed_out'},
-                     subject='github.WFR_second', subject_props={
-                         'githubName': 'other', 'githubWorkflowId': 7, 'githubUrl': RUNS + '9'})
+                     subject='github.WFR_second', subject_props={'githubName': 'other'})
     now = ts(GREEN_AT) + 3600
     reads = mock_pull_read(monkeypatch, [merged_pull(MAIN_SHA)], parent_count=parent_count)
     try:
