@@ -443,6 +443,10 @@ def test_quipu_read_failure_is_unknown_not_empty():
 def test_queries_are_bounded_to_the_one_graph_and_validated():
     q = gr.activity_query("https://camayoc.local/operational/github", REPO, "2026-10-01T00:00:00Z")
     assert "GRAPH <https://camayoc.local/operational/github>" in q and '"intigraph/camayoc"' in q
+    # Speed: the repository comes before the class, and the group with the time
+    # filter closes before any optional field.
+    assert q.index("inGitHubRepository>") < q.index("GitHubActivity>")
+    assert q.index('FILTER(STR(?at) >= "2026-10-01T00:00:00Z") } ') < q.index("OPTIONAL")
     with pytest.raises(ValueError):
         gr.activity_query("https://camayoc.local/operational/github", 'x/y" } DROP', "2026")
     vq = gr.verdict_query(config().graph, REPO, [gr.review_target(REPO, 177, HEAD)])

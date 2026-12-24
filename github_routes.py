@@ -543,13 +543,18 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
     opt = "".join(" OPTIONAL { " + _read_pattern(subject, p, "?"+v) + "}" for subject, p, v in fields)
     return ("SELECT ?a ?kind ?at ?e ?etype " + projection + (" ?thread ?tnum" if thread else "")
             + " WHERE { GRAPH <"+graph+"> { "
-            + _read_pattern("?repo", "githubFullName", _q(repo))
-            + _read_class("?a", "GitHubActivity")
+            # For speed. Quipu reads this group in the written order, so the
+            # repository comes first: with the class first it lists the activities
+            # of every repository. The braces make the time filter run before any
+            # optional field is read, not after all of them.
+            + "{ " + _read_pattern("?repo", "githubFullName", _q(repo))
             + _read_pattern("?a", "inGitHubRepository", "?repo")
+            + _read_class("?a", "GitHubActivity")
             + _read_pattern("?a", "githubEventKind", "?kind")
             + _read_pattern("?a", "occurredAt", "?at")
             + _read_pattern("?a", "aboutGitHubEntity", "?e")
-            + "FILTER(STR(?at) >= "+_q(since)+") " + typed + opt + thread + " } }" + _limit(limit))
+            + "FILTER(STR(?at) >= "+_q(since)+") } "
+            + typed + opt + thread + " } }" + _limit(limit))
 
 
 def verdict_query(graph: str, repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: int = KEYED_LIMIT) -> str:
