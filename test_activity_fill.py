@@ -225,7 +225,7 @@ ENDS = [
     ("protocol_error", None, [split(4, 9, two(9, "x", "y"))[:-40]], {"hold": False}),   # cut in the last frame
     ("protocol_error", "does not follow it", [single(5, 9, two(9, "x", "y"))], {}),      # a gap
     ("protocol_error", "does not follow it", [single(4, 9, two(9, "x", "y"), watermark=8)], {}),
-    ("protocol_error", "does not follow it", [single(None, 9, two(9, "x", "y"))], {}),   # a gap could hide here
+    ("protocol_error", "does not follow it", [single(4, 9, two(9, "x", "y")).replace(b'"since": 4, ', b"")], {}),
     ("copy_unknown", "store or its log epoch", [single(4, 9, two(9, "x", "y"), source=OTHER)], {}),
     ("copy_unknown", "tombstone", [single(4, 9, [rec(9, 0, "x", op="tombstone")])], {}),
 ]
@@ -315,7 +315,8 @@ def test_the_check_is_asked_before_the_first_request_and_before_each_page(tmp_pa
 
 def test_a_check_that_fails_is_not_a_yes(tmp_path, server):
     line, _ = go(start(tmp_path), server, check=lambda: 1 / 0)
-    assert (line["outcome"], line["detail"], server.seen) == ("stopped", "the check failed: ZeroDivisionError", [])
+    assert (line["outcome"], line["detail"], server.seen) == (
+        "evidence_unknown", "the check failed: ZeroDivisionError", [])
 
 
 def test_a_large_page_can_stop_between_its_steps(tmp_path, server, monkeypatch):

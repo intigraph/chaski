@@ -7,7 +7,7 @@ ends. The normal follower goes on beside it.
 
 It never retries. Each run ends with one outcome, and the next run goes on from
 the stored position. `check` is asked before the first request and before every
-page; a reason or an error from it ends the run.
+page; a reason or an error from it ends the run. `activity_fill_check` has one.
 
 What a busy or slow writer does to the position
 -----------------------------------------------
@@ -55,6 +55,10 @@ NAME = re.compile(r"[a-z0-9._-]{1,32}")  # Quipu changes or cuts any other clien
 
 class _Quiet(Exception):
     """A heartbeat between two transactions: the server has nothing to send now."""
+
+
+class EvidenceUnknown(Exception):
+    """The caller's check cannot tell whether the run may go on."""
 
 
 class _Stop(Exception):
@@ -234,8 +238,10 @@ def _get(base, graph, since, client, line, limit=1):
 def _ask(check):
     try:
         reason = check()
+    except EvidenceUnknown as exc:
+        raise _Stop("evidence_unknown", str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — an unknown answer is not a yes
-        reason = f"the check failed: {type(exc).__name__}"
+        raise _Stop("evidence_unknown", f"the check failed: {type(exc).__name__}") from exc
     if reason is not None:
         raise _Stop("stopped", str(reason))
 
