@@ -418,7 +418,9 @@ class Reactor:
             lines += ["# TYPE chaski_transitions_total counter"]
             for r in self.rules:
                 lines.append(f'chaski_transitions_total{{rule="{_esc(r.label)}"}} {self.states[r.label].transitions}')
-            feed_lag = max(self.event_lag, self.change_feed.lag if self.change_feed else -1)
+            # A stopped stream observes no new head: its last lag is not a measurement.
+            refused_tx = getattr(self.change_stream, "refused_tx", None)
+            feed_lag = max(self.event_lag, self.change_feed.lag if self.change_feed and refused_tx is None else -1)
             feed_errors = (self.event_errors + (self.change_feed.errors if self.change_feed else 0)
                            + (self.change_stream.errors if self.change_stream else 0))
             lines += ["# HELP chaski_events_lag Events behind the feed head at the last poll; -1 = not yet known.",
@@ -426,7 +428,7 @@ class Reactor:
                       "# TYPE chaski_event_poll_errors_total counter",
                       f"chaski_event_poll_errors_total {feed_errors}"]
             if self.change_feed is not None:
-                lag = self.change_feed.lag_report()
+                lag = self.change_feed.lag_report() if refused_tx is None else None
                 seen = self.change_feed.head_observed_at
                 lines += ["# HELP chaski_changes_lag_transactions Newest observed Quipu watermark "
                           "minus the durable cursor; absent while UNKNOWN (see chaski_changes_lag_known).",
@@ -454,7 +456,11 @@ class Reactor:
                 lines += ["# HELP chaski_changes_stream_events_received_total SSE change pages received "
                           "by the reactor, including refused and replayed deliveries; not commit acknowledgements.",
                           "# TYPE chaski_changes_stream_events_received_total counter",
-                          f"chaski_changes_stream_events_received_total {self.change_stream.received}"]
+                          f"chaski_changes_stream_events_received_total {self.change_stream.received}",
+                          "# HELP chaski_changes_stream_refused_transaction The transaction Quipu refuses to "
+                          "stream (one record exceeds a frame); 0 = none. The stream has stopped.",
+                          "# TYPE chaski_changes_stream_refused_transaction gauge",
+                          f"chaski_changes_stream_refused_transaction {refused_tx or 0}"]
             if self.request_budget is not None:
                 lines += self.request_budget.metrics(_esc)
             lines += getattr(self, "_reconcile_lines", [])

@@ -19,6 +19,16 @@ class ProtocolError(ValueError):
     """A frame or transaction is incomplete or outside the bounded contract."""
 
 
+class RecordTooLarge(ProtocolError):
+    """Quipu will not send transaction `tx`: one record in it exceeds a frame.
+
+    The server splits a large transaction into parts, but never one record. It
+    leaves the cursor unmoved, so every reconnect gets the same answer."""
+    def __init__(self, tx):
+        super().__init__(f"transaction {tx} has a record too large for the change stream")
+        self.tx = tx
+
+
 class StagedRecords:
     """Verified parts on a private temporary file; iteration holds one part.
 
@@ -170,6 +180,10 @@ def frames(response, *, max_transaction_bytes=None):
             body = json.loads(fields['data'])
             if not isinstance(body, dict):
                 raise ProtocolError('invalid transaction stream page')
+            if event == 'quipu.changes.tx_too_large' and stage is None:
+                if not _integer(body.get('source_tx'), 1):
+                    raise ProtocolError('invalid refused transaction')
+                raise RecordTooLarge(body['source_tx'])
             if event == 'quipu.changes' and stage is None:
                 yield _cursor(fields), body
             elif event == 'quipu.changes.begin' and stage is None:
