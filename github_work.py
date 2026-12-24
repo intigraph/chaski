@@ -581,7 +581,8 @@ class SeedsItems:
             ledger.upsert(req, "filing", now)
             labels = [*self.labels, dedupe_label(req["request_id"]), f"job:{req['kind']}"]
             repo = req["repo"]
-            origin = cfg.repos[repo].forgejo_url if req.get("forge") == "forgejo" else None
+            provider = provider_for(req.get("forge", "github"))
+            origin = cfg.repos[repo].forgejo_url if provider.requires_origin else None
             name = canonical_repo(repo, origin, ledger, now)
             if name:
                 labels.append(f"repo:{name}")

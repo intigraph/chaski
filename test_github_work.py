@@ -1,6 +1,7 @@
 """The work-request receiver: one item and one job per request, one merge lane per repo."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import stat
@@ -285,6 +286,27 @@ def test_repo_cache_across_deliveries(tmp_path, monkeypatch):
         ledger = gw.Ledger(cfg.ledger)
         assert gw.canonical_repo(REPO, None, ledger, now) == expected
         ledger.close()
+
+
+@pytest.mark.parametrize("fields,origin", [({}, None), ({"forge": "github"}, None),
+                                           ({"forge": "forgejo"}, "https://forge.example")])
+def test_filing_asks_the_forge_named_by_the_request(tmp_path, monkeypatch, fields, origin):
+    script, _ = fake_sd(tmp_path)
+    doc = cfg_doc(tmp_path, work_items={"kind": "seeds", "argv_prefix": [str(script)]})
+    cfg = gr.parse_config(doc)
+    # A configured Forgejo origin alone must not redirect a GitHub request.
+    rules = dataclasses.replace(cfg.repos[REPO], forgejo_url="https://forge.example")
+    cfg = dataclasses.replace(cfg, repos={**cfg.repos, REPO: rules})
+    ledger = gw.Ledger(cfg.ledger)
+    items, _ = gw.make_ports(cfg)
+    now = ts(GREEN_AT) + 3600
+    ev = events_for(cfg, [ep(n) for n in BASE], now)["review"]
+    req = {**{k: v for k, v in gw.parse_request(ev, cfg).items() if k != "forge"}, **fields}
+    asked = []
+    monkeypatch.setattr(gw, "canonical_repo", lambda repo, url, *_: asked.append((repo, url)))
+    items.file(req, cfg, ledger, now)
+    assert asked == [(REPO, origin)]
+    ledger.close()
 
 
 def test_repo_cache_is_scoped_to_forge(tmp_path, monkeypatch):
