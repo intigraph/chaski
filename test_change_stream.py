@@ -187,3 +187,83 @@ def test_delivery_ready_wakes_without_a_five_second_wait():
     stream.pending.put((11, {}, threading.Event()))
     stream.wakeup.set()
     assert stream.wait(5)
+
+
+def refusal(tx):
+    return f'event: quipu.changes.tx_too_large\ndata: {json.dumps({"source_tx": tx, "reason": "x"})}\n\n'.encode()
+
+
+@pytest.mark.parametrize('tx', [0, -1, True, '12', None])
+def test_a_malformed_refusal_is_an_ordinary_protocol_error(tx):
+    with pytest.raises(ProtocolError):
+        list(frames(io.BytesIO(refusal(tx))))
+
+
+class Response(io.BytesIO):
+    headers = SimpleNamespace(get_content_type=lambda: 'text/event-stream')
+
+
+def reader(monkeypatch, cursor, answers):
+    """A real reader thread over canned answers; the last answer repeats."""
+    import change_stream
+    opened = []
+    def urlopen(req, timeout):
+        opened.append(req.full_url)
+        return Response(answers[min(len(opened), len(answers)) - 1])
+    monkeypatch.setattr(change_stream.urllib.request, 'urlopen', urlopen)
+    return ChangeStream(SimpleNamespace(base='http://example.invalid'), cursor), opened
+
+
+def test_an_oversized_record_stops_the_stream_once_and_keeps_the_cursor(monkeypatch, caplog):
+    stream, opened = reader(monkeypatch, 10, [frame(11) + refusal(12)])
+    applied = []
+    feed = SimpleNamespace(accept_page=lambda page, since, stream_id: applied.append(stream_id), errors=0)
+    assert stream.wait(5)
+    stream.pump(feed, budget_s=2)
+    stream.thread.join(5)
+    assert not stream.thread.is_alive()            # ended by itself: no reconnect loop
+    assert len(opened) == 1 and stream.errors == 1
+    assert applied == [11] and stream.cursor == 11  # the good transaction landed, 12 did not
+    assert stream.refused_tx == 12
+    said = [r.getMessage() for r in caplog.records if 'STOPPED' in r.getMessage()]
+    assert len(said) == 1 and 'tx=12' in said[0] and '--no-changes-stream' in said[0]
+
+
+def test_a_refusal_behind_the_cursor_is_retried_not_final(monkeypatch):
+    stream, opened = reader(monkeypatch, 10, [refusal(10), refusal(12)])
+    stream.thread.join(10)
+    assert not stream.thread.is_alive()
+    assert len(opened) == 2 and stream.refused_tx == 12
+
+
+@pytest.mark.parametrize('refused,known', [(None, 1), (12, 0)])
+def test_a_stopped_stream_never_reports_its_last_lag(tmp_path, refused, known):
+    from chaski import Reactor
+    from incremental import ChangeFeed
+    reactor = Reactor(SimpleNamespace(), [], tmp_path / 'cursor.json', 60)
+    feed = ChangeFeed(None, [], conn=sqlite3.connect(':memory:'))
+    feed.lag, feed.cursor_tx = 0, 11
+    feed.note_head(11, 1.0)
+    reactor.change_feed = feed
+    reactor.change_stream = SimpleNamespace(errors=0, received=1, refused_tx=refused)
+    text = reactor.metrics()
+    assert f'chaski_changes_lag_known {known}' in text
+    assert ('\nchaski_changes_lag_transactions 0' in text) is bool(known)
+    assert f'\nchaski_events_lag {0 if known else -1}\n' in text
+    assert f'\nchaski_changes_stream_refused_transaction {refused or 0}\n' in text
+
+
+def test_the_documented_recovery_passes_the_record_by_polling():
+    from incremental import ChangeFeed
+    conn = sqlite3.connect(':memory:')
+    conn.executescript('CREATE TABLE change_cursor(id INTEGER PRIMARY KEY, tx INTEGER);'
+                       'INSERT INTO change_cursor VALUES(1,11);'
+                       'CREATE TABLE change_inbox(emitter,tx,seq,payload,PRIMARY KEY(emitter,tx,seq));')
+    big = {'tx': 12, 'sequence': 0, 'op': 'assert', 'graph': 'g', 'entity': 'e', 'attribute': 'a',
+           'value': 'x' * (FRAME_BYTES + 1)}
+    quipu = SimpleNamespace(_request=lambda method, path: {'records': [big], 'next_tx': 12, 'watermark_tx': 12})
+    runner = SimpleNamespace(accepts=lambda r: True, emitter=SimpleNamespace(label='x'))
+    feed = ChangeFeed(quipu, [runner], conn=conn)
+    feed.poll()
+    assert feed.errors == 0 and feed.cursor_tx == 12
+    assert len(conn.execute('SELECT payload FROM change_inbox').fetchone()[0]) > FRAME_BYTES
