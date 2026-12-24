@@ -57,6 +57,10 @@ class Server:
                 pass
 
             def do_GET(self):
+                # A client that has closed is gone for this server only when its thread has seen it.
+                end = time.monotonic() + 3
+                while outer.open and time.monotonic() < end:
+                    time.sleep(0.005)
                 with outer.lock:
                     outer.open += 1
                     outer.most = max(outer.most, outer.open)
