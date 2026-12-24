@@ -17,7 +17,8 @@ event never files a second item or spawns a second job.
        through a SpawnPort. Refused / cannot tell -> exit 75, lane released.
 
 release-assets requests (aegis-7zkl) first run the release asset checker
-(camayoc release_asset_check.py --post) on the release object read once:
+(camayoc release_asset_check.py --post) on the release object read once. A
+failed, cancelled or unfinished check run never triggers it. Its exit codes:
 exit 0 complete -> receipt, nothing filed; exit 3 incomplete -> steps 3 and 5
 (ONE item, ONE ephemeral fix job); exit 4 too early -> retry later; exit 2
 quarantined -> recorded UNKNOWN, never paged; anything else -> retry.
@@ -50,7 +51,9 @@ TERMINAL = {"dispatched", "routed", "spent", "complete", "unknown"}
 # A release-assets request runs its checker only while it is NOT yet judged.
 # Once a judgment of incomplete is recorded, a retry of filing or spawning
 # goes straight to the item/job steps: it never re-runs the checker, so one
-# judgment pages at most once.
+# judgment pages at most once. The only exception is a check success newer
+# than the recorded judgment (`judged_at`): it may correct a release that is
+# not complete, and it never files a second job.
 NOT_JUDGED = {None, "claimed", "check-retry", "too-early"}
 CLAIM_TTL_S = 1200  # above the command sink's 900 s timeout: a crashed delivery's claim lapses
 OUTCOMES = {"merged", "blocked", "failed", "closed", "stopped"}
@@ -60,7 +63,7 @@ CREATE TABLE IF NOT EXISTS requests (
   request_id TEXT PRIMARY KEY, item TEXT NOT NULL, kind TEXT NOT NULL, repo TEXT NOT NULL,
   subject TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, work_item TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL, detail TEXT,
-  claimed_until REAL);
+  claimed_until REAL, judged_at REAL);
 CREATE TABLE IF NOT EXISTS lane (
   request_id TEXT PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
   acquired_at REAL NOT NULL, lease_until REAL NOT NULL, released_at REAL, outcome TEXT);
@@ -106,8 +109,12 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
     if req.get("forge", "github") != forge:
         raise RequestError("forge discriminator disagrees with request identity")
     rid = gr.request_id(item)
-    # The id is recomputed, never trusted: a request cannot claim another's slot.
-    if req.get("request_id") != rid or event.get("event_id") != rid or event.get("item") != item:
+    # The ids are recomputed, never trusted: a request cannot claim another's slot.
+    facts = req.get("facts")
+    if not isinstance(facts, dict):
+        raise RequestError("request has no facts")
+    if (req.get("request_id") != rid or event.get("event_id") != gr.event_id(item, facts)
+            or event.get("item") != item):
         raise RequestError("request id does not match its item key")
     if (req.get("kind"), req.get("repo"), req.get("subject"), req.get("revision")) != (kind, repo, subject, revision):
         raise RequestError("request fields disagree with its item key")
@@ -117,9 +124,6 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
         raise RequestError("work kind is disabled for this repository")
     if kind in {"conflict", "merge-stalled"} and not cfg.repos[repo].stale_prs_enabled:
         raise RequestError("stale PR route is disabled")
-    facts = req.get("facts")
-    if not isinstance(facts, dict):
-        raise RequestError("request has no facts")
     if kind in {'conflict', 'merge-stalled'} or req.get('route') == 'crew':
         if facts.get('head_sha') != revision:
             raise RequestError("PR flow request without its exact head sha")
@@ -141,6 +145,8 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
             raise RequestError("release-assets request does not name its own release")
         if facts.get("trigger") not in ("check-run", "backstop") or gr.epoch(facts.get("as_of")) is None:
             raise RequestError("release-assets request without its trigger and the trigger's instant")
+        if facts["trigger"] == "check-run" and facts.get("conclusion") != "success":
+            raise RequestError("only a successful check run can trigger a release asset judgment")
         if not isinstance(cfg.raw.get("release_assets"), dict):
             raise RequestError("release asset checker is not configured")
     if kind == "triage":
@@ -192,6 +198,16 @@ def pr_number(req: dict) -> int | None:
 
 # --------------------------------------------------------------------------- ledger
 
+def _corrects(req: dict, row: dict) -> bool:
+    """A check success newer than the recorded judgment may correct a release
+    that is not complete. A replay, or a success older than the last read of
+    the assets, carries nothing new."""
+    if (req["kind"] != "release-assets" or req["facts"].get("trigger") != "check-run"
+            or row["state"] in NOT_JUDGED or row["state"] == "complete"):
+        return False
+    return row["judged_at"] is None or gr.epoch(req["facts"]["as_of"]) > row["judged_at"]
+
+
 class Ledger:
     def __init__(self, path: Path):
         path = Path(path).expanduser()
@@ -206,6 +222,8 @@ class Ledger:
             self.conn.execute("ALTER TABLE requests ADD COLUMN claimed_until REAL")
         if "recipient" not in {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}:
             self.conn.execute("ALTER TABLE requests ADD COLUMN recipient TEXT")
+        if "judged_at" not in {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}:
+            self.conn.execute("ALTER TABLE requests ADD COLUMN judged_at REAL")
 
     def close(self):
         self.conn.close()
@@ -218,11 +236,15 @@ class Ledger:
         return row[0] if row else None
 
     def get(self, rid: str) -> dict | None:
-        row = self.conn.execute("SELECT request_id,item,kind,repo,state,work_item,attempts,detail FROM requests "
-                                "WHERE request_id=?", (rid,)).fetchone()
+        row = self.conn.execute("SELECT request_id,item,kind,repo,state,work_item,attempts,detail,judged_at "
+                                "FROM requests WHERE request_id=?", (rid,)).fetchone()
         if row is None:
             return None
-        return dict(zip(("request_id", "item", "kind", "repo", "state", "work_item", "attempts", "detail"), row))
+        return dict(zip(("request_id", "item", "kind", "repo", "state", "work_item", "attempts", "detail",
+                         "judged_at"), row))
+
+    def judged(self, rid: str, at: float) -> None:
+        self.conn.execute("UPDATE requests SET judged_at=? WHERE request_id=?", (at, rid))
 
     def upsert(self, req: dict, state: str, now: float, work_item: str | None = None, detail: str | None = None,
                attempt: bool = False):
@@ -247,12 +269,14 @@ class Ledger:
             row = self.get(req["request_id"])
             held = self.conn.execute("SELECT claimed_until FROM requests WHERE request_id=?",
                                      (req["request_id"],)).fetchone()
-            if row and row["state"] in TERMINAL:
+            terminal = bool(row) and row["state"] in TERMINAL
+            if terminal and not _corrects(req, row):
                 self.conn.execute("COMMIT")
                 return row
             if held and held[0] is not None and held[0] > now:
                 raise Claimed(f"request {req['request_id'][:12]} is being delivered by another process")
-            self.upsert(req, (row or {}).get("state") or "claimed", now)
+            if not terminal:
+                self.upsert(req, (row or {}).get("state") or "claimed", now)
             self.conn.execute("UPDATE requests SET claimed_until=? WHERE request_id=?",
                               (now + ttl, req["request_id"]))
             self.conn.execute("COMMIT")
@@ -683,9 +707,14 @@ def deliver(event: dict, cfg: gr.Config, ledger: Ledger, items, spawner, now: fl
         row = ledger.claim(req, now)
     except Claimed as exc:
         return EX_TEMPFAIL, str(exc)
-    if row and row["state"] in TERMINAL:
+    corrects = row is not None and _corrects(req, row)
+    if row and row["state"] in TERMINAL and not corrects:
         return 0, f"duplicate {rid[:12]}: already {row['state']} ({row['work_item']})"
     try:
+        if corrects:
+            corrected = _correct_release(req, row, ledger, checker, now)
+            if corrected is not None:
+                return corrected
         if req["kind"] == "release-assets" and (row or {}).get("state") in NOT_JUDGED:
             judged = _judge_release(req, ledger, checker, now)
             if judged is not None:
@@ -706,6 +735,8 @@ def _judge_release(req, ledger, checker, now) -> tuple[int, str] | None:
     except (Refused, OSError, subprocess.TimeoutExpired, ValueError) as exc:
         ledger.upsert(req, "check-retry", now, detail=str(exc)[:300], attempt=True)
         return EX_TEMPFAIL, str(exc)
+    if code in (0, 2, 3):
+        ledger.judged(rid, gr.epoch(req["facts"]["as_of"]))
     if code == 0:
         ledger.upsert(req, "complete", now, detail=detail)
         return 0, f"release {req['facts']['tag']} assets complete ({rid[:12]}); nothing filed"
@@ -720,6 +751,37 @@ def _judge_release(req, ledger, checker, now) -> tuple[int, str] | None:
         return EX_TEMPFAIL, f"release {req['facts']['tag']} too early to judge"
     ledger.upsert(req, "check-retry", now, detail=f"checker exited {code}: {detail}"[:300], attempt=True)
     return EX_TEMPFAIL, f"checker exited {code}"
+
+
+def _correct_release(req, row, ledger, checker, now) -> tuple[int, str] | None:
+    """Judge an already judged release again after a newer check success.
+
+    The recorded state changes only when the checker answers: a failed read
+    must not forget that a job exists. None = still incomplete and no job was
+    ever dispatched: go on and file the ONE fix job."""
+    rid, tag = req["request_id"], req["facts"]["tag"]
+    if checker is None:
+        return EX_TEMPFAIL, "release asset checker not configured"
+    try:
+        code, detail = checker.check(req, now)
+    except (Refused, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return EX_TEMPFAIL, str(exc)
+    if code not in (0, 2, 3):
+        return EX_TEMPFAIL, f"checker exited {code}"
+    # The state goes first: after a crash in between, a replay judges again
+    # instead of taking the old state for the corrected one.
+    if code == 0:
+        ledger.upsert(req, "complete", now, detail=detail)
+    elif code == 3 and row["state"] != "dispatched":
+        ledger.upsert(req, "incomplete", now, detail=detail)
+    ledger.judged(rid, gr.epoch(req["facts"]["as_of"]))
+    if code == 0:
+        return 0, f"release {tag} assets complete after all ({rid[:12]}); earlier work item: {row['work_item']}"
+    if code == 2:
+        return 0, f"release {tag} UNKNOWN (checker quarantined); state stays {row['state']}"
+    if row["state"] == "dispatched":
+        return 0, f"release {tag} still incomplete; job already dispatched as {row['work_item']}"
+    return None
 
 
 def _deliver_claimed(req, row, cfg, ledger, items, spawner, now) -> tuple[int, str]:

@@ -30,7 +30,7 @@ defaults, then per-repository overrides.
 | `outside-contribution` | Same condition, but the author is not in `members` | none: a seeds item assigned to the administrator |
 | `triage` | The latest completed run of an explicitly required workflow on the default branch concludes `failure` or `timed_out` (a newer green run or passing re-run supersedes it) | `st … --job task --head <sha>` |
 | `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
-| `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
+| `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` succeeded on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 
 Before filing or spawning a triage request, the receiver reads the failing
 commit's associated PRs once through `gh api` on GitHub (a full page of 100
@@ -407,9 +407,10 @@ release_assets:                                     # the receiver's checker
 ```
 
 **Trigger.** The release's commit is the `after` sha of the tag push fact
-(`GitHubPush`, `githubRef` = `refs/tags/<tag>`). The trigger is the first
-completed `GitHubCheckRun` named `trigger_check_run` on that sha. With no such
-run, the request becomes READY at published + `backstop_minutes`. That is the
+(`GitHubPush`, `githubRef` = `refs/tags/<tag>`). The trigger is the latest
+**successful** `GitHubCheckRun` named `trigger_check_run` on that sha, completed
+after publication. A failed, cancelled or unfinished check never judges, because
+it does not prove that an asset is missing. With no such success, the request becomes READY at published + `backstop_minutes`. That is the
 only time arm, and it covers a dead event path. Without a tag push fact the
 request waits for the backstop. It never guesses by time window.
 `backstop_minutes` must be shorter than `release.window_hours`; otherwise a
@@ -419,8 +420,9 @@ equal to the checker rule's `backstop_seconds`, or the checker answers too-early
 
 **One request per release.** The item key is
 `(release-assets, repo, release/<tag>, release node)`. The trigger is not in
-it, so the check run, the backstop and every replay produce one request id.
-The first observed trigger is recorded in the facts. The receiver judges once:
+it, so the check run, the backstop and every replay produce one request id and
+at most one job. Each successful check has its own event id, so a success after
+the backstop still reaches the receiver. The receiver judges once:
 
 | checker exit | receiver |
 |---|---|
@@ -430,10 +432,14 @@ The first observed trigger is recorded in the facts. The receiver judges once:
 | 2 quarantined | state `unknown`, receipt, never paged |
 | other / read failure | state `check-retry`, exit 75 |
 
-A later judgment, such as the trigger job re-run after a late upload, belongs
-to the fix job. It is not a second request. The checker writes one governed
-fact per judgment, and the current verdict is the latest one, read at query
-time.
+One case is judged again: the release is not complete, and a check succeeded
+after the recorded judgment. That happens when the trigger job is re-run after a
+late upload. Complete closes the request as `complete`. Still incomplete keeps
+the one existing job. A success older than the recorded judgment, or a replay,
+changes nothing. The receiver does not close an item or stop a job that it
+already started, so a fix job must read the assets first. The checker writes one
+governed fact per judgment, and the current verdict is the latest one, read at
+query time.
 
 Enabling it is a deployment step, kept separate from this source.
 

@@ -2,14 +2,15 @@
 
 Facts are camayoc's recorded release v0.1.3 plus derived variants: the tag
 push (refs/tags/v0.1.3) and the trigger check run on the tag's commit.
-Required by the 7zkl ruling: one fact and at most one fix job per release id;
-the check run and the published+backstop arm never both file; a replay
-never files either; the kind is off by default.
+Required by the 7zkl ruling: at most one fix job per release id; only a
+SUCCESSFUL check run or the published+backstop arm judges; a replay never
+files; a newer success corrects an open judgment; the kind is off by default.
 """
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import sys
 from pathlib import Path
@@ -35,7 +36,7 @@ def tag_push(sha=TAG_SHA, ref=f"refs/tags/{TAG}"):
                    subject_props={"githubRef": ref, "githubAfterSha": sha})
 
 
-def trigger_run(at="2026-10-20T22:21:34Z", sha=TAG_SHA, name=TRIGGER, conclusion="failure", tag="trigger"):
+def trigger_run(at="2026-10-20T22:21:34Z", sha=TAG_SHA, name=TRIGGER, conclusion="success", tag="trigger"):
     return variant("check_run.completed", tag, {"commitSha": sha, "occurredAt": at, "githubConclusion": conclusion,
                                                 "githubBaseRef": TAG},
                    subject=f"github.CR_{tag}", subject_props={"commitSha": sha, "githubName": name})
@@ -134,13 +135,14 @@ def test_backstop_without_a_trigger_is_ready():
 def test_check_run_backstop_and_both_are_one_request_id():
     by_run = decide(ALL(), ts(PUBLISHED) + 2401)
     by_backstop = decide([ep("release.published")], BACKSTOP + 1)
-    late_both = decide(ALL() + [trigger_run(at="2026-10-21T01:00:00Z", conclusion="success", tag="rerun")],
-                       BACKSTOP + 3600)
+    late_both = decide(ALL() + [trigger_run(at="2026-10-21T01:00:00Z", tag="rerun")], BACKSTOP + 3600)
     assert set(by_run) == set(by_backstop) == set(late_both) == {ITEM}
-    # the first observed trigger is the one recorded, whatever arrives later
-    assert late_both[ITEM].facts["as_of"] == "2026-10-20T22:21:34Z"
-    rids = {gr.record_for(gr.parse_config(doc()), d[ITEM])["event_id"] for d in (by_run, by_backstop, late_both)}
-    assert rids == {gr.request_id(ITEM)}
+    # the latest success is the one recorded, whatever order the facts arrive in
+    assert late_both[ITEM].facts["as_of"] == "2026-10-21T01:00:00Z"
+    recs = [gr.record_for(gr.parse_config(doc()), d[ITEM]) for d in (by_run, by_backstop, late_both)]
+    assert {json.loads(r["evidence"])["request_id"] for r in recs} == {gr.request_id(ITEM)}
+    # ... but every success is its own delivery, or chaski would never send the late one
+    assert len({r["event_id"] for r in recs}) == 3 and recs[1]["event_id"] == gr.request_id(ITEM)
 
 
 def test_published_and_released_activities_are_one_release():
@@ -208,7 +210,7 @@ def test_incomplete_files_one_item_and_one_job_across_trigger_backstop_and_repla
     cfg, ledger, items, spawner, tmp = env
     by_run = event(cfg, ALL(), ts(PUBLISHED) + 2401)
     by_backstop = event(cfg, [ep("release.published")], BACKSTOP + 1)
-    assert by_run["event_id"] == by_backstop["event_id"] and by_run["evidence"] != by_backstop["evidence"]
+    assert by_run["event_id"] != by_backstop["event_id"]
     checker = FakeChecker(3)
     for i, ev in enumerate((by_run, by_run, by_backstop, by_backstop)):
         assert gw.deliver(ev, cfg, ledger, items, spawner, 10.0 + i, checker=checker)[0] == 0
@@ -273,6 +275,7 @@ def test_a_request_naming_another_release_is_refused(env):
     with pytest.raises(gw.RequestError, match="its own release"):
         gw.deliver(dict(ev, evidence=json.dumps(req)), cfg, ledger, items, spawner, 1.0, checker=FakeChecker(3))
     req["facts"]["tag"], req["facts"]["trigger"] = TAG, "timer"
+    ev = dict(ev, event_id=gr.event_id(ITEM, req["facts"]))
     with pytest.raises(gw.RequestError, match="trigger"):
         gw.deliver(dict(ev, evidence=json.dumps(req)), cfg, ledger, items, spawner, 1.0, checker=FakeChecker(3))
 
@@ -332,3 +335,193 @@ def test_a_failed_release_read_never_runs_the_checker(tmp_path):
     with pytest.raises(gw.Refused):
         port.check(req, 1.0)
     assert len(lines(log)) == 1
+
+
+# ---------------------------------------------------------------- only a success judges; one job per release
+
+def at(minutes):
+    return gr.iso(ts(PUBLISHED) + 60 * minutes)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "skipped", "neutral", "stale",
+                                        "action_required", "startup_failure"])
+def test_a_check_without_success_never_judges_before_the_backstop(conclusion):
+    eps = [ep("release.published"), tag_push(), trigger_run(at=at(92), conclusion=conclusion)]
+    d = decide(eps, ts(PUBLISHED) + 93 * 60)[ITEM]
+    assert d.verdict == gr.WAIT and d.next_check == BACKSTOP
+    d = decide(eps, BACKSTOP)[ITEM]
+    assert d.verdict == gr.READY and d.facts["trigger"] == "backstop"
+
+
+def test_an_unfinished_check_never_judges():
+    run = variant("check_run.completed", "running", {"commitSha": TAG_SHA, "occurredAt": at(5),
+                                                     "githubStatus": "in_progress", "githubConclusion": "success"},
+                  subject="github.CR_running", subject_props={"commitSha": TAG_SHA, "githubName": TRIGGER})
+    d = decide([ep("release.published"), tag_push(), run], ts(PUBLISHED) + 600)[ITEM]
+    assert d.verdict == gr.WAIT
+
+
+def test_a_success_from_before_the_publication_never_judges():
+    d = decide([ep("release.published"), tag_push(), trigger_run(at=at(-1))], ts(PUBLISHED) + 600)[ITEM]
+    assert d.verdict == gr.WAIT and d.next_check == BACKSTOP
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_the_order_of_failure_and_success_facts_does_not_matter(reverse):
+    runs = [trigger_run(at=at(92), conclusion="failure", tag="failed"), trigger_run(at=at(120), tag="ok")]
+    d = decide([ep("release.published"), tag_push(), *(runs[::-1] if reverse else runs)], ts(PUBLISHED) + 7260)[ITEM]
+    assert d.verdict == gr.READY and (d.facts["trigger"], d.facts["as_of"]) == ("check-run", at(120))
+    # a failure after a success takes nothing back
+    d = decide([ep("release.published"), tag_push(), trigger_run(at=at(20), tag="ok"),
+                trigger_run(at=at(30), conclusion="failure", tag="failed")], ts(PUBLISHED) + 1860)[ITEM]
+    assert d.facts["as_of"] == at(20)
+
+
+def success(cfg, minutes, now=None):
+    return event(cfg, [ep("release.published"), tag_push(), trigger_run(at=at(minutes), tag=f"m{minutes}")],
+                 ts(PUBLISHED) + 60 * (now or minutes + 1))
+
+
+def fallback(cfg):
+    return event(cfg, [ep("release.published"), tag_push()], BACKSTOP + 1)
+
+
+def state(ledger):
+    return ledger.get(gr.request_id(ITEM))["state"]
+
+
+def jobs(tmp):
+    return len(lines(tmp / "items.jsonl")), len(lines(tmp / "spawns.jsonl"))
+
+
+def test_a_late_success_corrects_the_open_judgment_without_a_second_job(env):
+    cfg, ledger, items, spawner, tmp = env
+    checker = FakeChecker(3, 0)
+    assert gw.deliver(fallback(cfg), cfg, ledger, items, spawner, 1.0, checker=checker)[0] == 0
+    assert state(ledger) == "dispatched" and jobs(tmp) == (1, 1)
+    late = success(cfg, 200)
+    code, msg = gw.deliver(late, cfg, ledger, items, spawner, 2.0, checker=checker)
+    assert code == 0 and "complete after all" in msg and state(ledger) == "complete"
+    for ev in (late, fallback(cfg), success(cfg, 230)):  # replays, and one more success
+        assert "duplicate" in gw.deliver(ev, cfg, ledger, items, spawner, 3.0, checker=checker)[1]
+    assert [c[0] for c in checker.calls] == ["backstop", "check-run"] and jobs(tmp) == (1, 1)
+
+
+def test_a_late_success_that_is_still_incomplete_keeps_the_one_job(env):
+    cfg, ledger, items, spawner, tmp = env
+    checker = FakeChecker(3)
+    late = success(cfg, 200)
+    for ev in (fallback(cfg), late, late):
+        assert gw.deliver(ev, cfg, ledger, items, spawner, 1.0, checker=checker)[0] == 0
+    assert len(checker.calls) == 2 and jobs(tmp) == (1, 1) and state(ledger) == "dispatched"
+    # the job re-ran the check once more, and now everything is there
+    checker.codes = [0]
+    gw.deliver(success(cfg, 240), cfg, ledger, items, spawner, 2.0, checker=checker)
+    assert state(ledger) == "complete" and jobs(tmp) == (1, 1)
+
+
+def test_a_success_older_than_the_backstop_judgment_adds_nothing(env):
+    cfg, ledger, items, spawner, tmp = env
+    checker = FakeChecker(3, 0)
+    for ev in (fallback(cfg), success(cfg, 170, now=190)):  # its fact arrived late
+        assert gw.deliver(ev, cfg, ledger, items, spawner, 1.0, checker=checker)[0] == 0
+    assert len(checker.calls) == 1 and state(ledger) == "dispatched"
+
+
+def test_success_first_then_a_delayed_backstop_judges_once(env):
+    cfg, ledger, items, spawner, tmp = env
+    checker = FakeChecker(0, 3)
+    for ev in (success(cfg, 70), fallback(cfg)):
+        assert gw.deliver(ev, cfg, ledger, items, spawner, 1.0, checker=checker)[0] == 0
+    assert len(checker.calls) == 1 and state(ledger) == "complete" and jobs(tmp) == (0, 0)
+
+
+@pytest.mark.parametrize("broken", [1, OSError("gh down"), gw.Refused("release read failed")])
+def test_a_failed_correction_read_never_forgets_the_job(env, broken):
+    cfg, ledger, items, spawner, tmp = env
+    checker = FakeChecker(3, broken, 3)
+    assert gw.deliver(fallback(cfg), cfg, ledger, items, spawner, 1.0, checker=checker)[0] == 0
+    late = success(cfg, 200)
+    assert gw.deliver(late, cfg, ledger, items, spawner, 2.0, checker=checker)[0] == gw.EX_TEMPFAIL
+    assert state(ledger) == "dispatched"
+    assert gw.deliver(late, cfg, ledger, items, spawner, 3.0, checker=checker)[0] == 0
+    assert len(checker.calls) == 3 and jobs(tmp) == (1, 1)
+
+
+def test_a_success_while_the_job_is_refused_stops_the_filing(env):
+    cfg, ledger, items, spawner, tmp = env
+
+    class Refusing:
+        def spawn(self, req, work_item):
+            return False, "cap"
+
+    checker = FakeChecker(3, 0)
+    first = fallback(cfg)
+    assert gw.deliver(first, cfg, ledger, items, Refusing(), 1.0, checker=checker)[0] == gw.EX_TEMPFAIL
+    assert gw.deliver(success(cfg, 200), cfg, ledger, items, spawner, 2.0, checker=checker)[0] == 0
+    assert "duplicate" in gw.deliver(first, cfg, ledger, items, spawner, 3.0, checker=checker)[1]
+    assert jobs(tmp) == (1, 0) and state(ledger) == "complete"
+
+
+def test_concurrent_deliveries_correct_once(env):
+    cfg, ledger, items, spawner, tmp = env
+    late, inner = success(cfg, 200), []
+    other = gw.Ledger(cfg.ledger)
+
+    class Racing(FakeChecker):
+        def check(self, req, now):
+            if self.calls:  # the correction is running: a second delivery arrives
+                inner.append(gw.deliver(late, cfg, other, items, spawner, now, checker=FakeChecker(3))[0])
+            return super().check(req, now)
+
+    checker = Racing(3, 0)
+    try:
+        gw.deliver(fallback(cfg), cfg, ledger, items, spawner, 1.0, checker=checker)
+        assert gw.deliver(late, cfg, ledger, items, spawner, 2.0, checker=checker)[0] == 0
+        assert inner == [gw.EX_TEMPFAIL]
+        assert "duplicate" in gw.deliver(late, cfg, other, items, spawner, 3.0, checker=checker)[1]
+    finally:
+        other.close()
+    assert len(checker.calls) == 2 and jobs(tmp) == (1, 1) and state(ledger) == "complete"
+
+
+def test_a_request_naming_a_failed_check_is_refused(env):
+    cfg, ledger, items, spawner, _ = env
+    ev = success(cfg, 70)
+    req = json.loads(ev["evidence"])
+    req["facts"]["conclusion"] = "failure"
+    with pytest.raises(gw.RequestError, match="successful check"):
+        gw.deliver(dict(ev, evidence=json.dumps(req)), cfg, ledger, items, spawner, 1.0, checker=FakeChecker(3))
+
+
+def test_a_ledger_from_before_the_judgment_time_is_upgraded(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(gw.LEDGER_SCHEMA.replace(", judged_at REAL", ""))
+    conn.close()
+    ledger = gw.Ledger(path)
+    try:
+        assert "judged_at" in {r[1] for r in ledger.conn.execute("PRAGMA table_info(requests)")}
+    finally:
+        ledger.close()
+
+
+def test_chaski_sends_the_late_success_as_its_own_event_once(tmp_path):
+    """The real emitter: READY at the backstop, then READY again with a success."""
+    import emitter as em
+    cfg = gr.parse_config(doc())
+    conn = em.connect(tmp_path / "emitter.db")
+    e = em.Emitter(label="release", command=["true"], interval_s=60, owner="hammond", event="work",
+                   from_verdict=gr.WAIT, to_verdict=gr.READY, baseline_emits=True)
+    rel = [ep("release.published"), tag_push()]
+
+    def run(eps, now):
+        adapter = gr.Adapter(cfg, gr.FixtureFacts(eps, [], None))
+        return em.observe(conn, e, adapter.evaluate(adapter.discover(now), now)["records"], now)
+
+    late = rel + [trigger_run(at=at(200))]
+    assert run(rel, ts(PUBLISHED) + 60) == []
+    assert run(rel, BACKSTOP + 1) == [gr.request_id(ITEM)] and run(rel, BACKSTOP + 60) == []
+    [sent] = run(late, ts(PUBLISHED) + 201 * 60)
+    assert sent != gr.request_id(ITEM) and run(late, ts(PUBLISHED) + 202 * 60) == []
+    conn.close()
