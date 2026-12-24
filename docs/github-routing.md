@@ -56,7 +56,8 @@ An earlier result stops counting only when a proven newer pass or failure
 replaces it. An equal name proves nothing:
 
 - **Workflow run:** same repository, workflow ID, event, branch and commit, and a
-  later creation time. Pull request runs must also name the same single PR.
+  later creation time. The first attempt gives the creation, because a run held for
+  approval gets a new time when it starts. Pull request runs must also name the same single PR.
 - **Job:** same Actions run ID and job name, and it finished in a later attempt of
   that run. If one attempt holds several jobs of that name, as many must run again.
 - **Default branch:** the workflow rule, across commits. A failed manual run stays

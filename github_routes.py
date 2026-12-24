@@ -447,7 +447,7 @@ def _intv(value):
 ROW_FIELDS = ("a", "kind", "at", "actor", "sha", "state", "merged", "draft", "base", "status", "conclusion",
               "attempt", "review", "pre", "e", "etype", "num", "author", "name", "tag", "url", "thread", "tnum",
               "mergeable", "mergeable_state", "base_sha", "created", "ref", "merge_sha",
-              "app", "workflow", "event", "prs", "started")
+              "app", "workflow", "event", "prs", "started", "run_created")
 
 
 def normalize_row(raw: dict) -> dict:
@@ -462,7 +462,7 @@ def normalize_row(raw: dict) -> dict:
         row[k] = None if row[k] is None else str(expand_ref(row[k]))
     for k in ("kind", "at", "actor", "sha", "state", "base", "status", "conclusion", "review", "author", "name",
               "tag", "url", "mergeable_state", "base_sha", "created", "ref", "merge_sha", "event", "prs",
-              "started"):
+              "started", "run_created"):
         row[k] = None if row[k] is None else str(row[k])
     if row["review"]:
         row["review"] = row["review"].lower()
@@ -521,9 +521,10 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
              "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))")
     activity = [("commitSha", "sha"), ("githubBaseRef", "base"), ("githubStatus", "status"),
                 ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
-                ("githubRunStartedAt", "started"), ("githubRunPullRequests", "prs")]
-    entity = [("githubName", "name"), ("githubUrl", "url"), ("githubCreatedAt", "created"),
-              ("githubAppId", "app"), ("githubWorkflowId", "workflow"), ("githubRunEvent", "event")]
+                ("githubRunStartedAt", "started"), ("githubRunPullRequests", "prs"),
+                ("githubCreatedAt", "run_created")]
+    entity = [("githubName", "name"), ("githubUrl", "url"), ("githubAppId", "app"),
+              ("githubWorkflowId", "workflow"), ("githubRunEvent", "event")]
     if etypes != TRIAGE_TYPES:
         activity.append(("githubState", "state"))
         entity.append(("githubNumber", "num"))
@@ -534,7 +535,7 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
                          ("githubPrerelease", "pre"), ("githubMergeable", "mergeable"),
                          ("githubMergeableState", "mergeable_state"), ("githubBaseSha", "base_sha")])
         entity.extend([("githubAuthorLogin", "author"), ("githubTagName", "tag"),
-                       ("githubRef", "ref")])
+                       ("githubCreatedAt", "created"), ("githubRef", "ref")])
         thread = (" OPTIONAL { "+_read_pattern("?e", "onGitHubThread", "?thread")
                   + _read_pattern("?thread", "githubNumber", "?tnum")+" }")
     fields = [(subject, p, v) for subject, pairs in (("?a", activity), ("?e", entity)) for p, v in pairs]
@@ -741,7 +742,7 @@ def rows_from_episodes(episodes: list[dict]) -> list[dict]:
                 "tnum": (thread or {}).get("properties", {}).get("githubNumber"),
                 "app": sp.get("githubAppId"), "workflow": sp.get("githubWorkflowId"),
                 "event": sp.get("githubRunEvent"), "prs": p.get("githubRunPullRequests"),
-                "started": p.get("githubRunStartedAt")}))
+                "started": p.get("githubRunStartedAt"), "run_created": p.get("githubCreatedAt")}))
     return out
 
 
@@ -840,7 +841,6 @@ def _run_entity(acts: list[dict], repo: str | None) -> dict:
                                     r["conclusion"] not in GREEN, r["conclusion"] in RED, r["a"] or ""))
     seen = {k: {r[k] for r in acts if r[k] is not None}
             for k in ("sha", "name", "url", "app", "workflow", "event", "base", "prs")}
-    seen["created_ts"] = {epoch(r["created"]) for r in acts if r["created"] is not None}
     facts = {k: next(iter(v)) if len(v) == 1 else None for k, v in seen.items()}
     # The PR list holds every open PR of the head and changes over time. Only
     # one number, never another, says which PR the run belongs to.
@@ -853,7 +853,12 @@ def _run_entity(acts: list[dict], repo: str | None) -> dict:
         run_id = None
     if job and facts["app"] not in (None, ACTIONS_APP_ID):
         run_id = None
-    return {**last, **facts, "run_id": run_id, "conflict": conflict,
+    # A later attempt can report a later creation: a run held for approval gets
+    # a new time when it starts. The earliest one seen is only a latest bound,
+    # and it is the creation when the first attempt reported it.
+    created = [(epoch(r["run_created"]), r["attempt"] == 1) for r in acts if epoch(r["run_created"]) is not None]
+    return {**last, **facts, "created_ts": min((t for t, _ in created), default=None),
+            "created_known": any(first for _, first in created), "run_id": run_id, "conflict": conflict,
             "acts": acts, "known": bool(run_id and not conflict and facts["name"] and (
                 job or facts["workflow"] and facts["event"]))}
 
@@ -869,7 +874,7 @@ def _newer_runs(runs: list[dict], across_commits: bool) -> list[dict]:
     replaced = set()
     for group in groups.values():
         # Creation orders runs. A stale run that finishes late stays older.
-        newest = max((r["created_ts"] for r in group if _clears(r)), default=None)
+        newest = max((r["created_ts"] for r in group if r["created_known"] and _clears(r)), default=None)
         replaced |= {r["e"] for r in group if newest is not None and r["created_ts"] < newest}
     return [r for r in runs if r["e"] not in replaced]
 

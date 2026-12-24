@@ -27,10 +27,11 @@ HERE = Path(__file__).parent
 EPISODES = {e["delivery"].removesuffix(".json"): e["episode"]
             for e in json.loads((HERE / "fixtures/github/episodes.json").read_text())["episodes"]}
 # The recorded run's own values for the fields camayoc's next mapper adds.
-RUN_FACTS = {"githubWorkflowId": 328359837, "githubRunEvent": "push", "githubCreatedAt": "2026-10-27T18:56:21Z"}
+RUN_FACTS = {"githubWorkflowId": 328359837, "githubRunEvent": "push"}
 RUNS = "https://github.com/intigraph/camayoc/actions/runs/"
 for _name, _body in EPISODES.items():
     if _name.startswith("workflow_run."):
+        _body["nodes"][0]["properties"]["githubCreatedAt"] = "2026-10-27T18:56:21Z"
         _body["nodes"][1]["properties"].update(RUN_FACTS)
 REPO = "intigraph/camayoc"
 PR177 = gr.AEGIS + "github.PR_kwDOTvaTnM8AAAABLF8ZkA"
@@ -303,9 +304,9 @@ def test_main_ci_red_requests_triage_and_a_later_green_supersedes_it():
     assert d[item].verdict == gr.READY
     assert d[item].facts["failed"][0]["name"] == "ci"
     assert decide([ep("workflow_run.completed")], ts("2026-10-27T19:10:00Z")) == {}
-    fixed = variant("workflow_run.completed", "fixed", {"commitSha": "3" * 40, "occurredAt": "2026-10-27T19:20:00Z"},
-                    subject="github.WFR_next", subject_props={"commitSha": "3" * 40, "githubUrl": RUNS + "9",
-                                                              "githubCreatedAt": "2026-10-27T19:15:00Z"})
+    fixed = variant("workflow_run.completed", "fixed", {"commitSha": "3" * 40, "occurredAt": "2026-10-27T19:20:00Z",
+                                                          "githubCreatedAt": "2026-10-27T19:15:00Z"},
+                    subject="github.WFR_next", subject_props={"commitSha": "3" * 40, "githubUrl": RUNS + "9"})
     assert not only(decide([red, fixed], ts("2026-10-27T19:30:00Z"), required_checks=["ci"]), "triage")
 
 

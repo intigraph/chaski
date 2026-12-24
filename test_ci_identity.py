@@ -31,7 +31,7 @@ def job(e, at, conclusion, run=101, app=15368, **kw):
 
 def flow(run, at, conclusion, created=None, attempt=1, workflow=1, event="push", name="CI", **kw):
     return row("GitHubWorkflowRun", f"WFR_{run}", at, conclusion, run, attempt=attempt, name=name,
-               workflow=workflow, event=event, created=created or at, **kw)
+               workflow=workflow, event=event, run_created=created or at, **kw)
 
 
 def both_orders(rows):
@@ -141,6 +141,20 @@ def test_creation_decides_which_run_is_newer_not_the_finish():
     stale_pass = flow(101, T(9), "success", created=T(1))
     assert states([stale_pass, flow(202, T(3), "failure", created=T(2))]) == "red"
     assert states([flow(101, T(9), "failure", created=T(1)), flow(202, T(3), "success", created=T(2))]) == "green"
+
+
+def test_a_run_approved_late_is_as_old_as_its_first_attempt():
+    """GitHub gives a held run a new creation time when it is approved."""
+    held = flow(101, T(1), "action_required")
+    approved = flow(101, T(6), "success", created=T(5), attempt=2)
+    assert states([held, approved]) == "green"
+    assert states([held, approved, flow(202, T(4), "failure", created=T(3))]) == "red"
+    # Its first attempt is not in the facts, so its creation is not proven.
+    assert states([approved, flow(202, T(4), "failure", created=T(3))]) == "red"
+    # A later bound still proves that a run is the older one.
+    late = flow(101, T(6), "failure", created=T(5), attempt=2)
+    assert states([late, flow(202, T(8), "success", created=T(7))]) == "green"
+    assert states([late, flow(202, T(8), "success", created=T(4))]) == "red"
 
 
 def test_a_tie_clears_nothing():
