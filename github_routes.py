@@ -220,21 +220,57 @@ def load_config(path: Path | str) -> Config:
     return parse_config(doc)
 
 
+def render_reviewers(doc: dict, roster: dict) -> dict:
+    """Render an enabled crew_reviews block from a local crew snapshot."""
+    if (not isinstance(roster, dict) or roster.get("version") != 1
+            or roster.get("scope") != "local" or roster.get("complete") is not True
+            or not isinstance(roster.get("agents"), list)):
+        raise ConfigError("complete local crew registry required")
+    roles = {}
+    for row in roster["agents"]:
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name.lower() in roles:
+            raise ConfigError("invalid or ambiguous crew identity")
+        roles[name.lower()] = (name, row.get("tree_role"))
+    crew = doc.get("crew_reviews") if isinstance(doc, dict) else None
+    if not isinstance(crew, dict) or crew.get("enabled") is not True:
+        raise ConfigError("rendering requires enabled crew reviews")
+    candidates = crew.get("reviewers")
+    _validate_reviewers(candidates)
+    # The routing observation matches registry names exactly.
+    kept = {}
+    for candidate in candidates:
+        name, role = roles.get(candidate.lower(), (candidate, None))
+        if role != "lead":
+            kept[name] = role
+    rendered = dict(crew, reviewers=list(kept), reviewer_roles=kept)
+    parse_config(dict(doc, crew_reviews=rendered))
+    return rendered
+
+
+def _validate_reviewers(reviewers):
+    if (not isinstance(reviewers, list) or not reviewers or len(reviewers) > 64
+            or any(not isinstance(r, str) or not LOGIN.fullmatch(r) for r in reviewers)
+            or len({r.lower() for r in reviewers}) != len(reviewers)):
+        raise ConfigError("crew reviews require an explicitly admitted reviewer pool")
+
+
 def parse_config(doc: dict) -> Config:
     if not isinstance(doc, dict) or doc.get("version") != 1:
         raise ConfigError("config needs version: 1")
     crew = doc.get("crew_reviews") or {}
-    if (not isinstance(crew, dict) or set(crew) - {"enabled", "sdk_sha256", "st_bin", "reviewers"}
+    if (not isinstance(crew, dict) or set(crew) - {"enabled", "sdk_sha256", "st_bin", "reviewers", "reviewer_roles"}
             or type(crew.get("enabled", False)) is not bool):
         raise ConfigError("crew_reviews requires an explicit boolean enabled flag")
     if crew.get("enabled") and not re.fullmatch(r"[0-9a-f]{64}", str(crew.get("sdk_sha256", ""))):
         raise ConfigError("crew reviews require an admitted routing SDK digest")
     if crew.get("enabled"):
         reviewers = crew.get("reviewers")
-        if (not isinstance(reviewers, list) or not reviewers or len(reviewers) > 64
-                or any(not isinstance(r, str) or not LOGIN.fullmatch(r) for r in reviewers)
-                or len(set(reviewers)) != len(reviewers)):
-            raise ConfigError("crew reviews require an explicitly admitted reviewer pool")
+        _validate_reviewers(reviewers)
+        roles = crew.get("reviewer_roles")
+        if (not isinstance(roles, dict) or set(roles) != set(reviewers)
+                or any(role not in ("worker", "administrator") for role in roles.values())):
+            raise ConfigError("crew reviews require a known non-lead tree role for each reviewer")
     if "st_bin" in crew and (not isinstance(crew["st_bin"], str) or not crew["st_bin"]
                              or any(c in crew["st_bin"] for c in ('\0', '\n', '\r'))):
         raise ConfigError("crew review st_bin must name one executable")
@@ -1615,14 +1651,22 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--describe", action="store_true")
     mode.add_argument("--changes", action="store_true", help="read one request as JSON on stdin")
     mode.add_argument("--brief", action="store_true", help="read-only observed PR-state summary")
+    mode.add_argument("--render-reviewers", action="store_true",
+                      help="render crew_reviews using local crew JSON on stdin")
     args = ap.parse_args(argv)
     if args.brief_output and not args.brief:
         ap.error("--brief-output requires --brief")
     if args.config:
         print("WARNING: file routing configuration is deprecated", file=sys.stderr)
-        cfg = load_config(args.config)
-    else:
-        cfg = parse_config(json.loads(args.config_json))
+    try:
+        doc = (yaml.safe_load(args.config.read_text()) or {}) if args.config else json.loads(args.config_json)
+        if args.render_reviewers:
+            crew = render_reviewers(doc, json.load(sys.stdin))
+            yaml.safe_dump({"crew_reviews": crew}, sys.stdout)
+            return 0
+        cfg = parse_config(doc)
+    except (ConfigError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        ap.error(str(exc))
     if args.fixture:
         doc = json.loads(args.fixture.read_text())
         facts = FixtureFacts([e["episode"] for e in doc.get("episodes", [])], doc.get("verdicts"), doc.get("authors"))
