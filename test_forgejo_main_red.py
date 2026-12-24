@@ -40,7 +40,7 @@ def test_native_completion_uses_shared_github_main_red_contract(tmp_path):
     cfg = config(tmp_path)
     rec, = records(cfg)
     request = json.loads(rec["evidence"])
-    assert request["forge"] == "forgejo" and request["kind"] == "triage"
+    assert (request["forge"], request["kind"]) == ("forgejo", "triage")
     assert request["repo"] == REPO and request["revision"] == SHA
     assert request["facts"]["branch"] == "main"
     assert request["facts"]["failed"] == [{"name": "ci.yml", "type": "ForgejoWorkflowRun",

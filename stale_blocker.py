@@ -8,20 +8,41 @@ import sys
 
 import yaml
 
+from adapter_stderr import stderr_diagnostic
 from chaski_version import add_version_argument
-from pr_lifecycle import REPO_RE
+from pr_lifecycle import REPO_RE, complete_tracker_page, successful_read_span
 from ready_work import EXCLUDED, ITEM_RE, Config, load_config
 
 SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-needed", "gate", "human"}
 LIMIT = 512
 
 
+def _unverified(doc, graph: str, operation: str) -> list[str]:
+    """The envelope fields that do not prove a complete read. Names only, never their values."""
+    if not isinstance(doc, dict):
+        return ["not an object"]
+    want = dict(schema="tracker-result/v1", ok=True, graph=graph, operation=operation, error=None,
+                exit_code=0, mutation_outcome="NOT_APPLICABLE")
+    wrong = [k for k, v in want.items() if k not in doc or type(doc[k]) is not type(v) or doc[k] != v]
+    wrong += [k for k in ("partial", "truncated") if doc.get(k)]
+    if doc.get("phase") not in ("READ", "PREPARE"):
+        wrong.append("phase")
+    if "data" not in doc:
+        wrong.append("data")
+    return wrong
+
+
 def read(cfg: Config, *args: str):
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
+    # A read of a second or more prints one timing line. It says nothing about completeness.
+    if result.stderr.strip() and not successful_read_span(result.stderr, args[0]):
+        raise ValueError(f"unverified {args[0]} read: diagnostics: "
+                         f"{' '.join(stderr_diagnostic(result.stderr, tail=100, head=200).split())}")
     doc = json.loads(result.stdout)
-    if result.stderr.strip() or doc["ok"] is not True or doc["graph"] != cfg.graph:
-        raise ValueError("unverified read")
+    wrong = _unverified(doc, cfg.graph, args[0])
+    if wrong:
+        raise ValueError(f"unverified {args[0]} read: envelope: {', '.join(wrong)}")
     return doc["data"]
 
 
@@ -33,9 +54,7 @@ def item_id(value):
 
 def snapshot(cfg):
     page = read(cfg, "blocked", "--limit", str(LIMIT))
-    rows = page["issues"]
-    if not isinstance(rows, list) or page["has_more"] is not False or page["offset"] or len(rows) != page["total"]:
-        raise ValueError("partial blocked list")
+    rows = complete_tracker_page(page, LIMIT)
     edges = {}
     for row in rows:
         subject, ids = item_id(row["id"]), row["blocked_by"]
@@ -117,6 +136,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         out = records(*snapshot(load_config(args.config)), dt.datetime.now(dt.UTC))
+    except subprocess.CalledProcessError:
+        print("stale-blocker: tracker read failed, check graph and reader credentials", file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"stale-blocker: {type(exc).__name__}: snapshot unavailable", file=sys.stderr)

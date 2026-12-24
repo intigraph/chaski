@@ -57,6 +57,8 @@ from pathlib import Path
 
 import yaml
 
+from forge_providers import provider_for
+
 AEGIS = "http://aegis.gastown.local/ontology/"
 
 # Read-only ownership crosswalk a389be53; unmapped GitHub terms stay explicit
@@ -211,21 +213,57 @@ def load_config(path: Path | str) -> Config:
     return parse_config(doc)
 
 
+def render_reviewers(doc: dict, roster: dict) -> dict:
+    """Render an enabled crew_reviews block from a local crew snapshot."""
+    if (not isinstance(roster, dict) or roster.get("version") != 1
+            or roster.get("scope") != "local" or roster.get("complete") is not True
+            or not isinstance(roster.get("agents"), list)):
+        raise ConfigError("complete local crew registry required")
+    roles = {}
+    for row in roster["agents"]:
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name.lower() in roles:
+            raise ConfigError("invalid or ambiguous crew identity")
+        roles[name.lower()] = (name, row.get("tree_role"))
+    crew = doc.get("crew_reviews") if isinstance(doc, dict) else None
+    if not isinstance(crew, dict) or crew.get("enabled") is not True:
+        raise ConfigError("rendering requires enabled crew reviews")
+    candidates = crew.get("reviewers")
+    _validate_reviewers(candidates)
+    # The routing observation matches registry names exactly.
+    kept = {}
+    for candidate in candidates:
+        name, role = roles.get(candidate.lower(), (candidate, None))
+        if role != "lead":
+            kept[name] = role
+    rendered = dict(crew, reviewers=list(kept), reviewer_roles=kept)
+    parse_config(dict(doc, crew_reviews=rendered))
+    return rendered
+
+
+def _validate_reviewers(reviewers):
+    if (not isinstance(reviewers, list) or not reviewers or len(reviewers) > 64
+            or any(not isinstance(r, str) or not LOGIN.fullmatch(r) for r in reviewers)
+            or len({r.lower() for r in reviewers}) != len(reviewers)):
+        raise ConfigError("crew reviews require an explicitly admitted reviewer pool")
+
+
 def parse_config(doc: dict) -> Config:
     if not isinstance(doc, dict) or doc.get("version") != 1:
         raise ConfigError("config needs version: 1")
     crew = doc.get("crew_reviews") or {}
-    if (not isinstance(crew, dict) or set(crew) - {"enabled", "sdk_sha256", "st_bin", "reviewers"}
+    if (not isinstance(crew, dict) or set(crew) - {"enabled", "sdk_sha256", "st_bin", "reviewers", "reviewer_roles"}
             or type(crew.get("enabled", False)) is not bool):
         raise ConfigError("crew_reviews requires an explicit boolean enabled flag")
     if crew.get("enabled") and not re.fullmatch(r"[0-9a-f]{64}", str(crew.get("sdk_sha256", ""))):
         raise ConfigError("crew reviews require an admitted routing SDK digest")
     if crew.get("enabled"):
         reviewers = crew.get("reviewers")
-        if (not isinstance(reviewers, list) or not reviewers or len(reviewers) > 64
-                or any(not isinstance(r, str) or not LOGIN.fullmatch(r) for r in reviewers)
-                or len(set(reviewers)) != len(reviewers)):
-            raise ConfigError("crew reviews require an explicitly admitted reviewer pool")
+        _validate_reviewers(reviewers)
+        roles = crew.get("reviewer_roles")
+        if (not isinstance(roles, dict) or set(roles) != set(reviewers)
+                or any(role not in ("worker", "administrator") for role in roles.values())):
+            raise ConfigError("crew reviews require a known non-lead tree role for each reviewer")
     if "st_bin" in crew and (not isinstance(crew["st_bin"], str) or not crew["st_bin"]
                              or any(c in crew["st_bin"] for c in ('\0', '\n', '\r'))):
         raise ConfigError("crew review st_bin must name one executable")
@@ -361,15 +399,15 @@ def _repo_config(name: str, d: dict) -> RepoConfig:
 def item_key(kind: str, repo: str, subject: str, revision: str, forge: str = "github") -> str:
     if kind not in KINDS:
         raise ValueError(f"unknown work kind {kind!r}")
-    if forge not in {"github", "forgejo"} or (forge == "forgejo" and kind != "triage"):
+    if not provider_for(forge).supports_work(kind):
         raise ValueError("Forgejo work requests support only default-branch triage")
     return f"{forge}:{kind}:{repo}:{subject}:{revision}"
 
 
 def parse_item(item: str) -> tuple[str, str, str, str]:
     parts = item.split(":")
-    if (len(parts) != 5 or parts[0] not in {"github", "forgejo"} or parts[1] not in KINDS
-            or not REPO.match(parts[2]) or (parts[0] == "forgejo" and parts[1] != "triage")):
+    if (len(parts) != 5 or parts[1] not in KINDS
+            or not REPO.match(parts[2]) or not provider_for(parts[0]).supports_work(parts[1])):
         raise ValueError(f"not a github work item key: {item!r}")
     return parts[1], parts[2], parts[3], parts[4]
 
@@ -786,7 +824,7 @@ def triage_decision(repo_cfg: RepoConfig, sha: str, failed: list[dict], forge: s
         return None
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError("triage needs an exact commit")
-    etype = {"github": "GitHubWorkflowRun", "forgejo": "ForgejoWorkflowRun"}[forge]
+    etype = provider_for(forge).workflow_type
     qualifying = [r for r in failed if r.get("type") == etype
                   and r.get("name") in repo_cfg.required_checks
                   and r.get("conclusion") in {"failure", "timed_out"}]
@@ -1033,10 +1071,9 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
             if flow["state"] == "conflicting":
                 facts = {**_pr_facts(repo, pr, ci, appr), "flow": flow}
                 put("conflict", subject, pr["head"], READY if flow["author_agent"] else WAIT, None, facts)
-            elif flow["state"] == "approved":
-                due = max(pr["head_since"], ci["green_at"], appr["approved_at"]) + repo_cfg.approved_after_s
-                put("merge-stalled", subject, pr["head"], READY if now >= due else WAIT,
-                    None if now >= due else due, {**_pr_facts(repo, pr, ci, appr), "flow": flow})
+            # An approved, green head lands through the PR lifecycle (merge
+            # lane or auto-merge). It is never a lead item, so no
+            # merge-stalled request is emitted; --brief still shows the state.
         if repo_cfg.stale_prs_enabled and flow["state"] == "conflicting":
             continue  # never schedule review/merge work for a known conflict
         # (a) review
@@ -1216,7 +1253,11 @@ def record_for(cfg: Config, d: Decision) -> dict:
     rid = request_id(d.item)
     kind, repo, subject, revision = parse_item(d.item)
     direct = kind in ("outside-contribution", "conflict", "merge-stalled")
-    assignee = d.facts.get("flow", {}).get("author_agent") if kind == "conflict" else cfg.administrator
+    # Only a decision (an outside contribution) names the administrator, and a
+    # conflict names its declared author. Lifecycle work (review, merge, triage,
+    # release jobs) has no person as recipient: its receiver dispatches it.
+    assignee = (d.facts.get("flow", {}).get("author_agent") if kind == "conflict"
+                else cfg.administrator if kind == "outside-contribution" else None)
     request = {"schema": SCHEMA, "request_id": rid, "item": d.item, "kind": kind, "repo": repo,
                "subject": subject, "revision": revision,
                "route": ("crew" if kind == "review" and (cfg.raw.get("crew_reviews") or {}).get("enabled")
@@ -1224,8 +1265,7 @@ def record_for(cfg: Config, d: Decision) -> dict:
                "administrator": cfg.administrator, "facts": d.facts}
     if kind == "conflict":
         request["assignee"] = assignee
-    if d.item.startswith("forgejo:"):
-        request["forge"] = "forgejo"
+    request.update(provider_for(d.item.partition(":")[0]).action_fields)
     rec = {"item": d.item, "verdict": d.verdict, "work_kind": kind, "assignee": assignee,
            "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))}
     if d.verdict == READY:
@@ -1369,14 +1409,22 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--describe", action="store_true")
     mode.add_argument("--changes", action="store_true", help="read one request as JSON on stdin")
     mode.add_argument("--brief", action="store_true", help="read-only observed PR-state summary")
+    mode.add_argument("--render-reviewers", action="store_true",
+                      help="render crew_reviews using local crew JSON on stdin")
     args = ap.parse_args(argv)
     if args.brief_output and not args.brief:
         ap.error("--brief-output requires --brief")
     if args.config:
         print("WARNING: file routing configuration is deprecated", file=sys.stderr)
-        cfg = load_config(args.config)
-    else:
-        cfg = parse_config(json.loads(args.config_json))
+    try:
+        doc = (yaml.safe_load(args.config.read_text()) or {}) if args.config else json.loads(args.config_json)
+        if args.render_reviewers:
+            crew = render_reviewers(doc, json.load(sys.stdin))
+            yaml.safe_dump({"crew_reviews": crew}, sys.stdout)
+            return 0
+        cfg = parse_config(doc)
+    except (ConfigError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        ap.error(str(exc))
     if args.fixture:
         doc = json.loads(args.fixture.read_text())
         facts = FixtureFacts([e["episode"] for e in doc.get("episodes", [])], doc.get("verdicts"), doc.get("authors"))

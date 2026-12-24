@@ -114,10 +114,10 @@ Groups below use dotted paths relative to each record.
 |---|---|---|
 | [github-routing.yaml](../../github_routes.py) | RoutingPolicy administrator sets version, graph (source data), administrator, members, review_predicate, window_days, defaults and repos keyed by repository. | ledger shared with [github_work](../../github_work.py). |
 | defaults and each repos override | Portfolio owner sets enabled_kinds, default_branch, review_after_minutes, required_checks, approval_sources, merge.{enabled,spacing_minutes,lease_minutes}, triage.enabled, stale_prs.{enabled,approved_after_minutes}, release.{jobs,include_prereleases,window_hours}, release_assets.{trigger_check_run,backstop_minutes}. Merge per section before validation. | triage.forgejo_url. |
-| Top-level delivery blocks | Administrator sets crew_reviews.{enabled,reviewers}, release_assets.actor, work_items.{kind,labels,priority,parent}, spawner.kind and recruitment target. | crew_reviews.{sdk_sha256,st_bin}, release_assets.{checker_argv,release_argv,timeout_s}, work_items.{argv_prefix,env,path}, spawner.{argv_prefix,env,timeout_s}. Child identity and grants stay locally bounded. |
+| Top-level delivery blocks | Administrator sets crew_reviews.{enabled,reviewers,reviewer_roles}, release_assets.actor, work_items.{kind,labels,priority,parent}, spawner.kind and recruitment target. | crew_reviews.{sdk_sha256,st_bin}, release_assets.{checker_argv,release_argv,timeout_s}, work_items.{argv_prefix,env,path}, spawner.{argv_prefix,env,timeout_s}. Child identity and grants stay locally bounded. |
 | [PR lifecycle](../../pr_lifecycle.py), including Forgejo variant and main_red | Forge policy owner sets repos, forge, verdict_logins, trusted_associations, trusted_logins, item_prefixes, skip_authors, skip_branch_prefixes, hold_labels, max_prs_per_repo and carry_verdicts_over_base_merges. | gh, git, git_cache, quipu_url, forgejo_url, forgejo_token_env and referenced credential, timeout_s. |
 | [ready_work](../../ready_work.py) and stale_blocker / investigate_alert | Work queue owner sets graph and focus_epics. | sd, quipu or quipu_url, timeout_s. |
-| [PR backstop settings](../../pr_state_backstop.py) | Review owner sets enabled, per_tick, per_hour, stale_days, held_labels, holds.{items,prs}, diff_bound_repos. | Jobs snapshot, lifecycle configs, ledger and locks. |
+| [PR backstop settings](../../pr_state_backstop.py) | Review owner sets enabled, per_tick, per_hour, stale_days, stale_hours, held_labels, holds.{items,prs,labels}, diff_bound_repos. | Jobs snapshot, lifecycle configs, ledger and locks. |
 | [Stale work producer settings](../../stale_deadlines.py) | Review owner sets enabled and held_labels. | consumer and facts argv, state path, timeout_s and GitHub lifecycle config. |
 | [Activity / notify](../../github_notify.py) and [watch](../../github_watch.py) YAML | Notification owner sets version, graph, repos, crew, bots, kinds, max_age_minutes, issue_inbox.{administrator,delivery}, ntfy.priority, watch.{item,job}. | ledger, first_line.argv, ntfy.{url,topic,token_file,timeout_s}. Treat topic as a private delivery address. |
 | [Merge notice](../../github_merge_notice.py) YAML | Display owner sets version, enabled, graph, repos, max_age_minutes, window_minutes, timezone, quiet_start, quiet_end, device.{name,denylist}, display.{duration,position,title,titleColor,titleSize,messageColor,messageSize,backgroundColor}. | ledger, sentinel kill switch, first_line.argv, device.{host,port,timeout_s}. |
@@ -142,12 +142,13 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | once | --emitters --label --state (emitter database) --quipu --metrics --write-interval and a sibling .lock. |
 | external_event | --emitters --label --state (emitter database). Event JSON comes from stdin. |
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
-| github_routes | --config --config-json --quipu --quipu-timeout (seconds, default 5, greater than 0 and below 15) --operation (X-Quipu-Operation label) --fixture (episode JSON) --describe --changes --brief --brief-output |
+| github_routes | --config --config-json --quipu --quipu-timeout (seconds, default 5, greater than 0 and below 15) --operation (X-Quipu-Operation label) --fixture (episode JSON) --describe --changes --brief --brief-output --render-reviewers (render crew_reviews from a complete local crew registry JSON on stdin; leads are excluded and an empty pool is refused) |
 | github_watch | --config --quipu --fixture (episode JSON) --describe --changes |
 | github_notify | --config --quipu --fixture (episode JSON) --describe --changes deliver/digest/status --send |
 | github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |
 | github_work | --config deliver or lane status --repo --json or lane release --request --outcome |
 | pr_lifecycle / main_red | --config --fixture (PR or head rows respectively) |
+| merge_webhook | --forge (github or forgejo), --config (lifecycle configuration) and --secret-file (path to the webhook secret) are required. Read the raw request body from stdin. See the [webhook setup](../pr-lifecycle.md#provision-the-optional-merge-webhook-command) for signature headers and inbox requirements. |
 | ready_work | --config --fixture (ready rows) --emitter |
 | stale_blocker | --config --emitter |
 | stale_work | --config --state |

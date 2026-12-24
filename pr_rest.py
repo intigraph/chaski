@@ -9,6 +9,8 @@ import json
 import subprocess
 import sys
 
+from forge_providers import provider_for
+
 
 class Deferred(Exception):
     """The next observation must try again. This is not a review verdict."""
@@ -46,7 +48,7 @@ class TickBudget:
         return self._read(path)
 
     def requires_review(self, action):
-        if action.get("forge", "github") != "github":
+        if not provider_for(action.get("forge", "github")).requires_workflow_proof:
             return False
         key = (action["repo"], action["pr"], action["head"])
         if key not in self.reviews:

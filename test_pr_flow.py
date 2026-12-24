@@ -1,9 +1,11 @@
 """PR-flow deadlines share the existing rules and queue named crew work."""
 import copy
+import io
 import json
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 import github_routes as gr
 import github_work as gw
@@ -14,7 +16,8 @@ SHA = 'f' * 64
 
 
 def cfg(tmp_path, crew=False):
-    doc = cfg_doc(tmp_path, crew_reviews={'enabled': crew, 'sdk_sha256': SHA, 'reviewers': ['reviewer']})
+    doc = cfg_doc(tmp_path, crew_reviews={'enabled': crew, 'sdk_sha256': SHA, 'reviewers': ['reviewer'],
+                                         'reviewer_roles': {'reviewer': 'worker'}})
     doc['repos'][REPO].update(review_after_minutes=120,
                              stale_prs={'enabled': True, 'approved_after_minutes': 120})
     return gr.parse_config(doc)
@@ -34,16 +37,19 @@ def test_green_review_and_approved_deadlines_are_two_hours(tmp_path):
     assert review.verdict == gr.WAIT and review.next_check == start + 7200
     snap = snapshot(episodes, [verdict('reviewer')])
     approved = ts('2026-10-27T18:55:00Z')
-    item = gr.item_key('merge-stalled', REPO, 'pr/177', HEAD)
-    before = gr.evaluate_repo(config, config.repos[REPO], snap, [], approved + 7199)[item]
-    assert before.verdict == gr.WAIT and before.next_check == approved + 7200
-    after = gr.evaluate_repo(config, config.repos[REPO], snap, [], approved + 7200)[item]
-    assert after.verdict == gr.READY and after.next_check is None
+    for at in (approved + 7199, approved + 7200, approved + 86400):
+        decisions = gr.evaluate_repo(config, config.repos[REPO], snap, [], at)
+        # A long-approved head stays lifecycle merge work; it never becomes a lead item.
+        assert {d.kind for d in decisions.values()} == {'merge'}
+        merge = next(iter(decisions.values()))
+        assert merge.verdict == gr.READY
+        record = gr.record_for(config, merge)
+        assert record['assignee'] is None and json.loads(record['evidence'])['route'] == 'spawn'
     summary = gr.flow_summary(config, {REPO: snap}, approved + 7200)
     measured = summary['records'][0]
+    assert measured['state'] == 'approved'
     assert measured['first_review_at'] == gr.iso(approved)
     assert measured['observed_head_to_first_review_seconds'] >= 0
-    assert gr.record_for(config, after)['event_id'] == gr.record_for(config, after)['event_id']
 
 
 def test_closed_or_changed_head_retires_approved_deadline(tmp_path):
@@ -171,19 +177,30 @@ def test_named_crew_handoff_has_no_ephemeral_reporting_instruction(tmp_path):
         gw.parse_request({**event, 'evidence': json.dumps(bad)}, config)
 
 
+def legacy_stalled(config, now):
+    """A merge-stalled request an older adapter left pending in the outbox."""
+    snap = snapshot([ep(n) for n in BASE], [verdict('reviewer')])
+    merge = next(d for d in gr.evaluate_repo(config, config.repos[REPO], snap, [], now).values()
+                 if d.kind == 'merge')
+    item = gr.item_key('merge-stalled', REPO, 'pr/177', HEAD)
+    facts = {k: v for k, v in merge.facts.items() if k != 'lane'}
+    return gr.record_for(config, gr.Decision(item, 'merge-stalled', gr.READY, None, {**facts, 'flow': {}}))
+
+
 @pytest.mark.parametrize('kind', ['conflict', 'merge-stalled'])
 def test_pending_stale_request_after_disable_has_no_effect(tmp_path, kind):
     config = cfg(tmp_path)
     episodes = [ep(n) for n in BASE]
+    now = ts('2026-10-27T22:00:00Z')
     if kind == 'conflict':
         episodes.append(variant('pull_request.opened', 'disable-conflict', props={
             'githubMergeable': False, 'githubMergeableState': 'dirty',
             'occurredAt': '2026-10-27T19:00:00Z'}))
-    now = ts('2026-10-27T22:00:00Z')
-    snap = snapshot(episodes, [verdict('reviewer')])
-    decisions = gr.evaluate_repo(config, config.repos[REPO], snap, [], now)
-    decision = next(d for d in decisions.values() if d.kind == kind)
-    event = gr.record_for(config, decision)
+        snap = snapshot(episodes, [verdict('reviewer')])
+        decisions = gr.evaluate_repo(config, config.repos[REPO], snap, [], now)
+        event = gr.record_for(config, next(d for d in decisions.values() if d.kind == kind))
+    else:
+        event = legacy_stalled(config, now)
     doc = cfg_doc(tmp_path)
     disabled = gr.parse_config(doc)
     ledger = gw.Ledger(disabled.ledger)
@@ -218,7 +235,7 @@ def test_enabled_kinds_rejects_invalid_allowlist(tmp_path, kinds):
         gr.parse_config(doc)
 
 
-def test_first_lane_excludes_review_and_merge_but_keeps_stalled(tmp_path):
+def test_first_lane_excludes_review_merge_and_lead_stalled_items(tmp_path):
     doc = cfg_doc(tmp_path)
     doc['defaults'] = {'enabled_kinds': ['conflict', 'merge-stalled']}
     doc['repos'][REPO]['stale_prs'] = {'enabled': True}
@@ -226,9 +243,8 @@ def test_first_lane_excludes_review_and_merge_but_keeps_stalled(tmp_path):
     episodes = [ep(n) for n in BASE]
     now = ts(GREEN_AT) + 20000
     assert events_for(config, episodes, now) == {}
-    events = events_for(config, episodes, now, [verdict('reviewer')], {PR177: 'author'})
-    assert set(events) == {'merge-stalled'}
-    assert gw.parse_request(events['merge-stalled'], config)['route'] == 'administrator'
+    # An approved, green head is landing work for the PR lifecycle, not a lead item.
+    assert events_for(config, episodes, now, [verdict('reviewer')], {PR177: 'author'}) == {}
     doc['repos'][REPO]['enabled_kinds'] = []
     disabled = gr.parse_config(doc)
     assert events_for(disabled, episodes, now, [verdict('reviewer')], {PR177: 'author'}) == {}
@@ -267,3 +283,95 @@ def test_review_only_candidate_respects_two_hour_deadline(tmp_path):
     after = adapter.evaluate(adapter.discover(now + 7200), now + 7200)['records']
     assert len(after) == 1 and after[0]['work_kind'] == 'review'
     assert after[0]['verdict'] == gr.READY
+
+
+def test_render_reviewers_uses_tree_role(tmp_path):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Other'])
+    doc = cfg_doc(tmp_path, crew_reviews=crew)
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='peer', tree_role='lead', role='worker,reviewer'),
+        dict(name='Other', tree_role='worker')])
+    assert gr.render_reviewers(doc, roster) == dict(
+        crew, reviewers=['Other'], reviewer_roles={'Other': 'worker'})
+    with pytest.raises(gr.ConfigError, match='registry'):
+        gr.render_reviewers(doc, dict(roster, complete=False))
+    with pytest.raises(gr.ConfigError, match='non-lead'):
+        gr.render_reviewers(doc, dict(roster, agents=roster['agents'][:1]))
+    crew['reviewers'] = ['Peer']
+    with pytest.raises(gr.ConfigError, match='pool'):
+        gr.render_reviewers(doc, roster)
+
+
+def test_rendered_worker_matches_routing_observation(tmp_path):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Reviewer'])
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='peer', tree_role='lead'), dict(name='reviewer', tree_role='worker')])
+    rendered = gr.render_reviewers(cfg_doc(tmp_path, crew_reviews=crew), roster)
+    assert rendered['reviewer_roles'] == {'reviewer': 'worker'}
+    now = ts(GREEN_AT)
+    assert gw.review_recipient(profile(now), 'author', SHA, now, SHA, rendered['reviewers']) == 'reviewer'
+
+
+@pytest.mark.parametrize('roles', [None, {}, {'peer': 'lead'}, {'peer': 'unknown'}])
+def test_enabled_reviewers_require_non_lead_roles(tmp_path, roles):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['peer'], reviewer_roles=roles)
+    with pytest.raises(gr.ConfigError, match='non-lead'):
+        gr.parse_config(cfg_doc(tmp_path, crew_reviews=crew))
+
+
+@pytest.mark.parametrize('source', ['--config', '--config-json'])
+def test_render_reviewers_cli(tmp_path, monkeypatch, capsys, source):
+    crew = dict(enabled=True, sdk_sha256=SHA, reviewers=['Peer', 'Other'])
+    doc = cfg_doc(tmp_path, crew_reviews=crew)
+    roster = dict(version=1, scope='local', complete=True, agents=[
+        dict(name='Peer', tree_role='lead'), dict(name='Other', tree_role='worker')])
+    monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(roster)))
+    if source == '--config':
+        path = tmp_path / 'candidate.yaml'
+        path.write_text(yaml.safe_dump(doc))
+        value = str(path)
+    else:
+        value = json.dumps(doc)
+    assert gr.main([source, value, '--render-reviewers']) == 0
+    output = capsys.readouterr()
+    assert ('deprecated' in output.err) == (source == '--config')
+    assert yaml.safe_load(output.out) == {'crew_reviews': dict(
+        crew, reviewers=['Other'], reviewer_roles={'Other': 'worker'})}
+
+
+def test_legacy_stalled_request_is_received_without_a_lead_item_or_spawn(tmp_path):
+    config = cfg(tmp_path)
+    now = ts('2026-10-27T22:00:00Z')
+    event = legacy_stalled(config, now)
+    assert event['assignee'] is None
+    ledger = gw.Ledger(config.ledger)
+    try:
+        items, spawner = gw.make_ports(config)
+        for _ in range(2):
+            code, message = gw.deliver(event, config, ledger, items, spawner, now)
+            assert code == 0 and 'PR lifecycle' in message
+        assert ledger.get(event['event_id']) is None
+        assert lines(tmp_path / 'items.jsonl') == []
+        assert lines(tmp_path / 'spawns.jsonl') == []
+    finally:
+        ledger.close()
+
+
+def test_only_decisions_and_declared_authors_name_a_person(tmp_path):
+    """Lifecycle work carries no person as event recipient; decisions keep the administrator."""
+    config = cfg(tmp_path)
+    now = ts('2026-10-27T22:00:00Z')
+    seen = {}
+    for words, extra in [([], []), ([verdict('reviewer')], []), ([verdict('reviewer')], [
+            variant('pull_request.opened', 'route-conflict', props={
+                'githubMergeable': False, 'githubMergeableState': 'dirty',
+                'occurredAt': '2026-10-27T19:00:00Z'})])]:
+        snap = snapshot([ep(n) for n in BASE] + extra, words)
+        for d in gr.evaluate_repo(config, config.repos[REPO], snap, [], now).values():
+            seen[d.kind] = gr.record_for(config, d)['assignee']
+    assert seen == {'review': None, 'merge': None, 'conflict': 'author'}
+    outside = gr.Decision(gr.item_key('outside-contribution', REPO, 'pr/177', HEAD), 'outside-contribution',
+                          gr.READY, None, {'head_sha': HEAD, 'outside': True})
+    record = gr.record_for(config, outside)
+    assert record['assignee'] == config.administrator
+    assert json.loads(record['evidence'])['route'] == 'administrator'

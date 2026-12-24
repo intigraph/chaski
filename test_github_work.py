@@ -222,7 +222,8 @@ if a[0] == "create":
     print(sid)
 elif a[0] == "list":
     label = a[a.index("-l") + 1]
-    print(json.dumps({{"issues": [s for s in seeds if label in s["labels"]]}}))
+    issues = [s for s in seeds if label in s["labels"]]
+    print(json.dumps(dict(issues=issues, total=len(issues), limit=0, offset=0, has_more=False)))
 """)
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     return script, store

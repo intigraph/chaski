@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import functools
 import hashlib
 import json
@@ -85,6 +86,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
+
+from forge_providers import provider_for
 
 from chaski_version import add_version_argument
 
@@ -145,6 +148,13 @@ class Config:
     graph: str | None = None
     sd: tuple[str, ...] = ("sd",)
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
+
+    @property
+    def provider(self):
+        try:
+            return provider_for(self.forge)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
 
     def __post_init__(self):
         prefixes = "|".join(re.escape(p) for p in self.item_prefixes)
@@ -213,10 +223,12 @@ def load_config(path: Path | str) -> Config:
     if quipu is not None and not (isinstance(quipu, str) and URL_RE.fullmatch(quipu)):
         raise ConfigError("quipu_url must be an http(s) URL")
     forge = doc.get("forge", "github")
-    if forge not in ("github", "forgejo"):
-        raise ConfigError("forge must be github or forgejo")
+    try:
+        provider = provider_for(forge)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     forgejo_url = doc.get("forgejo_url")
-    if forge == "forgejo":
+    if provider.requires_origin:
         if not isinstance(forgejo_url, str):
             raise ConfigError("forgejo_url must be an http(s) origin without credentials")
         parsed = urllib.parse.urlsplit(forgejo_url or "")
@@ -321,7 +333,7 @@ def _read_publication(directory, name):
 
 def _publication(cfg, repo, number, branch, head):
     """Return ordered items from the controller's final record for this exact publication."""
-    if not cfg.publication_dir or cfg.forge != "github":
+    if not cfg.publication_dir or not cfg.provider.supports_publications:
         return None
     name = branch.removeprefix("wt/")
     if not branch.startswith("wt/") or not _JOB.fullmatch(name):
@@ -365,7 +377,7 @@ def _publication(cfg, repo, number, branch, head):
 def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
     """Explicit references win. A job branch only selects a private receipt."""
     item = explicit_item(cfg, pr)
-    if item or not cfg.publication_dir or cfg.forge != "github":
+    if item or not cfg.publication_dir or not cfg.provider.supports_publications:
         return item
     repo, number = pr.get("repo"), pr.get("number")
     head, branch = pr.get("head_ref_oid"), pr.get("head_ref")
@@ -398,7 +410,7 @@ RELEASE_FILES = frozenset({
 def release_candidate(cfg: Config, pr: dict) -> bool:
     """Permit a detail read only. The listed branch cannot prove the diff."""
     branch = pr.get("head_ref") or ""
-    return (cfg.forge == "github" and pr.get("author_is_bot") is True
+    return (cfg.provider.supports_release_bot and pr.get("author_is_bot") is True
             and pr.get("author") in {"github-actions", "github-actions[bot]", "app/github-actions"}
             and pr.get("cross_repository") is False
             and not pr.get("draft") and pr["author"] not in cfg.skip_authors
@@ -487,7 +499,7 @@ def comment_verdict(cfg: Config, comment: dict) -> tuple[str, str] | None:
         return None
     word = "approve" if match[1].upper() == "APPROVE" else "changes"
     if login in cfg.verdict_logins or (
-            cfg.forge == "github" and word == "changes" and login in cfg.trusted_logins):
+            cfg.provider.trusts_change_comments and word == "changes" and login in cfg.trusted_logins):
         return word, match[2].lower()
     return None
 
@@ -557,7 +569,7 @@ def churn_counts(cfg: Config, pr: dict) -> tuple[int, int] | None:
     """Distinct visible entries give a lower bound even on a truncated GitHub thread."""
     if pr.get("repo") not in cfg.repo_lanes or pr.get("draft"):
         return None
-    if cfg.forge != "github" and not (pr.get("reviews_complete") and pr.get("comments_complete")):
+    if cfg.provider.requires_complete_thread and not (pr.get("reviews_complete") and pr.get("comments_complete")):
         return None
 
     def distinct(rows):
@@ -612,7 +624,7 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
     elif triage and verdicts is not None and not held(cfg, pr):
         out.append(("task", "unbound-triage"))
     elif (pr.get("review_mode") == "none"
-          and (cfg.forge != "github" or pr.get("workflow_change") is False)):
+          and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False)):
         # No review needed: hand pending CI to GitHub without recruiting an agent.
         # Unknown verdicts may hide a veto and still wait.
         if verdicts is not None:
@@ -621,9 +633,7 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
         out.append(("review", "new-head-unreviewed"))
     elif verdicts and verdicts[-1] == "approve":
         out.append(("auto-merge", "review-satisfied"))
-    if cfg.forge == "forgejo":
-        out = forgejo_landing(cfg, pr, verdicts, checks, out)
-    return out
+    return cfg.provider.landing(cfg, pr, verdicts, checks, out, forgejo_landing)
 
 
 def forgejo_landing(cfg: Config, pr: dict, verdicts: list[str] | None, checks: str,
@@ -727,7 +737,7 @@ class DraftJobs:
 def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime, *, lookup=None) -> list[dict]:
     """Keep inventory observations separate from the projected action stream."""
     rows = []
-    if cfg.forge != "github":
+    if not cfg.provider.supports_publications:
         return rows
     for pr in inventory:
         if (pr.get("state", "OPEN") not in ("OPEN", "open") or pr.get("merged")
@@ -773,7 +783,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
                     and not skipped(cfg, {**pr, "draft": False})):
                 actions = [("task", "stale-draft")]
         for job, reason in actions:
-            identity = pr["repo"] if cfg.forge == "github" else f"{cfg.forge}:{pr['repo']}"
+            identity = cfg.provider.identity(pr["repo"])
             # Marking ready can expose a CI fix task at the very same head.
             kind = reason if reason in ("stale-draft", "unbound-triage") else job
             # Intervention belongs to the PR, even after a push or another verdict.
@@ -801,8 +811,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
                               changes_requested=verdicts is None or bool(verdicts and verdicts[-1] == "changes"),
                               task="Diagnose the repeated reviews or comments and coordinate correction. "
                                    "Respect holds and vetoes. Do not request another review or merge.")
-            if cfg.forge == "forgejo":
-                action["forge"] = "forgejo"
+            action.update(cfg.provider.action_fields)
             out.append({"item": f"{identity}#{pr['number']}{scope}:{kind}", "verdict": "READY",
                         "event_id": eid, "work_kind": job, "evidence": reason, "action": action})
     return out + attention
@@ -1293,7 +1302,7 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
             if p.get("state") != "open" or p.get("merged") is not False:
                 continue
             labels = _rest_labels(p)
-            normalized = {"repo": repo, "number": number, "head": head,
+            normalized = {"forge": cfg.forge, "repo": repo, "number": number, "head": head,
                           "head_ref_oid": head, "head_ref": p["head"]["ref"],
                           "draft": p.get("draft", False), "title": p.get("title") or "",
                           "body": p.get("body") or "", "author": p["user"]["login"],
@@ -1334,6 +1343,8 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
             if (final["head"]["sha"] != head or final.get("state") != "open"
                     or final.get("merged") is not False or final.get("draft", False) != normalized["draft"]):
                 continue
+            if final.get("updated_at") == p.get("updated_at"):
+                normalized["updated_at"] = p.get("updated_at")
             if _rest_labels(final) != labels:
                 normalized["labels_complete"] = False
             out.append(normalized)
@@ -1341,10 +1352,10 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
 
 
 def _merge_get(cfg: Config, path: str):
-    if cfg.forge == "forgejo":
-        if not os.environ.get(cfg.forgejo_token_env, "").strip():
-            raise RuntimeError("merge observation requires Forgejo authentication")
-        return _forgejo_get(cfg, path)
+    return cfg.provider.merge_read(cfg, path, _github_merge_get, _forgejo_get)
+
+
+def _github_merge_get(cfg: Config, path: str):
     result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
                             capture_output=True, timeout=cfg.timeout_s, check=False)
     if result.returncode or len(result.stdout) > 4_000_000:
@@ -1376,7 +1387,7 @@ def _sync_dir(directory: Path):
 
 def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime):
     root = f"repos/{repo}/pulls"
-    sort = "sort=updated&direction=desc&per_page=50" if cfg.forge == "github" else "sort=recentupdate&limit=50"
+    sort = cfg.provider.closed_sort
     previous = None
     details = 0
     seen = set()
@@ -1431,9 +1442,11 @@ def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetim
 def observe_merges(cfg: Config, now: dt.datetime):
     """Commit each repository watermark only after a complete scan and durable delivery."""
     inbox = Path(cfg.merge_inbox)
+    # Never publish into an inbox bound to a different forge or graph.
+    check_merge_route(cfg, required=False)
     fresh = {}
     for repo in cfg.repos:
-        source = [cfg.forge, cfg.forgejo_url if cfg.forge == "forgejo" else "github.com", cfg.graph, repo]
+        source = [cfg.forge, cfg.provider.cursor_host(cfg), cfg.graph, repo]
         key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
         cursor = inbox / f".{key}.cursor"
         try:
@@ -1486,7 +1499,7 @@ def merge_targets(cfg: Config, event: dict):
     author, branch = pr["user"], pr["head"]["ref"]
     if skipped(cfg, {"author": author["login"], "head_ref": branch,
                      "author_is_bot": author.get("type", "").lower() == "bot",
-                     "author_association": pr.get("author_association") if cfg.forge == "github" else None}):
+                     "author_association": cfg.provider.association(pr)}):
         return
     labels = _rest_labels(pr)
     if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
@@ -1505,19 +1518,29 @@ def merge_targets(cfg: Config, event: dict):
 
 # Slow push reads emit one client span directly to stderr, outside the result envelope.
 _READ_SPAN = re.compile(
-    rb"sd read-stream: phase_span side=client category=(show|list) "
+    rb"sd read-stream: phase_span side=client category=(show|list|blocked) "
     rb"connect_ms=\d+ connect_to_reply_ms=\d+ observed_ms=\d+ failed=false\n?"
 )
+
+
+def successful_read_span(stderr, operation):
+    span = _READ_SPAN.fullmatch(stderr) if isinstance(stderr, bytes) else None
+    return bool(span and span[1] == operation.encode())
+
+
+class TrackerReadError(RuntimeError):
+    """Safe to display without forwarding tracker output or credentials."""
 
 
 def tracker(cfg: Config, *args):
     command = [*cfg.sd, "--quipu", cfg.quipu_url, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(command, capture_output=True, timeout=cfg.timeout_s, check=False)
     if result.returncode:
+        if args[0] in ("show", "list", "search"):
+            raise TrackerReadError(f"tracker {args[0]} failed, check reader credentials and query support")
         raise RuntimeError(f"tracker {args[0]} failed")
     if result.stderr.strip():
-        span = _READ_SPAN.fullmatch(result.stderr) if isinstance(result.stderr, bytes) else None
-        if not span or span[1] != args[0].encode():
+        if not successful_read_span(result.stderr, args[0]):
             raise RuntimeError(f"tracker {args[0]} returned diagnostics")
     doc = json.loads(result.stdout)
     op = " ".join(args[:2]) if args[0] == "comments" else args[0]
@@ -1554,12 +1577,16 @@ def _count(value):
     return value
 
 
-def _complete_page(page, limit, *, reject_full=False):
+def complete_tracker_page(page, limit, *, reject_full=False):
+    """Verify a complete sd page. A requested limit of zero means unlimited."""
     rows = page["issues"]
     if (not isinstance(rows, list) or page["has_more"] is not False or _count(page["offset"]) != 0
-            or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or len(rows) > limit
-            or (reject_full and len(rows) == limit)
-            or page.get("partial") or page.get("truncated") or len({r["id"] for r in rows}) != len(rows)):
+            or _count(page["limit"]) != limit or _count(page["total"]) != len(rows) or (limit and len(rows) > limit)
+            or (reject_full and len(rows) == limit) or page.get("error") is not None
+            or page.get("ok", True) is not True
+            or page.get("partial") or page.get("truncated")
+            or any(r.get("partial") or r.get("truncated") for r in rows if isinstance(r, dict))
+            or len({r["id"] for r in rows}) != len(rows)):
         raise ValueError("incomplete tracker page")
     return rows
 
@@ -1589,7 +1616,7 @@ def _clear_relations(cfg, row):
 
     # Check reverse-edge coverage against the exact target, including closed dependents.
     page = tracker(cfg, "list", "--id", item, "--deferred", "--limit", "1")
-    target = _single_issue(_complete_page(page, 1), item)
+    target = _single_issue(complete_tracker_page(page, 1), item)
     if (_count(target["dependent_count"]) != len(dependents)
             or _count(target["revision"]) != _count(row["revision"])
             or target["status"] != row["status"]):
@@ -1599,7 +1626,7 @@ def _clear_relations(cfg, row):
     prefix = item + "."
     page = tracker(cfg, "search", item, "--full", "--deferred", "--limit", "100")
     _count(page["hidden_closed_count"])
-    for child in _complete_page(page, 100, reject_full=True):
+    for child in complete_tracker_page(page, 100, reject_full=True):
         if not _active(child) or (child["parent"] is not None and not isinstance(child["parent"], str)):
             raise ValueError("invalid active issue")
         if child["parent"] == item or child["id"].startswith(prefix):
@@ -1607,7 +1634,27 @@ def _clear_relations(cfg, row):
     return True
 
 
-def merge_action(cfg: Config, item: str, evidence: str):
+def _external_pr(cfg: Config, ref):
+    if ref is None:
+        return None
+    if not isinstance(ref, str):
+        raise ValueError("unreadable external reference")
+    try:
+        url = urllib.parse.urlsplit(ref.strip())
+    except ValueError:
+        return None
+    if url.scheme not in ("http", "https"):
+        return None
+    for forge, host, route in cfg.provider.references(cfg):
+        if url.netloc.lower() != host:
+            continue
+        match = re.fullmatch(rf"/({REPO_RE.pattern})/{route}/([1-9][0-9]*)/?", url.path)
+        if match:
+            return forge, match[1], int(match[2])
+    return None
+
+
+def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
         return None
@@ -1629,6 +1676,12 @@ def merge_action(cfg: Config, item: str, evidence: str):
         return None
     if not _clear_relations(cfg, row):
         return None
+    current = _external_pr(cfg, row.get("external_ref"))
+    if current:
+        forge, repo, number = current
+        if (forge, repo.lower(), number) != (cfg.forge, merged[0].lower(), merged[1]):
+            return ("comments", "add", item,
+                    f"{evidence}. Left open because the item now points to {forge} {repo}#{number}.")
     proof = [row[key] for key in ("description", "notes", "acceptance_criteria")]
     if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
@@ -1643,22 +1696,75 @@ def _reserve_receipt(path: Path, item: str, evidence: str):
     _sync_dir(path.parent)
 
 
-def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, observed=None):
+def check_merge_route(cfg: Config, *, required: bool):
+    """Bind provisioned inboxes to one forge and tracker graph."""
+    route = Path(cfg.merge_inbox) / ".merge-route"
+    if route.is_symlink():
+        raise ValueError("invalid merge route")
+    try:
+        binding = route.read_text()
+    except FileNotFoundError:
+        if required:
+            raise
+        return  # Existing manually supplied inboxes have no route file.
+    if binding != f"{cfg.forge}\n{cfg.graph}\n":
+        raise ValueError("merge route mismatch")
+
+
+def _matching_receipt(path, item, evidence):
+    """Only absence or an exact, private receipt is a known state."""
+    expected = f"{item} {evidence}\n".encode()
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe merge receipt")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if stream.read(len(expected) + 1) != expected:
+            raise ValueError("mismatched merge receipt")
+    return True
+
+
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: tuple[str, int], observed=None):
+    targets = list(targets)
+    if not targets:
+        return
     remaining = []
     for item, key, evidence in targets:
         done = receipts / key
-        if done.exists():
-            continue
-        if done.with_suffix(".pending").exists():
+        try:
+            done.with_suffix(".pending").lstat()
+        except FileNotFoundError:
+            pass
+        else:
             raise RuntimeError("merge receipt requires reconciliation")
-        remaining.append((item, done, evidence))
-    if not remaining:
-        return
+        if not _matching_receipt(done, item, evidence):
+            remaining.append((item, done, evidence))
 
-    # Reserve once per merge, even across crashes or edited PR bodies.
-    _reserve_receipt(receipts / f"{read_key}.read", " ".join(row[0] for row in remaining), remaining[0][2])
+    reservation = receipts / f"{read_key}.read"
+    items = " ".join(row[0] for row in targets)
+    evidence = targets[0][2]
+    if cfg.provider.batch_reservation:
+        # Legacy reservations bind the entire ordered batch, including completed
+        # siblings. A separate exclusive claim survives crashes and failed reads.
+        if not _matching_receipt(reservation, items, evidence):
+            if len(remaining) != len(targets):
+                raise ValueError("missing merge reservation")
+            _reserve_receipt(reservation, items, evidence)
+        if not remaining:
+            return
+        _reserve_receipt(reservation.with_suffix(".started"), items, evidence)
+    else:
+        if not remaining:
+            return
+        _reserve_receipt(reservation, items, evidence)
     # Finish every bounded lookup before writing anything.
-    actions = [(done, item, evidence, merge_action(cfg, item, evidence)) for item, done, evidence in remaining]
+    actions = [(done, item, evidence, merge_action(cfg, item, evidence, merged))
+               for item, done, evidence in remaining]
     for done, item, evidence, action in actions:
         pending = done.with_suffix(".pending")
         _reserve_receipt(pending, item, evidence)
@@ -1683,11 +1789,13 @@ def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, observed
 def drain_merges(cfg: Config, *, fresh=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
+    deliveries = sorted(inbox.glob("*.json"))
+    check_merge_route(cfg, required=any(p.name.startswith("webhook-") for p in deliveries))
     receipts = inbox / "receipts"
     receipts.mkdir(mode=0o700, exist_ok=True)
     _sync_dir(inbox)
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
-    for path in sorted(inbox.glob("*.json")):
+    for path in deliveries:
         try:
             payload = path.read_bytes()
             event = json.loads(payload)
@@ -1702,10 +1810,12 @@ def drain_merges(cfg: Config, *, fresh=None):
                                     f"{cfg.forge}:merged")
                 is_new = fresh and fresh.get(path) == hashlib.sha256(payload).digest()
                 observed = pr.get("merged_at") if is_new else None
-                apply_merge(cfg, receipts, read_key, targets, observed=observed)
+                apply_merge(cfg, receipts, read_key, targets,
+                            merged=(event["repository"]["full_name"], pr["number"]), observed=observed)
             path.unlink()
         except errors as exc:
-            print(f"pr-lifecycle: unresolved merge delivery {path.name}: {type(exc).__name__}", file=sys.stderr)
+            detail = str(exc) if isinstance(exc, TrackerReadError) else type(exc).__name__
+            print(f"pr-lifecycle: unresolved merge delivery {path.name}: {detail}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1722,14 +1832,10 @@ def main(argv: list[str] | None = None) -> int:
             drain_merges(cfg, fresh=fresh)
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
-        elif cfg.forge == "forgejo":
-            prs = forgejo_prs(cfg)
         else:
-            inventory = list_open(cfg)
-            prs = add_details(cfg, inventory)
+            inventory, prs = cfg.provider.inventory(cfg, list_open, add_details, forgejo_prs)
         prs = add_review_modes(cfg, prs)
-        if cfg.forge == "github":
-            prs = add_merge_proofs(cfg, prs)
+        prs = cfg.provider.merge_proofs(cfg, prs, add_merge_proofs)
         out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
