@@ -420,6 +420,7 @@ def test_a_large_wal_is_given_back_after_a_step(tmp_path, monkeypatch):
     filler, wal = connect(f.path), Path(f"{f.path}-wal")
     ac.begin(filler, G, SOURCE)
     assert wal.stat().st_size > 0                # a small one stays
+    monkeypatch.setattr(ac, "CHECKPOINT_BYTES", 0)
     monkeypatch.setattr(ac, "WAL_BYTES", 0)
     ac.fill(filler, many(1, 3000), 0, 1, SOURCE)
     assert wal.stat().st_size == 0
@@ -489,6 +490,9 @@ def test_the_time_of_the_lock_with_its_commit_sets_the_next_step(monkeypatch, be
 
         def __iter__(self):
             return iter(())  # no file, so there is no WAL
+
+        def fetchone(self):
+            return [1000]
     monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(ac.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(ac, "STEP_SECONDS", 0.5)
@@ -517,3 +521,42 @@ def test_a_step_takes_no_more_rows_than_its_size(tmp_path, monkeypatch):
     while not ac.clear(f.conn):
         pass
     assert len(pauses) == 3
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_automatic_checkpoint_is_off_only_during_a_step(tmp_path, fails):
+    conn = connect(tmp_path / "x.db")
+    value = lambda: conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]  # noqa: E731
+    conn.execute("PRAGMA wal_autocheckpoint=77")
+    seen = []
+    try:
+        with ac._Step(conn):
+            seen.append(value())
+            if fails:
+                raise KeyError
+    except KeyError:
+        pass
+    assert (seen, value()) == ([0], 77)
+
+
+def test_the_wal_is_copied_without_the_lock_before_it_is_made_short(tmp_path, monkeypatch, caplog):
+    f = Follower(tmp_path / "emitter.db", 1)
+    f.conn.execute("PRAGMA journal_mode=WAL")
+    filler, path = connect(f.path), Path(f.path)
+    ac.begin(filler, G, SOURCE)
+    statements = []
+    filler.set_trace_callback(statements.append)
+    before = path.stat().st_size
+    ac.fill(filler, many(1, 3000), 0, 1, SOURCE)
+    assert path.stat().st_size == before and not [s for s in statements if "checkpoint(" in s]
+    monkeypatch.setattr(ac, "CHECKPOINT_BYTES", 0)
+    ac.drain(filler)
+    assert path.stat().st_size > before          # copied, but the WAL file keeps its size
+    assert Path(f"{f.path}-wal").stat().st_size > 0
+    monkeypatch.setattr(ac, "WAL_BYTES", 0)
+    caplog.set_level("INFO", "chaski.activity_copy")
+    statements.clear()
+    ac.clear(filler)
+    order = [s for s in statements if s == "COMMIT" or "checkpoint(" in s]
+    assert order[:3] == ["COMMIT", "PRAGMA wal_checkpoint(PASSIVE)", "PRAGMA wal_checkpoint(TRUNCATE)"]
+    assert "with the write lock" in caplog.text

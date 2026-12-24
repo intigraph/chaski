@@ -45,7 +45,8 @@ STEP_SECONDS = 0.5           # aim for the whole write lock, COMMIT included; th
 PAUSE_SECONDS = 0.15         # between steps: a waiting SQLite writer looks at least every 0.1 seconds
 BATCH = 500                  # rows in one statement, at most
 STEP_ROWS = (20, 200, 50_000)  # rows in one step: least, first, most
-WAL_BYTES = 64 << 20         # give the WAL back above this, not after every step
+CHECKPOINT_BYTES = 4 << 20   # copy the WAL into the file above this, as SQLite does by itself
+WAL_BYTES = 64 << 20         # and make it short again above this, which needs the write lock
 CACHE_KIB = 64 << 10         # with SQLite's 2 MiB the same pages go to the WAL many times in one step
 SCHEMA = (
     "CREATE TABLE activity_copy_state (id INTEGER PRIMARY KEY CHECK(id=1), graph TEXT NOT NULL,"
@@ -209,7 +210,10 @@ class _Step:
     A look at the clock between two batches is not enough. At 1.4 million facts
     on a busy disk most of the lock time was the COMMIT, 4 to 11 seconds for 300
     scattered facts. So a step also has a number of rows, and the time the last
-    one held the lock, with its COMMIT, sets the number for the next."""
+    one held the lock, with its COMMIT, sets the number for the next.
+
+    SQLite's automatic checkpoint would run inside the COMMIT call, after the
+    lock is free. It is off for the step, so that the clock shows only the lock."""
     rows = STEP_ROWS[1]  # learned; shared by all steps of this process
 
     def __init__(self, conn):
@@ -217,6 +221,8 @@ class _Step:
 
     def __enter__(self):
         self.conn.execute(f"PRAGMA cache_size=-{CACHE_KIB}")
+        self.automatic = self.conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        self.conn.execute("PRAGMA wal_autocheckpoint=0")
         self.conn.execute("BEGIN IMMEDIATE")
         self.start = time.monotonic()
         self.left = _Step.rows
@@ -232,33 +238,44 @@ class _Step:
         return self.left > 0 and time.monotonic() - self.start < STEP_SECONDS
 
     def __exit__(self, kind, exc, trace):
-        if self.conn.in_transaction:
-            self.conn.execute("COMMIT" if kind is None else "ROLLBACK")
-        held = time.monotonic() - self.start
+        try:
+            if self.conn.in_transaction:
+                self.conn.execute("COMMIT" if kind is None else "ROLLBACK")
+            held = time.monotonic() - self.start
+        finally:
+            self.conn.execute(f"PRAGMA wal_autocheckpoint={self.automatic}")
         if held > STEP_SECONDS:
             _Step.rows = max(STEP_ROWS[0], int(_Step.rows * STEP_SECONDS / held))
         elif self.left <= 0 and held < STEP_SECONDS / 2:
             _Step.rows = min(STEP_ROWS[2], _Step.rows * 2)
-        self._reset_wal()
+        self._checkpoint()
         time.sleep(PAUSE_SECONDS)
 
-    def _reset_wal(self):
-        """Give the WAL back once it is larger than WAL_BYTES.
-
-        Beside a second writer the ordinary checkpoint never reaches the end, and
-        the WAL grew to 20 times the text. The first call copies nearly all and
-        blocks nobody. The second blocks the follower, but has little left to do;
-        a reader can make it give up, and then the next step does it."""
+    def _wal(self):
         path = _path(self.conn)
-        if not path or not os.path.exists(f"{path}-wal") or os.path.getsize(f"{path}-wal") <= WAL_BYTES:
+        return os.path.getsize(f"{path}-wal") if path and os.path.exists(f"{path}-wal") else 0
+
+    def _checkpoint(self):
+        """Copy the WAL into the file, and make it short again when it is large.
+
+        The first call blocks nobody. Beside a second writer it never reaches the
+        end, and the WAL grew to 20 times the text. The second call does, but holds
+        the write lock, so its time is logged; a reader can make it give up, and
+        then a later step does it."""
+        if self._wal() <= CHECKPOINT_BYTES:
+            return
+        self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if self._wal() <= WAL_BYTES:
             return
         wait = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
-        self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         self.conn.execute("PRAGMA busy_timeout=500")
+        start = time.monotonic()
         try:
-            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy = self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            LOG.info("the WAL was %s in %.2f s, with the write lock", "still in use" if busy else "made short",
+                     time.monotonic() - start)
         except sqlite3.OperationalError as exc:
-            LOG.warning("the WAL stays as it is after this step: %s", exc)
+            LOG.warning("the WAL stays as it is after this step (%.2f s): %s", time.monotonic() - start, exc)
         finally:
             self.conn.execute(f"PRAGMA busy_timeout={wait}")
 
