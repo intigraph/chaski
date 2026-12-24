@@ -879,7 +879,7 @@ def _newer_runs(runs: list[dict], across_commits: bool) -> list[dict]:
     return [r for r in runs if r["e"] not in replaced]
 
 
-def _attempt_range(ts: float, acts: list[dict]) -> tuple[int, float]:
+def _attempt_range(ts: float, acts: list[dict]) -> tuple[int, int]:
     """The first and last attempt of a run a job that ended at `ts` can belong to.
 
     Attempt n+1 begins after attempt n has ended. Times have whole seconds, so
@@ -892,10 +892,8 @@ def _attempt_range(ts: float, acts: list[dict]) -> tuple[int, float]:
             ends.setdefault(a["attempt"], set()).add(a["ts"])
         if a["attempt"] > 1 and epoch(a["started"]) is not None:
             starts.setdefault(a["attempt"] - 1, set()).add(epoch(a["started"]))
-    latest = max((a["attempt"] for a in acts), default=0)
-    # The newest known attempt holds only what ended by its own end. Anything
-    # later belongs to an attempt that is not in the facts.
-    first, last = 1, latest if latest in ends and ts <= min(ends[latest]) else float("inf")
+    # A job later than every known attempt gets an empty range: it proves nothing.
+    first, last = 1, max((a["attempt"] for a in acts), default=0)
     for n in ends.keys() | starts.keys():
         end, start = ends.get(n, set()), starts.get(n, set())
         apart = end and start and max(end) < min(start)
@@ -910,10 +908,10 @@ def _newer_jobs(jobs: list[dict], runs: list[dict]) -> list[dict]:
     """Job results that no later attempt of the same run replaces.
 
     A rerun keeps the run ID but not the check run. Two jobs of one attempt may
-    share a name, so a result is replaced only by jobs of one proven later
-    attempt, and only when it ran as many jobs of that name as any attempt did. A
-    second job may be missing from the facts; its run then still reports the
-    failure itself."""
+    share a name, so a result is replaced only when one proven later attempt
+    passed as many jobs of that name as any attempt ran. A second job may be
+    missing from the facts, so the run itself must also have ended in success,
+    in that attempt or a later one."""
     parents: dict[tuple, list[dict]] = {}
     for r in runs:
         if r["run_id"]:
@@ -926,13 +924,17 @@ def _newer_jobs(jobs: list[dict], runs: list[dict]) -> list[dict]:
             acts = [a for a in parent[0]["acts"] if a["attempt"] is not None]
             groups.setdefault((j["run_id"], j["name"]), []).append((j, *_attempt_range(j["ts"], acts)))
     replaced = set()
-    for group in groups.values():
+    for (run_id, _), group in groups.items():
         def possible(n):
             return [j for j, first, last in group if first <= n <= last]
 
+        succeeded = max((a["attempt"] for a in parents[run_id][0]["acts"]
+                         if a["attempt"] is not None and _ended(a, {"success"})), default=0)
+
         most = max(len(possible(n)) for _, n, _ in group)
-        # The newest attempt that provably ran every job of the name to an end.
-        complete = max((n for _, n, _ in group if all(map(_clears, possible(n)))
+        # The newest attempt that provably passed every job of the name.
+        complete = max((n for _, n, _ in group if n <= succeeded
+                        and all(_ended(j, {"success"}) for j in possible(n))
                         and sum(f == x == n for _, f, x in group) >= most), default=0)
         replaced |= {j["e"] for j, _, last in group if last < complete}
     return [j for j in jobs if j["e"] not in replaced]

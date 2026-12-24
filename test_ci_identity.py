@@ -131,25 +131,31 @@ def test_reruns_of_different_twins_do_not_clear_each_other():
 
 
 def random_run(rnd):
-    """One run with same-named jobs, on a clock coarse enough for ties, and
-    the jobs whose own latest result is a failure. A rerun job takes at least
-    one tick; nothing starts and passes in the second its attempt begins."""
+    """One run with same-named jobs, on a clock coarse enough for ties, some
+    rows missing, sometimes a newer passing run of the workflow. Returns the
+    rows and the stored jobs whose own latest result is a failure. A rerun job
+    takes at least one tick; nothing starts and passes in the same second."""
     slots, clock, rows, n, latest = rnd.choice((1, 2, 2, 3)), 1, [], 0, {}
     for attempt in range(1, rnd.choice((1, 2, 2, 3)) + 1):
         start, ran = clock, range(slots) if attempt == 1 else rnd.sample(range(slots), rnd.randint(1, slots))
         for slot in ran:
             n, end = n + 1, start + rnd.randint(attempt > 1, 2)
             latest[slot] = (f"CR_{n}", rnd.choice(("success", "failure")))
-            rows.append(job(n, T(end), latest[slot][1]))
+            if rnd.random() < 0.85:
+                rows.append(job(n, T(end), latest[slot][1]))
             clock = max(clock, end)
         clock += rnd.randint(0, 1)
-        rows.append(flow(101, T(clock), "success", created=T(1), attempt=attempt,
+        result = "failure" if any(c == "failure" for _, c in latest.values()) else "success"
+        rows.append(flow(101, T(clock), result, created=T(1), attempt=attempt,
                          started=rnd.choice((T(start), T(start), None))))
         if rnd.random() < 0.2:
             rows.pop()
         clock += rnd.randint(0, 1)
+    if rnd.random() < 0.5:
+        rows.append(flow(202, T(23), "success", created=T(22)))
     rnd.shuffle(rows)
-    return rows, {e for e, c in latest.values() if c == "failure"}
+    stored = {r["e"].removeprefix(gr.AEGIS) for r in rows}
+    return rows, {e for e, c in latest.values() if c == "failure" and e in stored}
 
 
 def test_no_unresolved_failure_is_ever_dropped():
@@ -178,10 +184,26 @@ def test_a_job_is_replaced_only_through_its_own_sound_run():
 
 
 def test_a_job_missing_from_the_facts_cannot_make_the_run_green():
-    """Only the passing twin ran again. Its first pass was never stored, but
-    the run itself still ends in failure."""
+    """Only the passing twin ran again, and its first pass was never stored.
+    The run still ends in failure, so the pass does not repair the other job,
+    even after a newer run replaces the state of this one."""
     twin = [*RERUN[:2], flow(101, T(4), "failure", created=T(2), attempt=2, started=T(3)), job(2, T(4), "success")]
+    newer = flow(202, T(6), "success", created=T(5))
     assert states(twin) == "red"
+    assert states([*twin, newer]) == "red"
+    for rows in both_orders([*twin, newer]):
+        assert {r["e"][-5:] for r in gr.current_runs(rows, REPO)} == {"R_202", "/CR_1", "/CR_2"}
+    # Once the run itself passes, every job of it is repaired.
+    fixed = flow(101, T(8), "success", created=T(2), attempt=3, started=T(7))
+    assert states([*twin, fixed]) == "green"
+    assert states([*twin, fixed, newer]) == "green"
+    # A rerun that failed itself repairs nothing, whatever the run says later.
+    again = [*RERUN[:2], flow(101, T(4), "failure", created=T(2), attempt=2, started=T(3)),
+             job(2, T(4), "failure"), fixed]
+    assert {"/CR_1", "/CR_2"} <= {r["e"][-5:] for r in gr.current_runs(again, REPO)}
+    # Controls: a true rerun, and a run without a failed job.
+    assert states([*RERUN, newer]) == "green"
+    assert states([RERUN[0], newer]) == "green"
 
 
 @pytest.mark.parametrize("facts", [{"app": 7}, {"run": None}, {"repo": "someone/else"}])
