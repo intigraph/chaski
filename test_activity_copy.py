@@ -19,6 +19,14 @@ STATUS, NAME = ac.AEGIS + "githubStatus", ac.AEGIS + "githubName"
 @pytest.fixture(autouse=True)
 def room(monkeypatch):
     monkeypatch.setattr(ac.shutil, "disk_usage", lambda path: SimpleNamespace(free=1 << 40))
+    monkeypatch.setattr(ac, "PAUSE_SECONDS", 0)
+
+
+@pytest.fixture(autouse=True)
+def steps_of_known_size(monkeypatch):
+    """A step learns its size from the clock. Here it is large, and 500 rows once the time is up."""
+    monkeypatch.setattr(ac, "STEP_ROWS", (500, 50_000, 50_000))
+    monkeypatch.setattr(ac._Step, "rows", 50_000)
 
 
 def rec(tx, seq, value, op="assert", entity="run1", attribute=STATUS, graph=G, **more):
@@ -193,6 +201,7 @@ def test_a_new_set_of_predicates_needs_a_new_fill(tmp_path, monkeypatch):
 def test_the_limits_stop_the_copy_and_not_the_follower(tmp_path, monkeypatch, limits, filling):
     f = complete(tmp_path)
     if filling:
+        assert ac.clear(f.conn)
         ac.begin(f.conn, G, SOURCE)
     real = ac.follow
     monkeypatch.setattr(ac, "follow", lambda *a: real(*a, **limits))
@@ -218,7 +227,7 @@ def test_a_lost_transaction_is_never_repaired_by_a_savepoint(tmp_path):
     """SQLite itself ends the transaction on some errors. Then nothing may commit."""
     f = complete(tmp_path)
     f.conn.execute("CREATE TRIGGER gone BEFORE INSERT ON activity_copy_fact BEGIN SELECT RAISE(ROLLBACK,'gone'); END")
-    with pytest.raises(sqlite3.Error):
+    with pytest.raises(sqlite3.Error, match="gone"):     # the cause, not a failed rollback
         f.take([rec(1, 0, "queued")], 1)
     assert (f.cursor, f.inbox()) == (0, 0) and not f.conn.in_transaction
 
@@ -229,7 +238,7 @@ def test_the_fill_refuses_gaps_and_wrong_pages(tmp_path):
     with pytest.raises(ac.CopyUnknown, match="filling"):
         ac.current(f.conn)
     for args in (([], 1, 5, SOURCE), ([], 0, 5, {"store_id": "s2", "log_epoch": "e1"}),
-                 ([rec(6, 0, "x")], 0, 5, SOURCE), ([rec(3, 0, "x"), rec(2, 0, "y")], 0, 5, SOURCE)):
+                 ([], 0, 5, None), ([rec(6, 0, "x")], 0, 5, SOURCE), ([rec(3, 0, "x"), rec(2, 0, "y")], 0, 5, SOURCE)):
         with pytest.raises(ac.CopyUnknown):
             ac.fill(f.conn, *args)
         assert facts(f.conn) == set() and ac.load(f.conn)["fill_tx"] == 0
@@ -293,3 +302,261 @@ def test_any_interleaving_of_fill_follow_and_restart_equals_a_replay(tmp_path, s
     state = ac.load(f.conn)
     assert state["bytes"] == sum(len(e) + len(a) + len(v) for e, a, v in
                                  f.conn.execute("SELECT * FROM activity_copy_fact"))
+
+
+def many(tx, count, op="assert", start=0):
+    return [rec(tx, i, f"v{i:05}", op) for i in range(start, count)]
+
+
+class Clock:
+    """Every look at the time is `by` seconds later, so the steps are exact."""
+    def __init__(self, monkeypatch, by):
+        self.now, self.by = 0, by
+        monkeypatch.setattr(ac.time, "monotonic", self)
+
+    def __call__(self):
+        self.now += self.by
+        return self.now
+
+
+def test_an_old_copy_is_removed_in_short_steps(tmp_path, monkeypatch):
+    f = complete(tmp_path)
+    f.take(many(1, 1700), 1)
+    ac.current(f.conn)
+    with pytest.raises(ac.CopyUnknown, match="clear it first"):
+        ac.begin(f.conn, G, SOURCE)
+    assert ac.current(f.conn) == 1               # the refusal changed nothing
+    Clock(monkeypatch, 2)                        # each step has time for one batch
+    left = []
+    while not ac.clear(f.conn):
+        left.append(len(facts(f.conn)))
+        with pytest.raises(ac.CopyUnknown, match="being removed"):
+            ac.current(f.conn)
+        f.take([rec(f.cursor + 1, 0, "new")], f.cursor + 1)      # the follower writes in between
+    assert left == [1200, 700, 200, 0]
+    assert ac.load(f.conn) is None and ac.clear(f.conn) is True
+    assert not f.conn.execute("SELECT 1 FROM sqlite_master WHERE name LIKE 'activity_copy%'").fetchall()
+    assert ac.begin(f.conn, G, SOURCE) == f.cursor == 5
+
+
+def test_a_large_transaction_is_filled_in_steps_and_counts_only_when_whole(tmp_path, monkeypatch):
+    f = Follower(tmp_path / "emitter.db", 3)
+    ac.begin(f.conn, G, SOURCE)
+    ac.fill(f.conn, many(1, 1200), 0, 1, SOURCE)
+    page2 = many(2, 700, "retract") + many(2, 1700, start=1200)
+    Clock(monkeypatch, 2)
+    seen, real = [], ac._filling
+
+    def stop_at_third(conn):
+        seen.append((ac.load(conn)["fill_tx"], len(facts(conn))))
+        if len(seen) == 4:                       # one look before the first step
+            raise KeyboardInterrupt
+        return real(conn)
+    monkeypatch.setattr(ac, "_filling", stop_at_third)
+    with pytest.raises(KeyboardInterrupt):
+        ac.fill(f.conn, page2, 1, 2, SOURCE)
+    assert seen == [(1, 1200), (1, 1200), (1, 700), (1, 800)]    # facts moved, the position did not
+    monkeypatch.setattr(ac, "_filling", real)
+    with pytest.raises(ac.CopyUnknown, match="stands at tx 1 of 3"):
+        ac.drain(f.conn)
+    assert ac.fill(f.conn, page2, 1, 2, SOURCE) == 2             # the same history once more
+    ac.fill(f.conn, [], 2, 3, SOURCE)
+    assert ac.drain(f.conn) is True
+    assert facts(f.conn) == replay(many(1, 1200) + page2)
+    assert ac.load(f.conn)["bytes"] == sum(len(e) + len(a) + len(v) for e, a, v in
+                                           f.conn.execute("SELECT * FROM activity_copy_fact"))
+
+
+def test_the_size_limit_counts_all_batches_of_a_step(tmp_path):
+    f = Follower(tmp_path / "emitter.db", 1)
+    ac.begin(f.conn, G, SOURCE)
+    records = many(1, 1200)
+    size = sum(len(e) + len(a) + len(v) for e, a, v in replay(records))
+    with pytest.raises(ac.CopyUnknown, match="size limit"):
+        ac.fill(f.conn, records, 0, 1, SOURCE, max_bytes=size - 1)
+    assert facts(f.conn) == set() and ac.load(f.conn)["bytes"] == 0
+    assert ac.fill(f.conn, records, 0, 1, SOURCE, max_bytes=size) == 1
+
+
+def test_the_waiting_table_is_drained_in_steps(tmp_path, monkeypatch):
+    f = Follower(tmp_path / "emitter.db")
+    ac.begin(f.conn, G, SOURCE)
+    f.take(many(1, 1200), 1)
+    Clock(monkeypatch, 2)
+    assert [ac.drain(f.conn) for _ in range(3)] == [False, False, True]
+    assert facts(f.conn) == replay(many(1, 1200)) and ac.current(f.conn) == 1
+
+
+def test_a_page_with_a_late_error_writes_nothing(tmp_path, monkeypatch):
+    f = Follower(tmp_path / "emitter.db", 3)
+    ac.begin(f.conn, G, SOURCE)
+    Clock(monkeypatch, 2)
+    with pytest.raises(ac.CopyUnknown, match="out of order"):
+        ac.fill(f.conn, many(1, 1200) + [rec(1, 5, "x")], 0, 1, SOURCE)
+    assert facts(f.conn) == set() and ac.load(f.conn)["fill_tx"] == 0
+
+
+def test_the_follower_can_write_between_the_steps(tmp_path, monkeypatch):
+    """The real lock and the real pause: the follower waits for a step, not for the fill."""
+    f = Follower(tmp_path / "emitter.db", 1)
+    ac.begin(f.conn, G, SOURCE)
+    monkeypatch.setattr(ac, "STEP_SECONDS", 0)
+    monkeypatch.setattr(ac, "PAUSE_SECONDS", 0.15)
+    f.conn.execute("PRAGMA busy_timeout=0")
+    positions = []
+
+    def write_in_the_pause(seconds):
+        assert seconds == 0.15
+        f.take([rec(f.cursor + 1, 0, f"live{f.cursor}")], f.cursor + 1)
+        positions.append(ac.load(f.conn)["fill_tx"])
+    monkeypatch.setattr(ac.time, "sleep", write_in_the_pause)
+    ac.fill(connect(f.path), many(1, 1700), 0, 1, SOURCE)
+    assert positions == [0, 0, 0, 1]
+
+
+def test_a_large_wal_is_given_back_after_a_step(tmp_path, monkeypatch):
+    f = Follower(tmp_path / "emitter.db", 1)
+    f.conn.execute("PRAGMA journal_mode=WAL")
+    filler, wal = connect(f.path), Path(f"{f.path}-wal")
+    ac.begin(filler, G, SOURCE)
+    assert wal.stat().st_size > 0                # a small one stays
+    monkeypatch.setattr(ac, "CHECKPOINT_BYTES", 0)
+    monkeypatch.setattr(ac, "WAL_BYTES", 0)
+    ac.fill(filler, many(1, 3000), 0, 1, SOURCE)
+    assert wal.stat().st_size == 0
+    f.conn.execute("BEGIN")
+    f.conn.execute("SELECT COUNT(*) FROM activity_copy_fact").fetchone()
+    assert ac.drain(filler) is True              # a reader on the old state does not stop the step
+    assert wal.stat().st_size > 0
+    f.conn.execute("COMMIT")
+    assert filler.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    assert ac.current(f.conn) == 1
+
+
+def test_begin_needs_room_for_the_whole_copy(tmp_path, monkeypatch):
+    f = Follower(tmp_path / "emitter.db")
+    need = ac.DISK_FLOOR_BYTES + 3 * ac.MAX_BYTES
+    monkeypatch.setattr(ac.shutil, "disk_usage", lambda path: SimpleNamespace(free=need - 1))
+    with pytest.raises(ac.CopyUnknown, match="free on the disk"):
+        ac.begin(f.conn, G, SOURCE)
+    assert ac.load(f.conn) is None
+    f.conn.execute("CREATE TABLE junk(x)")       # pages a removed copy left in the file count as room
+    f.conn.execute("INSERT INTO junk VALUES (zeroblob(100000))")
+    f.conn.execute("DROP TABLE junk")
+    assert ac.begin(f.conn, G, SOURCE) == 0
+
+
+def test_a_full_database_file_says_so_and_loses_nothing(tmp_path):
+    f = complete(tmp_path)
+    pages = f.conn.execute("PRAGMA page_count").fetchone()[0]
+    f.conn.execute(f"PRAGMA max_page_count={pages + 20}")
+    with pytest.raises(sqlite3.OperationalError, match="full"):
+        f.take(many(1, 3000), 1)
+    assert (f.cursor, f.inbox(), facts(f.conn)) == (0, 0, set()) and not f.conn.in_transaction
+    f.conn.execute("PRAGMA max_page_count=1000000")
+    f.take(many(1, 3000), 1)
+    assert ac.current(f.conn) == 1 and len(facts(f.conn)) == 3000
+
+
+@pytest.mark.parametrize("change", ["UPDATE change_source SET log_epoch='e2'", "DELETE FROM change_source",
+                                    "DROP TABLE change_source"])
+def test_another_bound_source_is_noticed_before_the_next_page(tmp_path, change):
+    f = complete(tmp_path)
+    f.conn.execute(change)
+    with pytest.raises(ac.CopyUnknown, match="another store"):
+        ac.current(f.conn)
+
+
+@pytest.mark.parametrize("before,held,done,after", [
+    (1000, 2.0, 1000, 250),      # four times too long: a quarter
+    (1000, 2.0, 100, 250),       # too long counts also when the step was not full
+    (1000, 0.1, 1000, 2000),     # full and fast: twice as many
+    (1000, 0.1, 999, 1000),      # fast, but not full: this proves nothing
+    (1000, 0.3, 1000, 1000),     # near the aim: no change
+    (40, 60.0, 40, 20),          # never less than the least
+    (40_000, 0.1, 40_000, 50_000),  # never more than the most
+])
+def test_the_time_of_the_lock_with_its_commit_sets_the_next_step(monkeypatch, before, held, done, after):
+    now = [100.0]
+
+    class Slow:
+        """Only the COMMIT takes time: a look at the clock between batches misses it."""
+        in_transaction = True
+
+        def execute(self, statement):
+            if statement == "COMMIT":
+                now[0] += held
+            return self
+
+        def __iter__(self):
+            return iter(())  # no file, so there is no WAL
+
+        def fetchone(self):
+            return [1000]
+    monkeypatch.setattr(ac.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ac.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(ac, "STEP_SECONDS", 0.5)
+    monkeypatch.setattr(ac, "STEP_ROWS", (20, 200, 50_000))
+    monkeypatch.setattr(ac._Step, "rows", before)
+    with ac._Step(Slow()) as step:
+        step.more(done)
+    assert ac._Step.rows == after
+
+
+def test_a_step_takes_no_more_rows_than_its_size(tmp_path, monkeypatch):
+    f = Follower(tmp_path / "emitter.db", 1)
+    ac.begin(f.conn, G, SOURCE)
+    monkeypatch.setattr(ac, "STEP_SECONDS", 1e9)
+    monkeypatch.setattr(ac, "STEP_ROWS", (20, 20, 20))
+    monkeypatch.setattr(ac._Step, "rows", 20)
+    counts = []
+    monkeypatch.setattr(ac.time, "sleep", lambda seconds: counts.append(
+        f.conn.execute("SELECT count(*) FROM activity_copy_fact").fetchone()[0]))
+    ac.fill(f.conn, many(1, 50), 0, 1, SOURCE)
+    assert counts == [20, 40, 50]
+    while not ac.drain(f.conn):
+        pass
+    pauses = []
+    monkeypatch.setattr(ac.time, "sleep", pauses.append)
+    while not ac.clear(f.conn):
+        pass
+    assert len(pauses) == 3
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_automatic_checkpoint_is_off_only_during_a_step(tmp_path, fails):
+    conn = connect(tmp_path / "x.db")
+    value = lambda: conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0]  # noqa: E731
+    conn.execute("PRAGMA wal_autocheckpoint=77")
+    seen = []
+    try:
+        with ac._Step(conn):
+            seen.append(value())
+            if fails:
+                raise KeyError
+    except KeyError:
+        pass
+    assert (seen, value()) == ([0], 77)
+
+
+def test_the_wal_is_copied_without_the_lock_before_it_is_made_short(tmp_path, monkeypatch, caplog):
+    f = Follower(tmp_path / "emitter.db", 1)
+    f.conn.execute("PRAGMA journal_mode=WAL")
+    filler, path = connect(f.path), Path(f.path)
+    ac.begin(filler, G, SOURCE)
+    statements = []
+    filler.set_trace_callback(statements.append)
+    before = path.stat().st_size
+    ac.fill(filler, many(1, 3000), 0, 1, SOURCE)
+    assert path.stat().st_size == before and not [s for s in statements if "checkpoint(" in s]
+    monkeypatch.setattr(ac, "CHECKPOINT_BYTES", 0)
+    ac.drain(filler)
+    assert path.stat().st_size > before          # copied, but the WAL file keeps its size
+    assert Path(f"{f.path}-wal").stat().st_size > 0
+    monkeypatch.setattr(ac, "WAL_BYTES", 0)
+    caplog.set_level("INFO", "chaski.activity_copy")
+    statements.clear()
+    ac.clear(filler)
+    order = [s for s in statements if s == "COMMIT" or "checkpoint(" in s]
+    assert order[:3] == ["COMMIT", "PRAGMA wal_checkpoint(PASSIVE)", "PRAGMA wal_checkpoint(TRUNCATE)"]
+    assert "with the write lock" in caplog.text

@@ -329,6 +329,43 @@ for the PR. A repo with no required checks falls back to all reported
 checks. FAILURE, ERROR, TIMED_OUT, ACTION_REQUIRED and STARTUP_FAILURE are
 red. CANCELLED and STALE are neither red nor green.
 
+## Code-change transitions (optional)
+
+st keeps one signed Shuttle run of `st-code-change-v1` per repository and
+pull request (`code-change-<owner>--<name>-pr<N>`, with a `forgejo-` prefix on
+Forgejo). Each job signs only the steps it witnessed. With
+`code_change: {enabled: true}` the adapter reads `shuttle status` once per
+run and recruits the job the PR's last signed transition calls for
+(`code_change_routes.py`):
+
+| Run state (last step) | Next job |
+|---|---|
+| `authored`, `pr-open`, or no run | the rules above, unchanged |
+| `ci-green` (`ci-passed`), review mode `none` | landing |
+| `ci-green` (`ci-passed`), review mode `non-author` | `review`; landing once approved on the head |
+| `ci-green` (`modify`) | fix `task` while REQUEST CHANGES stands on the head; `review` for a pushed, green, unreviewed head |
+| `risk-classified`, `review-required`, `reviewed`, `no-review` | nothing: a review job is between its own steps |
+| `enqueued` (`approve` or `enqueue`) | landing at the head |
+| `rejected` | nothing; a WAIT record `rejected` |
+| `merged` | nothing; a WAIT record `deploy-verify` (`merged-awaiting-driver`) |
+
+A landing is `auto-merge`/`review-satisfied` on GitHub and `merge`/`ci-green`
+on Forgejo, the pairs st's PR-event drain admits. The drain stays the one
+spawner (`st agent spawn --ephemeral`). Fix work from the rules above (red
+checks, a standing REQUEST CHANGES, churn) always wins over a transition.
+
+Every action keeps the event contract, so a transition route and the rules
+above produce the SAME event id for the same head and job. Landings are
+serialized per repository: at most one new landing per run, lowest PR number
+first; the others are WAIT records `lane-busy` until a later run.
+
+The last step comes from st's per-PR ledger (`ledger_dir`), and only when it
+agrees with Shuttle's state. An unknown last step on `ci-green` recruits
+nothing. An unreadable `shuttle status` falls back to the rules above for
+every PR and logs `code-change runs UNKNOWN`. Deploy and verify are the
+driver's steps: no job is spawned for them yet, because st's drain has no
+reason that recruits one.
+
 ## Once, never twice; unknown never emits
 
 - The emitter key is `repo#pr@head:job` and the event id is the contract's

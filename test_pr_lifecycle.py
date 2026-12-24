@@ -2196,6 +2196,27 @@ def test_forgejo_repeated_verdict_rows_and_unfinished_review_pages(capsys):
     assert "owner/infra#7: Forgejo pagination bound" in capsys.readouterr().err
 
 
+def test_forgejo_status_rows_repeated_between_pages_skip_only_that_pr(capsys):
+    # Rows moved between two reads: page 2 repeats one, so another was never seen.
+    get, calls, _ = forgejo_api()
+    rows = [{"id": i, "context": f"check-{i}", "status": "success"} for i in range(1, 61)]
+    shift = [1]
+
+    def read(cfg, path):
+        if "/statuses/" not in path:
+            return get(cfg, path)
+        assert "sort=highestindex" in path
+        page = int(path.rsplit("page=", 1)[1])
+        start = (page - 1) * 50 - (shift[0] if page == 2 and "owner/infra" in path else 0)
+        return rows[start:page * 50]
+
+    assert [p["repo"] for p in pl.forgejo_prs(FJ, read)] == ["owner/config"]
+    assert "owner/infra#7: Forgejo list repeated a row between pages" in capsys.readouterr().err
+    shift[0] = 0
+    prs = pl.forgejo_prs(FJ, read)
+    assert [len(p["checks"]) for p in prs] == [60, 60]
+
+
 def test_forgejo_conflicting_comment_id_cannot_authorize_merge():
     comment = {"id": 42, "user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
                "created_at": "2026-01-01T00:00:00Z"}

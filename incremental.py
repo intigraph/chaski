@@ -981,7 +981,8 @@ class ChangeFeed:
             self.conn.execute("INSERT OR REPLACE INTO change_cursor VALUES (1,?)", (cursor,))
             self.conn.execute("COMMIT")
         except BaseException:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:  # on a full disk SQLite has already ended it
+                self.conn.execute("ROLLBACK")
             raise
         self.lag = watermark - cursor
         self.cursor_tx = cursor
