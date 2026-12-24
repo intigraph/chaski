@@ -339,7 +339,8 @@ def main(argv=None):
         if args.fixture:
             facts = gr.FixtureFacts([e["episode"] for e in json.loads(args.fixture.read_text())["episodes"]])
         elif args.quipu:
-            facts = gr.QuipuFacts(args.quipu, cfg.graph, (cfg.age + 86399) // 86400)
+            facts = gr.QuipuFacts(args.quipu, cfg.graph, (cfg.age + 86399) // 86400,
+                                   operation="github-merge-notice")
         elif args.changes:
             parser.error("--changes requires --fixture or --quipu")
         adapter = Adapter(cfg, facts)

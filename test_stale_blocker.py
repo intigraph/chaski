@@ -38,7 +38,7 @@ def test_no_fire(changes):
 
 def test_partial(monkeypatch):
     page = dict(issues=[dict(id="a", blocked_by=["b"], blocked_by_count=1, status="open")],
-                has_more=True, total=1, offset=0)
+                has_more=True, total=1, offset=0, limit=sb.LIMIT)
     monkeypatch.setattr(sb, "read", lambda cfg, op, *args: page if op == "blocked" else [])
     with pytest.raises(ValueError):
         sb.snapshot(None)
@@ -51,7 +51,7 @@ def test_partial(monkeypatch):
 
 def test_mixed_edges(monkeypatch):
     row = dict(id="a", status="open", blocked_by_count=3, blocked_by=["gate:owner until tomorrow", "external:x", "b"])
-    page = dict(issues=[row], has_more=False, total=1, offset=0)
+    page = dict(issues=[row], has_more=False, total=1, offset=0, limit=sb.LIMIT)
 
     def read(cfg, op, *args):
         if op == "blocked":

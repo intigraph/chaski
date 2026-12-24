@@ -1,10 +1,58 @@
 # Moving reaction configuration into Quipu
 
-**Design for review only.** No activation, schema installation or change to
-file precedence. A person must accept the vocabulary and [Core shapes](proposal.ttl)
+**Opt-in runtime reader.** The draft vocabulary still requires review. The
+reader installs no schema and activates only with `--definitions`. A person must accept the vocabulary and [Core shapes](proposal.ttl)
 before adoption. Scope is the installed commands in [pyproject.toml](../../pyproject.toml)
 plus the standalone runtime adapters in this checkout. Build tools, the installer,
 test runners and the private configuration of child programs are outside that boundary.
+
+## Running from a named graph
+
+Use `chaski --quipu URL --definitions host.yaml --state cursor.json` with a
+dedicated definitions graph and the usual initialized, source-bound change
+inbox. Use `--once` to read and evaluate rules without starting the stream.
+The following example binds one reviewed adapter and sink on the host.
+
+```yaml
+graph: urn:example:definitions
+profile: "urn:example:reaction-profile:"
+members: [operator]
+adapters:
+  "https://example.org/config/reader":
+    [chaski-github-routes, --quipu, "https://example.org", --config-json, "{routing}"]
+sinks:
+  audit:
+    graph: {token_file: /etc/chaski/token}
+```
+
+Use the rule, emitter, sink and policy fields in [the example](example.ttl).
+The runtime subset requires a positive integer `p:definitionTx` on each
+declaration. The trusted publisher supplies the source transaction that
+last changed that record, including reverts. Do not infer it from the
+consumer cursor. The loader rejects a revision regression or changed fields
+at the same revision. It relies on the publisher for the initial revision.
+Exclude draft recruitment links and AgentType records, and explicitly enable
+at least one rule. The disabled design example alone cannot activate.
+Graph sinks link to an enabled rule. Adapter IRIs and sink names resolve
+only against host bindings. A routing adapter receives the effective repository
+policies as one JSON argument at `{routing}`. The host retains the membership
+list. The existing routing parser supplies its defaults. Review them before
+cutover. Keep scheduled jobs in their own graph and use the existing
+`scheduled_jobs` host block for their pins.
+
+The reader requires a complete flat query response with a matching count and
+`truncated: false`. A startup failure exits with UNKNOWN. A failed refresh
+keeps the last complete snapshot and retries after the poll interval. In
+stream mode committed writes to the configured graph wake the reactor.
+A pending delivery delays replacement of its runner. Each new outbox entry
+records the latest transaction across its emitter and referenced definitions.
+Graph sink receipts check that value. The rule firing metric
+`chaski_rule_firing_definition_tx` retains the starting revision until resolution.
+
+File rules, emitters and routing remain available with a startup deprecation
+warning until all hosts have migrated. Do not combine `--definitions` with
+`--rules` or `--emitters`. Hosts requiring the global request budget should
+keep file mode until graph refresh supports that budget.
 
 ## Who sets the values today?
 
@@ -69,7 +117,8 @@ Groups below use dotted paths relative to each record.
 | Top-level delivery blocks | Administrator sets crew_reviews.{enabled,reviewers}, release_assets.actor, work_items.{kind,labels,priority,parent}, spawner.kind and recruitment target. | crew_reviews.{sdk_sha256,st_bin}, release_assets.{checker_argv,release_argv,timeout_s}, work_items.{argv_prefix,env,path}, spawner.{argv_prefix,env,timeout_s}. Child identity and grants stay locally bounded. |
 | [PR lifecycle](../../pr_lifecycle.py), including Forgejo variant and main_red | Forge policy owner sets repos, forge, verdict_logins, trusted_associations, trusted_logins, item_prefixes, skip_authors, skip_branch_prefixes, hold_labels, max_prs_per_repo and carry_verdicts_over_base_merges. | gh, git, git_cache, quipu_url, forgejo_url, forgejo_token_env and referenced credential, timeout_s. |
 | [ready_work](../../ready_work.py) and stale_blocker / investigate_alert | Work queue owner sets graph and focus_epics. | sd, quipu or quipu_url, timeout_s. |
-| [PR backstop settings](../../pr_state_backstop.py) | Review owner sets enabled, per_tick, per_hour, stale_days, held_labels, holds.{items,prs}, diff_bound_repos. | Jobs snapshot, lifecycle configs, ledger and locks. |
+| [PR backstop settings](../../pr_state_backstop.py) | Review owner sets enabled, per_tick, per_hour, stale_days, stale_hours, held_labels, holds.{items,prs,labels}, diff_bound_repos. | Jobs snapshot, lifecycle configs, ledger and locks. |
+| [Stale work producer settings](../../stale_deadlines.py) | Review owner sets enabled and held_labels. | consumer and facts argv, state path, timeout_s and GitHub lifecycle config. |
 | [Activity / notify](../../github_notify.py) and [watch](../../github_watch.py) YAML | Notification owner sets version, graph, repos, crew, bots, kinds, max_age_minutes, issue_inbox.{administrator,delivery}, ntfy.priority, watch.{item,job}. | ledger, first_line.argv, ntfy.{url,topic,token_file,timeout_s}. Treat topic as a private delivery address. |
 | [Merge notice](../../github_merge_notice.py) YAML | Display owner sets version, enabled, graph, repos, max_age_minutes, window_minutes, timezone, quiet_start, quiet_end, device.{name,denylist}, display.{duration,position,title,titleColor,titleSize,messageColor,messageSize,backgroundColor}. | ledger, sentinel kill switch, first_line.argv, device.{host,port,timeout_s}. |
 | [Failure families](../../failure_family_adapter.py) | Policy owner already supplies ConfigSetting description with window_seconds, default_threshold, family_thresholds, default_owner and tool_owners. | Local aggregation database, executable and trusted policy selector. |
@@ -85,7 +134,7 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | Entry | Flags and actions |
 |---|---|
 | chaski_version | Shared --version option |
-| chaski | --quipu --rules --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
+| chaski | --quipu --rules --definitions --state (legacy cursor JSON) --metrics-port --event-poll --once --emitters --emitter-db (default sibling emitter.db, SQLite inbox/outbox, receipts and transaction cursor) --emitter-write-interval --adapter-drain-interval |
 | Resource and stream controls | --request-budget-rate --request-budget-burst --request-budget-max-window-rate --adapter-call-requests --reconcile --no-reconcile --reconcile-max-lag-tx --reconcile-max-backlog --reconcile-cooldown --changes-stream --no-changes-stream |
 | Source custody | --bind-change-source --check-change-source --init-change-inbox --change-source --expected-change-cursor. Identity JSON contains store_id and log_epoch. Never infer either from the last cursor. |
 | chaski prime | --brief --json --static --section --rules --emitters --state --emitter-db (alias --inbox) --metrics-url. Reads package metadata or pyproject.toml and selected local metadata. |
@@ -93,16 +142,19 @@ Names below use module paths without the .py suffix, with command aliases for pr
 | once | --emitters --label --state (emitter database) --quipu --metrics --write-interval and a sibling .lock. |
 | external_event | --emitters --label --state (emitter database). Event JSON comes from stdin. |
 | quipu_reactions / quipu_scheduled_jobs | --config --dry-run |
-| github_routes | --config --quipu --fixture (episode JSON) --describe --changes --brief --brief-output |
+| github_routes | --config --config-json --quipu --quipu-timeout (seconds, default 5, greater than 0 and below 15) --operation (X-Quipu-Operation label) --fixture (episode JSON) --describe --changes --brief --brief-output |
 | github_watch | --config --quipu --fixture (episode JSON) --describe --changes |
 | github_notify | --config --quipu --fixture (episode JSON) --describe --changes deliver/digest/status --send |
 | github_merge_notice | --config --quipu --fixture (episode JSON) --describe --changes deliver |
 | github_work | --config deliver or lane status --repo --json or lane release --request --outcome |
 | pr_lifecycle / main_red | --config --fixture (PR or head rows respectively) |
+| merge_webhook | --forge (github or forgejo), --config (lifecycle configuration) and --secret-file (path to the webhook secret) are required. Read the raw request body from stdin. See the [webhook setup](../pr-lifecycle.md#provision-the-optional-merge-webhook-command) for signature headers and inbox requirements. |
 | ready_work | --config --fixture (ready rows) --emitter |
 | stale_blocker | --config --emitter |
+| stale_work | --config --state |
 | forgejo_main_red | --config (routing) --origin --input (run JSON), **G** --repo allowlist |
 | pr_state_backstop | --settings --config (repeatable) --fixture --jobs --ledger --emitter --backlog --execute |
+| stale_deadlines | --settings --config --fixture --lapsed --holds --plan |
 | investigate_alert | --config --generation (JSON) --emitter, **G** --max-age-s (freshness policy) |
 | failure_family_adapter | --quipu-server --policy-iri --dp --db |
 | scheduled_catalogue_adapter | --config --config-sha256 --describe --changes |
@@ -183,3 +235,50 @@ rollback. Preserve outbox, leases and deduplication state across transitions.
 Run `uv run --no-project --with pyshacl==0.40.2 python docs/configuration/check.py`
 from the repository root for offline structure and CLI inventory checks. Full recruitment
 validation requires the upstream pack and served-profile review.
+
+## Offline command admission
+
+[Definition governance](../../definition_governance.py) is an opt-in command
+boundary for already matched graph events. No daemon registers it. File readers,
+the existing reaction reader and delivery remain unchanged.
+
+The [ReactionRule](ReactionRule.ttl) and [Emitter](Emitter.ttl) Quipu policy
+candidates use the example base namespace and profile above. Each targets a
+single class. The compliant condition requires one p:command with one p:reach
+of read or write. Act, outward and spend require approval. Missing or ambiguous
+reach cannot pass directly. Keep command declarations in a trusted catalogue
+and use a resolved snapshot for evaluation. Validate cardinality and reject
+unknown reaches before constructing a Definition. Use a reviewed namespace
+and Quipu's governed policy promotion path before any installation. A backtest
+does not install policy or satisfy a refused write.
+
+1. The host pins the definitions graph, chain limit and validated Camayoc
+   binding. Supply the effective writer grants from Quipu on that graph.
+   Access to watched facts confers no right to edit definitions. Resolve reach
+   from the bound command. Advance revision at every change to the definition
+   or its dependencies, including a revert. Retain existing enabled checks.
+2. Call `deliver` without review for advisory operation. Supply a durable
+   append function as `record` that raises on failure. The audit identifies
+   the version, event, command and fingerprint of bound arguments. Keep
+   original event history separately for replay.
+3. Run `backtest` with this directory as `policy_dir`, a local Quipu history
+   database, inclusive transaction bounds and the corresponding recorded
+   Facts selected by the candidate trigger. It invokes `quipu policy backtest`
+   and independently replays binding and causal checks without dispatch.
+   Empty history, unrecognized output and missing coverage cannot qualify.
+   Run `present_for_review` in an authenticated operator session. Store the
+   returned Review with the Report under host control. Only supply current
+   verified records to delivery. For higher reaches, also resolve an independent
+   Approval for this pin from the trusted approval store. Never accept records,
+   identity, grants or provenance from event fields or definition authors.
+4. Resolve Fact.ancestors from trusted command-call provenance. Use an empty
+   tuple only for a verified root and None for unknown provenance. The host
+   dispatch callback receives the pinned definition, event and extended chain.
+   It must associate that chain with the outgoing CommandCall and resulting
+   writes and use the existing command sink ledger. Leave dispatch disconnected
+   until that association is available. The root call counts as depth one.
+   Any repeated definition or call beyond the limit records a refusal.
+
+Run `uv run --locked python -m pytest -q test_definition_governance.py`.
+With Quipu installed the integration test creates an isolated local history
+and checks both candidates against all five reaches and ambiguous reach.

@@ -40,11 +40,71 @@ One JSONL line per needed action:
 `item` is the first seed id (`item_prefixes`, default `aegis`) in the PR
 title, then the branch, then the body.
 
+### Private publication records
+
+For GitHub, optionally set `publication_dir` to the absolute path of the
+controller's trusted, read-only task ledger directory. Leave it unset unless
+the reader already has access to records for the configured project. The
+directory (0700) and regular files (0600, at most 1 MiB each) must belong
+to the reader's effective user. Symlinks anywhere in the path are rejected.
+Use a separate directory from the merge inbox. Keep the action stream private.
+
+When the title, branch and body have no item, a trusted same-repository
+`wt/<owner_job>` branch selects `<owner_job>.binding-v1.json` directly.
+The controller atomically publishes this UTF-8 JSON object only after it
+verifies a final, completed publication. Exactly these fields are required,
+each once.
+
+| Field | Required value |
+| --- | --- |
+| `version`, `forge` | Integer `1` and string `github` |
+| `repo`, `pr`, `branch`, `head` | Observed repository, positive integer PR number, exact branch and full lowercase 40-hex head |
+| `owner_job`, `publisher_job` | Valid `eph-task-` job names for the branch owner and final publisher |
+| `items` | Ordered array of one to five distinct item IDs matching configured prefixes |
+| `verified`, `final` | Both JSON `true` |
+
+A successor may publish a refreshed head on the original branch. The
+controller keeps the original task first even if the successor worked on
+another task. Only explicit trusted controller input can add items. Review
+and triage use the first item. Merge processing checks each item separately.
+
+Only a missing sidecar allows lookup of the legacy `<owner_job>.json`.
+The completed task must name one valid item. Its verified final `publication`,
+`publication_binding` and published `end_publication` must agree with the
+observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
+unbound even if the legacy record matches. The reader never enumerates jobs
+or searches the board to infer a binding.
+
+### GitHub PRs without a visible work item
+
+Each tick reports a separate `WAIT` row keyed by `owner/repo#number:unbound`
+for trusted, same-repository PRs without a visible or privately verified seed ID, including drafts.
+Bot and branch exclusions still apply, and GitHub Actions release candidates
+never appear here. Inspect the emitter's tracked verdicts
+for evidence `unbound-pr` or `unbound-triage-due`. The latter appears after
+`unbound_hours` (default 48) since GitHub's last update. Missing or invalid
+timestamps leave the PR in attention. A private binding may already exist.
+
+Reporting alone leaves job selection unchanged. Set `unbound_triage: true`
+after the consumer accepts the `unbound-triage` task reason. For an idle,
+unheld, ready PR with complete history the task asks for a private binding
+check before review or merge. Change requests, failed checks and lead
+interventions retain priority. Triage has its own event ID per head so it
+cannot consume a later repair. Existing inventory limits still apply.
+
 ## Rules, per open PR and its current head
 
 Drafts (unless enabled below), bot authors (`[bot]` or a GitHub Bot), `skip_authors`,
 `release-please--` branches and PRs by untrusted authors (see **Trust**) are
-skipped. In order, the first that applies:
+skipped. One exception allows the GitHub Actions bot on same-repository
+`release-please--`, `release-plz-` or `release-plz/` branches. The adapter
+requires a complete, nonempty list of added or modified files whose names
+appear in `RELEASE_FILES` in `pr_lifecycle.py`. It checks paths, not file
+contents. The branch and head must match across reads. Explicit author
+exclusions and additional branch exclusions still apply. This grants no
+reviewer trust and leaves repository review policy unchanged.
+
+In order, the first that applies:
 
 | state of the current head | job | reason |
 |---|---|---|
@@ -159,7 +219,9 @@ replace the independent review.
 commit by a trusted login other than the PR author, or a comment by a
 `verdict_logins` login whose first line is `APPROVE at head <40-hex>` or
 `REQUEST CHANGES at head <40-hex>`, which is how crew review jobs record their
-verdicts under the shared operator login. A verdict for an older head does
+verdicts under the shared operator login. On GitHub an explicit
+`trusted_logins` entry also permits a structured change request. Comment
+approval still requires `verdict_logins`. A verdict for an older head does
 not count, except across a main sync (below).
 
 **Main moving does not re-arm review.** Stiwi 2026-11-28: "Stop re reviewing
@@ -329,11 +391,17 @@ for each context wins. All reported contexts are considered, since this
 source does not read branch-protection requiredness. Approvals are tied to
 the exact head; GitHub's base-merge carry proof is not used for Forgejo.
 
-Lists use bounded pagination (50 requested rows per page, at most 11 pages,
-including an empty terminal page). Reaching that bound or failing a detail
-read exits nonzero with no events. At most `max_prs_per_repo` open PRs per
-repository are judged; larger lists produce a truncation diagnostic. A final
-PR read rejects closed, merged, changed-head or changed-draft PRs.
+Open PRs, reviews and statuses use at most 11 pages of 50 rows, including
+an empty terminal page. Overlapping pages are deduplicated by PR number or
+record ID. Issue comments are read once under the response size cap because
+the endpoint repeats the thread for page parameters. Conflicting verdict or
+status IDs skip that PR. A missing terminal page skips the affected repository
+for open lists or the affected PR for details. Other read failures abort the run.
+
+The reader sorts the full open inventory by PR number and rotates through
+groups of at most `max_prs_per_repo` per repository every two minutes
+(UTC epoch time). Run on the two-minute schedule to visit every group.
+A final PR read rejects closed, merged, changed-head or changed-draft PRs.
 
 Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
 Instead, a head whose every reported status context is terminal success (none
@@ -373,7 +441,35 @@ to replay a JSON list offline.
 
 An open item qualifies by dotted epic prefix or exact parent. Holds, blockers,
 parked work and decision labels suppress it. A single valid `repo:owner/name`
-or `project:owner/name` supplies the repository. Otherwise it is null.
+or `project:owner/name` is required. Missing, invalid or ambiguous routes
+produce no event.
+
+Unassigned items pass the ownership check. Assigned items require a fresh
+list of stopped local owners. Configure `stopped_crew_command`
+as an argv list in the ready-work config. For example, on the drain host
+with the same registry and socket access, use
+
+```yaml
+stopped_crew_command: [/path/to/drain/python, /path/to/scripts/stopped_crew.py, /path/to/fleet/root]
+```
+
+The helper runs in the drain's Python environment and returns a JSON array
+of names. It checks both pane IDs and session names in one local snapshot.
+The emitter requests the roster at most once per run with a ten-second timeout or
+`timeout_s`, whichever is shorter. Missing configuration, failed reads,
+diagnostics and offline fixtures leave assigned items ineligible.
+Live emission also requires this helper for unassigned items. Install the
+matching script with the emitter. It receives `--reports` once per candidate
+batch and uses the drain's hot and archived task history, newest-report
+selection and retry predicate. A done or merged report suppresses the item.
+A blocked report requires the exact `retry-after:<job>:<ended>` label and a
+timezone-aware update later than the report. The helper has `timeout_s`
+seconds. Missing configuration, incomplete history or an invalid response
+suppresses affected candidates and logs `report_state_unknown` on stderr.
+Offline fixtures bypass this live read. Run the integration test with
+`ST_PYTHON` set to the drain's Python executable.
+Keep the drain's independent checks enabled to catch changes after emission.
+
 The example emitter uses `--emitter` to wrap each action in a READY verdict
 keyed by item and revision. Its sink projects the action to JSONL.
 Repeated reads yield the same event ID for the same item revision, even
@@ -518,15 +614,78 @@ holds:
 diff_bound_repos: [intigraph/quipu]
 ```
 
-Admission: `--jobs` is a JSON list of live or queued jobs (`repo`, `pr`,
-`item`), and `--ledger` is the JSONL the drain reads. An action is skipped
-when its PR or item already has a job, or its event id is already in the
-ledger. The event id hashes the forge, repository, PR, head and class, so a
-new head re-arms. Initialize an empty ledger once before first use. Restore
-a lost ledger from backup to preserve deduplication and hourly counts.
-Each live job needs an item or a repository and positive PR number.
-A missing or malformed job list or ledger admits nothing
-and exits non-zero.
+#### Optional inactivity thresholds
+
+Set `stale_hours` in the backstop settings to restrict this backstop to the
+listed repositories. Use the same repository keys as `holds.prs` without
+the PR number. Each value must be a positive integer.
+
+```yaml
+stale_hours:
+  example/project: 12
+  "forgejo:example/library": 8
+holds:
+  labels: {hold: release-manager}
+```
+
+In this mode the backstop waits until both the PR update and head commit
+are older than the threshold. Later timestamps on checks, reviews or
+comments restart the wait. For a held PR, a red required check or a
+conflict, only a new commit or check run restarts it: re-arming, queue
+entries and notices change the PR without unblocking it. Auto-merge being
+armed never suppresses that repair. Missing update or commit time, changed activity
+between reads, and incomplete labels suppress recruitment. Drafts stay
+with the draft workflow. Pending CI alone never recruits a finish task.
+Normal lifecycle processing continues independently. Supply all active
+and queued jobs from the shared pool, including ordinary lifecycle jobs.
+The drain must still recheck ownership, queue, head and gates atomically
+at admission. The ledger suppresses repeats for the same head and class
+even if a worker exits. A changed head can qualify after its idle interval.
+
+A stale hold emits an informational `action: hold-notice` with `job: null`
+once per PR per UTC date. Route it to the owner display and retain it in
+the same ledger. It consumes no job slot and never clears a hold.
+`held_by` prefers the configured PR owner, then item owner, then a
+`holds.labels` owner. Each mapped label also counts as a hold. An
+unmapped hold shows `label:<name>` as evidence when the owner is unknown.
+Omit `stale_hours` to restore the original all-repository classification
+and `stale_days` fallback. Set `enabled: false` to stop backstop dispatch.
+
+#### Admission
+
+`--jobs` is one snapshot of every live and queued job on every forge, and
+`--ledger` is the JSONL the drain reads. An action is skipped when its PR or
+item already has a job, or its event is already in the ledger. The event id
+hashes the forge, repository, PR, head and class, so a new head re-arms.
+Initialize an empty ledger once before first use. Restore a lost ledger from
+backup to preserve deduplication and hourly counts.
+
+```json
+{"schema": "chaski.live-jobs/v1", "complete": true,
+ "observed_at": "2026-12-16T18:00:00Z", "expires_at": "2026-12-16T18:05:00Z",
+ "jobs": [{"state": "live", "forge": "github", "repo": "example/project", "pr": 7, "item": "example-1"},
+          {"state": "queued", "item": "example-2"}]}
+```
+
+`observed_at` is when the producer started to read, and `expires_at` is at most
+five minutes later. Each job is `live` or `queued` and names an item, or a
+forge, repository and positive PR number. State the forge in `forge` or as a
+prefix (`forgejo:example/library`); a bare name alone is refused. Publish the
+file with an atomic replace, and set `complete` to false when any read failed
+or a job cannot be described. An empty `jobs` list is valid only in a complete
+and current snapshot.
+
+A missing, incomplete, expired, future or malformed snapshot, an unknown or
+repeated field, or an unusable ledger admits nothing and exits non-zero. The
+plain list accepted by earlier versions is refused too: replace the producer
+before upgrading. Expiry is checked when the snapshot is used, after the PR
+reads and the ledger lock, never from the file time.
+
+Settings, snapshots, PRs and ledger lines compare repositories by forge and
+name without regard to case. In settings a bare name means GitHub. Two keys for
+the same repository in `stale_hours`, `holds.prs` or `diff_bound_repos` are a
+configuration error, as is a `holds.prs` key that is not `owner/name#number`.
+A renamed repository is a different name: use the current one everywhere.
 
 Tick mode (the default) is run by the emitter on the same schedule as the
 lifecycle adapter, so it adds no poller. With `--emitter` it prints READY
@@ -562,3 +721,192 @@ paces the jobs, and the rest wait in its queue. Backlog actions do not count
 against the hourly tick cap. Raise `max_prs_per_repo` in the forge configs
 for a backlog run so the census covers every open PR; a truncated list is
 reported on stderr.
+
+## Close tracked work on merge
+
+### Deployment admission contract
+
+Use the existing lifecycle tick and its existing service identity. Set the
+following keys in each forge's adapter YAML. Substitute the actual repository
+allowlist, project graph, endpoint, command paths and trusted logins.
+
+```yaml
+forge: github
+repos: [example/project]
+gh: [gh]
+quipu_url: https://tracker.example
+graph: https://tracker.example/project/demo
+sd: [sd]
+merge_inbox: /var/lib/chaski/merges/github/demo
+item_prefixes: [demo]
+trusted_logins: [maintainer]
+hold_labels: [hold]
+max_prs_per_repo: 30
+timeout_s: 60
+```
+
+For Forgejo set `forge: forgejo`, `forgejo_url: https://git.example`,
+`forgejo_token_env: FORGEJO_TOKEN` and a **different** directory such as
+`/var/lib/chaski/merges/forgejo/demo`. Supply the read token in the named
+environment variable. Only explicit trusted or verdict logins qualify there.
+GitHub uses the runner's authenticated `gh api --hostname github.com`
+and also honors `trusted_associations`. Admit read access to the configured
+repositories' closed pull lists and individual pulls on that origin.
+Forgejo uses the existing non-redirecting client under `/api/v1`.
+
+Provision one persistent, absolute, service-owned directory (0700) per
+forge and graph. Grant the service read/write access including under any
+filesystem sandbox. Serialize ticks and keep clocks synchronized. Protect
+the directory as tracker write authority. No webhook, new service or second
+flag is needed. Removing `merge_inbox` disables both polling and draining.
+Fixture mode skips both. Keep state when disabling the tick, as restoring
+the same directory resumes the gap.
+
+Admit the existing tracker command with the configured endpoint and graph,
+using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
+reads are `show ITEM`, `list --id ITEM --deferred --limit 1` for the reverse
+edge count, and `search ITEM --full --deferred --limit 100` for implicit
+dotted descendants. Remote search requires a ready substring index. Each
+linked item uses at most two exact reads and one indexed search. Across
+five items this uses ten of the 25 allowed exact reads and all five searches.
+A timeout, unavailable index, partial or paged response, or 100 search hits
+even with `has_more=false` leaves the delivery unresolved. The exact list
+must return one matching row. Writes are `close ITEM --reason TEXT`
+and `comments add ITEM TEXT`. Require a successful result for that graph
+with no stderr diagnostics. The sole exception is one successful read-stream
+client timing line for the matching `show` or `list` command. A slow read can
+emit this line independently of the result envelope. All envelope and
+eligibility checks still apply.
+
+### Observation and recovery
+
+The first tick records a local UTC starting point per origin, graph and
+repository in a hidden `*.cursor` file. It imports no historical merges.
+Subsequent ticks scan closed pulls by descending update time, including a
+two-minute overlap bounded by that starting point. The actual merge time
+must be after enrollment and no later than tick start. Each scan requests
+at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
+repository. Allow for these calls in the tick timeout and API budget.
+A failed, inconsistent or incomplete scan keeps its previous cursor and
+logs `unresolved merge scan`. Existing deliveries and open PRs still run.
+Investigate repeated warnings, especially gaps exceeding the page or
+detail bounds. Resolve the read error or raise the detail budget (up to
+100) where applicable. A gap beyond the page bound needs manual review.
+Deleting a cursor would discard coverage of the gap.
+
+The tick verifies closed and merged detail, head and merge commits, trusted
+author and matching head and base repositories. It skips drafts, held PRs,
+unreadable labels and excluded authors or branches. Distinct item references
+come from the branch and body. One to five distinct items qualify. More than
+five items or a linked delivery at the 20,000-character body cutoff are logged
+and retained before any tracker access. A title alone
+cannot close an item. When no explicit reference exists, the same optional
+private lookup can supply up to five merge targets under the same closure rules.
+The tick atomically publishes private (0600) JSON
+deliveries before advancing the cursor, then drains them before listing
+open PRs. Existing authenticated deliveries must include head and base
+repository names and a complete labels array.
+
+Held or blocked items and parents with active children stay open. Epics
+stay unresolved because the bounded reads cannot prove eligibility. An acceptance or after line, or explicit
+post-merge proof, gets a comment. The close reason or comment records the
+PR, head and merge commit.
+
+All linked items must finish their eligibility checks before the first
+write. An incomplete read leaves the whole delivery unresolved. Writes
+have separate receipts, so a later write failure preserves completed
+siblings and leaves the uncertain write pending for reconciliation.
+
+Successful processing removes the delivery. Keep the receipts directory
+across restarts to suppress redelivery even if an item is reopened.
+An unresolved delivery stays in the inbox and logs to stderr while other
+items continue. A `.read` receipt reserves the merge budget before the first
+read, across duplicate deliveries, changed references and restarts. Keep it
+even after a timeout. Forgejo can resume a legacy reservation once when the
+ordered targets and merge evidence match exactly. It skips verified completed
+receipts and creates an exclusive `.started` receipt before any tracker lookup.
+Keep this receipt alongside `.read`. If processing stops after that claim,
+reconcile unresolved reads manually. A pending receipt
+means the write outcome needs review.
+Check the item's history against the receipt before marking it complete
+by removing the pending suffix. A pending receipt alone never authorizes replay.
+
+### Provision the optional merge webhook command
+
+The wheel includes a one-request stdin adapter. Installation starts no service,
+adds no hooks and enables no lifecycle writes. Attach it only to a reviewed
+ingress with TLS, bounded concurrency, request timeouts and access controls.
+The tick already observes recent merges and needs no webhook. This adapter is
+an optional second source. It queues deliveries and never starts a tick.
+Keep both routes disabled until the installed forge versions, credentials,
+directory custody, tracker permissions and offline tests have been verified.
+
+1. Prepare independent GitHub and Forgejo lifecycle configs with explicit
+   `forge`, exact `repos`, trusted authors, item prefixes, `graph`, `quipu_url`,
+   `sd` and different absolute `merge_inbox` paths. Set `forgejo_url` for
+   Forgejo. Use one stable service UID per route for both processes, umask
+   077 and private persistent local storage supporting flock, hard links and
+   directory fsync. Reuse the 0700 inbox already admitted for that forge and
+   graph, keeping its cursors and receipts, or precreate an empty one under
+   trusted parents without symlinks. Write a private regular `.merge-route`
+   file containing the lowercase forge, LF, exact graph URI, LF. For example
+   use `printf '%s\n' github https://tracker.example/project` as its content.
+   Never reuse a directory for a different graph or forge. Only the adapter
+   and its matching lifecycle tick may write there.
+2. Use a separate high-entropy webhook secret for each route, independent
+   of API and tracker tokens. Mount outside the inbox as an absolute,
+   single-link regular file owned by the service UID, mode 0400 or 0600.
+   Use 32 to 4096 bytes including any terminal LF, with at least 32 bytes
+   after removing one optional LF. Keep command arguments and config paths
+   fixed by the supervisor. Do not pass secret values in arguments or logs.
+3. Accept only POST application/json pull request hooks. Reject repeated
+   headers, ambiguous framing, encoded bodies and requests over 1 MiB before
+   invoking the adapter. Pipe the exact body bytes to stdin through EOF.
+   Start with a clean environment and map only the three headers for the
+   fixed route to CGI variables (uppercase, replace hyphens by underscores
+   and prepend `HTTP_`). Never use a request to choose a route's config,
+   executable, environment names or credential.
+
+| Route | Event header | Delivery UUID header | HMAC-SHA256 over raw bytes |
+| --- | --- | --- | --- |
+| [GitHub](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) | X-GitHub-Event | X-GitHub-Delivery | X-Hub-Signature-256 with `sha256=` plus lowercase hex |
+| [Forgejo](https://forgejo.org/docs/latest/user/repository/webhooks/) | X-Forgejo-Event | X-Forgejo-Delivery | X-Forgejo-Signature with plain lowercase hex |
+
+Example fixed commands for the installed Python environment:
+
+```sh
+python -I -m merge_webhook --forge github --config /etc/chaski/github.yaml --secret-file /run/credentials/github-hook
+python -I -m merge_webhook --forge forgejo --config /etc/chaski/forgejo.yaml --secret-file /run/credentials/forgejo-hook
+```
+
+Require `pull_request`, a closed merged PR matching the tick's targeting
+policy and a signed `pull_request.merged_at` within five minutes past or
+30 seconds future. Keep clocks synchronized. No backfill. Confirm actual
+header and payload shapes before activation. Never substitute compatibility
+headers or relax signature verification. Suppress request, header, body,
+environment and credential logging. Exit 0 acknowledges durable admission,
+not tracker success. Exit 1 rejects input or policy. Exit 2 indicates input
+unavailability, duplicate or uncertain publication. Record only coarse
+outcome counts and reconcile uncertain results privately before any retry.
+
+The producer reserves `.delivery-*` and `.pr-*` before linking a synced
+temporary file as `webhook-*.json`. Preserve both sets of reservations,
+`.merge-route`, `*.cursor`, queued files and the consumer's entire `receipts/`
+together across upgrades and restarts. Monitor disk capacity. A crash can leave
+reservations without a queued file or an orphan `.incoming-*`. Stop both
+processes and compare reservations, receipts and tracker history before
+manual reconciliation. Never promote a temporary file or clear reservations
+automatically.
+
+A merge can arrive through both the webhook and the tick's scan. Both use the
+same receipts, so the second delivery causes no further tracker access after
+the first completes. The tick refuses to run while `.merge-route` names
+another forge or graph, or is missing with webhook deliveries queued.
+
+For rollback, disable ingress first and let a tick drain queued deliveries.
+Ordinary ticks keep observing merges, so leave `merge_inbox` configured.
+Removing it also stops that observation. To stop all merge processing, stop
+both processes, preserve a private snapshot and then remove the key. Revoke or
+rotate each hook credential separately with its route stopped. Review
+outstanding deliveries and pending receipts before any reactivation. Rolling
+back code does not undo tracker writes.

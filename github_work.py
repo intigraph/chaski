@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+from forge_providers import provider_for, triage_provider
 import github_routes as gr
 import pr_lifecycle as pl
 
@@ -100,7 +101,8 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
         raise RequestError(f"evidence schema is not {gr.SCHEMA}")
     item = req.get("item")
     kind, repo, subject, revision = gr.parse_item(item)
-    forge = "forgejo" if item.startswith("forgejo:") else "github"
+    forge = item.partition(":")[0]
+    provider = provider_for(forge)
     if req.get("forge", "github") != forge:
         raise RequestError("forge discriminator disagrees with request identity")
     rid = gr.request_id(item)
@@ -145,9 +147,9 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
         if req.get("route") != "spawn":
             raise RequestError("triage requires the ephemeral task route")
         rules = cfg.repos[repo]
-        if not rules.triage_enabled or (forge == "forgejo") != bool(rules.forgejo_url):
+        if not rules.triage_enabled or provider is not triage_provider(rules):
             raise RequestError("triage disabled or forge differs from configured repository")
-        origin = rules.forgejo_url or "https://github.com"
+        origin = provider.origin(rules.forgejo_url)
         run_url = re.compile(re.escape(f"{origin}/{repo}/actions/runs/") + r"[1-9][0-9]*(?:/attempts/[1-9][0-9]*)?")
         if (facts.get("repo") != repo or subject != f"branch/{cfg.repos[repo].default_branch}"
                 or not gr.SHA.fullmatch(revision) or facts.get("head_sha") != revision
@@ -155,8 +157,7 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
             raise RequestError("triage request without its exact default-branch sha")
         failed = facts.get("failed")
         if (not isinstance(failed, list) or not failed
-                or any(not isinstance(run, dict) or run.get("type") != (
-                    "ForgejoWorkflowRun" if forge == "forgejo" else "GitHubWorkflowRun")
+                or any(not isinstance(run, dict) or run.get("type") != provider.workflow_type
                        or run.get("name") not in cfg.repos[repo].required_checks
                        or run.get("conclusion") not in {"failure", "timed_out"}
                        or not isinstance(run.get("url"), str) or not run_url.fullmatch(run["url"])
@@ -414,7 +415,7 @@ def item_body(req: dict) -> str:
                  if req.get('route') in {'crew', 'administrator'} else
                  "Report through `st agent spawn --report`.")
     procedure = REVERT_PROCEDURE if req["kind"] == "triage" else ""
-    forge = "Forgejo" if req.get("forge") == "forgejo" else "GitHub"
+    forge = provider_for(req.get("forge", "github")).label
     return (procedure + f"Work request filed by chaski's {forge} routing rules.\n"
             "The JSON below is the handoff contract (chaski docs/github-routing.md): the job works on\n"
             "exactly `revision` (the head sha for PR jobs). " + reporting + "\n\n"
@@ -423,12 +424,18 @@ def item_body(req: dict) -> str:
 
 def _triage_read(rules: gr.RepoConfig, endpoint: str):
     path = f"repos/{rules.name}/{endpoint}"
-    if rules.forgejo_url:
-        reader = pl.Config(repos=(rules.name,), forge="forgejo", forgejo_url=rules.forgejo_url)
-        try:
-            return pl._forgejo_get(reader, path)
-        except RuntimeError as exc:
-            raise Refused("Forgejo triage merge identity read failed") from exc
+    return triage_provider(rules).triage_read(rules, path, _github_triage, _forgejo_triage)
+
+
+def _forgejo_triage(rules, path):
+    reader = pl.Config(repos=(rules.name,), forge="forgejo", forgejo_url=rules.forgejo_url)
+    try:
+        return pl._forgejo_get(reader, path)
+    except RuntimeError as exc:
+        raise Refused("Forgejo triage merge identity read failed") from exc
+
+
+def _github_triage(path):
     response = _run(["gh", "api", "--hostname", "github.com", path], timeout=60)
     if response.returncode:
         raise Refused("triage merge identity read failed")
@@ -452,7 +459,7 @@ def _merge_parents(rules: gr.RepoConfig, sha: str) -> list[str]:
     # Read the moving ref last. This observation cannot authorize a later write.
     branch = _triage_read(rules, "branches/" + quote(rules.default_branch, safe=""))
     tip = branch.get("commit") if isinstance(branch, dict) else None
-    key = "id" if rules.forgejo_url else "sha"
+    key = triage_provider(rules).branch_oid
     if (not isinstance(tip, dict) or branch.get("name") != rules.default_branch
             or tip.get(key) != sha):
         raise Refused("triage revision is not the verified default-branch tip")
@@ -463,18 +470,15 @@ def triage_merge(req: dict, cfg: gr.Config) -> dict:
     """Resolve the exact merged PR and its first parent before recruitment."""
     repo, sha = req["repo"], req["revision"]
     rules = cfg.repos[repo]
-    origin = rules.forgejo_url or "https://github.com"
-    if rules.forgejo_url:
-        pulls = [_triage_read(rules, f"commits/{sha}/pull")]
-    else:
-        pulls = _triage_read(rules, f"commits/{sha}/pulls?per_page=100")
+    provider = triage_provider(rules)
+    origin = provider.origin(rules.forgejo_url)
+    pulls = provider.related_pulls(_triage_read, rules, sha)
     if not isinstance(pulls, list) or len(pulls) >= 100 or any(not isinstance(p, dict) for p in pulls):
         raise Refused("triage merge identity is malformed or truncated")
     matches = []
     for pull in pulls:
         base = pull.get("base") or {}
-        if (pull.get("merge_commit_sha") == sha and pull.get("merged_at")
-                and (not rules.forgejo_url or pull.get("merged") is True)
+        if (pull.get("merge_commit_sha") == sha and provider.merged(pull)
                 and pull.get("state") == "closed" and isinstance(base, dict)
                 and base.get("ref") == cfg.repos[repo].default_branch
                 and isinstance(base.get("repo"), dict) and base["repo"].get("full_name") == repo):
@@ -489,7 +493,7 @@ def triage_merge(req: dict, cfg: gr.Config) -> dict:
             or not isinstance(pull.get("title"), str) or not pull["title"]):
         raise Refused("triage merge identity or failure chronology is unknown")
     parents = _merge_parents(rules, sha)
-    path = "pulls" if rules.forgejo_url else "pull"
+    path = provider.pull_route
     return {"first_parent": parents[0], "parent_count": len(parents),
             "pr": pull["number"], "merge_sha": sha, "merged_at": pull["merged_at"],
             "title": pull["title"], "url": f"{origin}/{repo}/{path}/{pull['number']}"}
@@ -513,9 +517,16 @@ class SeedsItems:
     def find(self, req: dict) -> str | None:
         p = _run([*self.prefix, "list", "-l", dedupe_label(req["request_id"]), "--all", "--json", "--limit", "0"],
                  self.env)
-        if p.returncode != 0:
-            raise Refused(f"sd list failed: {(p.stderr or p.stdout).strip()[:200]}")
-        issues = json.loads(p.stdout or "{}").get("issues") or []
+        if p.returncode:
+            raise Refused("sd list failed, check tracker scope and reader credentials")
+        if p.stderr.strip() and not pl.successful_read_span(p.stderr.encode(), "list"):
+            raise Refused("sd list returned diagnostics, completeness unknown")
+        try:
+            issues = pl.complete_tracker_page(json.loads(p.stdout), 0)
+            if any(not isinstance(row["id"], str) or not row["id"].strip() for row in issues):
+                raise ValueError("invalid issue id")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Refused("sd list returned an incomplete or invalid page") from exc
         return issues[0]["id"] if issues else None
 
     def create(self, req: dict) -> str:

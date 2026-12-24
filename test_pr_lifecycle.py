@@ -337,7 +337,8 @@ def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tm
     assert len(calls) == 2
     assert asked == [("repo_review_mode", {"repo": "scbrown/pixelsrc"})]
     assert pl.check_state(prs[0]) == "green"
-    [record] = pl.records(cfg, prs, NOW)
+    [record, attention] = pl.records(cfg, prs, NOW)
+    assert attention["evidence"] == "unbound-pr"
     sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
     sink.deliver(record)
     action = json.loads(sink.path.read_text())
@@ -814,7 +815,7 @@ def test_forgejo_pagination_and_failed_details_never_emit():
 def test_forgejo_configuration(tmp_path):
     text = "repos: [owner/infra]\nforge: forgejo\nforgejo_url: https://forge.example\n"
     cfg = pl.load_config(_write(tmp_path, text))
-    assert cfg.forge == "forgejo" and cfg.forgejo_token_env == "FORGEJO_TOKEN"
+    assert (cfg.forge, cfg.forgejo_token_env) == ("forgejo", "FORGEJO_TOKEN")
     for bad in ("https://user:secret@forge.example", "file:///tmp/x", "https://forge.example/a",
                 "https://forge.example?token=secret", ""):
         with pytest.raises(pl.ConfigError):
@@ -848,7 +849,7 @@ def test_forgejo_cli_selects_reader_and_failure_prints_no_records(tmp_path, monk
     monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: reader(cfg, get))
     assert pl.main(["--config", str(config)]) == 0
     [record] = json.loads(capsys.readouterr().out)
-    assert record["action"]["forge"] == "forgejo"
+    assert record["action"]["forge"] == FJ.forge
 
     def failed(cfg):
         raise RuntimeError("incomplete read")
@@ -1184,13 +1185,18 @@ def test_draft_unknown_and_parked_do_not_affect_review(tmp_path):
 
 def test_draft_reoffers_without_duplicate_or_starvation(tmp_path):
     prs = [draft(), draft(number=2)] + [draft(number=n, head_ref="topic", title="work") for n in (3, 4)]
-    first = pl.records(draft_config(tmp_path), prs, NOW)
+    def offers(cfg, now=NOW):
+        rows = pl.records(cfg, prs, now)
+        assert [r["item"] for r in rows if r["verdict"] == "WAIT"] == [
+            f"{CFG.repos[0]}#{n}:unbound" for n in (3, 4)]
+        return [r for r in rows if r["verdict"] == "READY"]
+
+    first = offers(draft_config(tmp_path))
     assert [r["action"]["pr"] for r in first] == [1354, 3]
-    cfg = draft_config(tmp_path, recruits_last_hour=5)
-    assert len(pl.records(cfg, prs, NOW)) == 1
-    assert not pl.records(draft_config(tmp_path, recruits_last_hour=6), prs, NOW)
+    assert len(offers(draft_config(tmp_path, recruits_last_hour=5))) == 1
+    assert not offers(draft_config(tmp_path, recruits_last_hour=6))
     cfg = draft_config(tmp_path, offered=[r["event_id"] for r in first], recruits_last_hour=2)
-    again = pl.records(cfg, prs, NOW + dt.timedelta(minutes=1))
+    again = offers(cfg, NOW + dt.timedelta(minutes=1))
     assert [r["action"]["pr"] for r in again] == [1354, 3, 4]
     emitter = em.Emitter(label="lifecycle", owner="example", interval_s=120, command=["true"],
                          event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
@@ -1296,9 +1302,10 @@ def test_forgejo_churn_preempts_green_merge_and_backstop():
     get, _, _ = forgejo_api(reviews=reviews, statuses=[FJ_GREEN])
     routed, ordinary = pl.forgejo_prs(cfg, get)
     [record] = pl.records(cfg, [routed], NOW)
-    assert record["action"]["forge"] == "forgejo" and record["work_kind"] == "lead"
+    assert record["action"]["forge"] == FJ.forge and record["work_kind"] == "lead"
     assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
     row = backstop.classify(cfg, backstop.Settings(), routed, NOW)
+    assert row["forge"] == cfg.forge
     assert row["class"] == "review-churn" and row["job"] is None
 
 
@@ -1396,3 +1403,1040 @@ def test_only_change_request_cap_exhaustion_reaches_the_lead():
     assert all(r["action"]["job"] != "lead" for r in pl.records(ROUTED, [below], NOW))
     [record] = pl.records(ROUTED, [at_cap], NOW)
     assert (record["action"]["job"], record["action"]["lead"]) == ("lead", "maintainer")
+
+
+@pytest.mark.parametrize("login,branch,mode,expected", [
+    ("app/github-actions", "release-please--branches--main--components--rikuy", "none", "auto-merge"),
+    ("github-actions[bot]", "release-please--branches--main", "non-author", "review"),
+    ("github-actions", "release-plz-2026-11-27", "none", "auto-merge"),
+])
+def test_actions_release_lifecycle(monkeypatch, login, branch, mode, expected):
+    cfg = replace(CFG, repos=("intigraph/rikuy",), quipu_url="http://example.test")
+    listed = {"number": 131, "title": "chore(main): release rikuy 0.13.0",
+              "headRefName": branch, "headRefOid": H1, "isDraft": False, "isCrossRepository": False,
+              "isInMergeQueue": False, "authorAssociation": "NONE",
+              "author": {"login": login, "__typename": "Bot"}}
+    checks = [{"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": "SUCCESS",
+               "isRequired": True} for name in ("build", "lint", "test", "docs")]
+    contexts = {"nodes": checks, "pageInfo": {"hasNextPage": False}}
+    empty = {"nodes": [], "pageInfo": {"hasPreviousPage": False}}
+    files = file_inventory(*({"path": path, "changeType": "MODIFIED"} for path in
+                             (".release-please-manifest.json", "CHANGELOG.md", "Cargo.toml", "Cargo.lock")))
+    detail = {**listed, "state": "OPEN", "files": files, "reviews": empty, "comments": empty,
+              "commits": {"nodes": [{"commit": {"oid": H1, "statusCheckRollup": {"contexts": contexts}}}]}}
+
+    def graphql(c, query):
+        assert "isCrossRepository" in query and "headRefOid" in query and "headRefName" in query
+        if "pullRequests(states: OPEN" in query:
+            return {"r0": {"pullRequests": {"nodes": [listed]}}}
+        return {"p0": {"pullRequest": detail}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    prs = pl.list_open(cfg)
+    assert pl.skipped(cfg, prs[0])
+    enriched = pl.add_review_modes(cfg, pl.add_details(cfg, prs), ask=lambda *_: [{"mode": mode}])
+    [record] = pl.records(cfg, enriched, NOW)
+    assert pl.unbound_attention(replace(cfg, unbound_triage=True), enriched + prs, NOW) == []
+    assert record["action"]["job"] == expected
+    assert record["action"]["pr"] == 131
+    assert record["action"]["head"] == H1
+
+    for change in ({"headRefOid": H2}, {"isCrossRepository": True}, {"isDraft": True},
+                   {"files": {**files, "pageInfo": {"hasNextPage": True}}},
+                   {"files": file_inventory({"path": "Cargo.toml", "changeType": "RENAMED"})},
+                   {"files": file_inventory(*files["nodes"], {"path": "src/lib.rs", "changeType": "MODIFIED"})}):
+        original = detail
+        detail = {**original, **change}
+        assert pl.records(cfg, pl.add_details(cfg, prs), NOW) == []
+        detail = original
+
+
+@pytest.mark.parametrize("changes", [
+    {"author": "visitor", "author_is_bot": False}, {"author": "other[bot]"},
+    {"cross_repository": True}, {"cross_repository": None}, {"head_ref": "fix/ci"},
+])
+def test_release_lookalikes_cannot_recruit(changes):
+    candidate = pr(author="github-actions[bot]", author_is_bot=True, author_association="NONE",
+                   head_ref="release-please--branches--main", cross_repository=False, release_head=H1)
+    candidate.update(changes)
+    assert not pl.release_candidate(CFG, candidate)
+    assert jobs(candidate) == []
+
+
+def test_unbound_inventory_and_opt_in_triage(tmp_path):
+    cfg = pl.load_config(_write(tmp_path, "repos: [example/repo]\nunbound_triage: true\nunbound_hours: 2\n"))
+    p = pr(repo="example/repo", title="Fix", head_ref="topic", updated_at=NOW.isoformat(),
+           cross_repository=False)
+    [attention] = pl.records(cfg, [], NOW, inventory=[p])
+    assert attention == {"item": "example/repo#1354:unbound", "work_kind": "attention",
+                         "verdict": "WAIT", "evidence": "unbound-pr"}
+    later = NOW + dt.timedelta(hours=2)
+    task, due = pl.records(cfg, [p], later)
+    assert due["evidence"] == "unbound-triage-due"
+    assert task["action"]["reason"] == "unbound-triage"
+    emitter = em.Emitter(label="pr-lifecycle", owner="owner", interval_s=120, command=["true"],
+                         from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    assert em.observe(conn, emitter, [attention], 1) == []
+    assert em.observe(conn, emitter, [task, due], 2) == [task["event_id"]]
+    assert em.observe(conn, emitter, [task, due], 3) == []
+    for change in (dict(cross_repository=True), dict(author_association="NONE"), dict(merged=True)):
+        assert not pl.unbound_attention(cfg, [dict(p, **change)], later)
+    for change in (dict(updated_at=None), dict(labels=["hold"], labels_complete=True),
+                   dict(draft=True), dict(head=H2), dict(comments_complete=False)):
+        assert all(row.get("action", {}).get("reason") != "unbound-triage"
+                   for row in pl.records(cfg, [dict(p, **change)], later))
+
+
+def test_shared_login_change_request_preempts_unbound_triage_and_merge():
+    cfg = replace(CFG, trusted_logins=CFG.verdict_logins, verdict_logins=frozenset(), unbound_triage=True)
+    p = pr(title="Fix", head_ref="topic", updated_at=(NOW - dt.timedelta(days=3)).isoformat(),
+           cross_repository=False, review_mode="none", comments=[verdict("REQUEST CHANGES", H1)])
+    fix, due = pl.records(cfg, [p], NOW)
+    assert due["work_kind"] == "triage"
+    assert fix["action"]["job"] == "task" and fix["action"]["reason"] == "changes-requested"
+    assert fix["action"]["item"] is None
+    for comment in (verdict("APPROVE", H1), verdict("REQUEST CHANGES", H2),
+                    verdict("REQUEST CHANGES", H1, login="outside")):
+        assert pl.head_verdicts(cfg, dict(p, comments=[comment])) == []
+
+
+def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypatch, tmp_path, capsys):
+    config = _write(tmp_path, "repos: [example/repo]\ntrusted_logins: [author]\nunbound_triage: true\n")
+    stamp = "2020-01-01T00:00:00Z"
+    listed = {"number": 1, "headRefOid": H1, "headRefName": "topic", "updatedAt": stamp,
+              "isCrossRepository": False, "isInMergeQueue": False, "author": {"login": "author"}, "isDraft": False}
+    detail = {"state": "OPEN", "isDraft": False, "updatedAt": stamp,
+              "commits": {"nodes": [{"commit": {"oid": H1}}]},
+              "reviews": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+              "comments": {"nodes": [{"author": {"login": "author"}, "createdAt": stamp,
+                                      "body": f"REQUEST CHANGES at head {H1}"}],
+                           "pageInfo": {"hasPreviousPage": False}}}
+
+    def graphql(cfg, query):
+        assert "updatedAt" in query
+        if "pullRequests(" in query:
+            assert "isCrossRepository" in query
+            return {"r0": {"pullRequests": {"nodes": [listed]}}}
+        return {"p0": {"pullRequest": detail}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    assert pl.main(["--config", str(config)]) == 0
+    fix, attention = json.loads(capsys.readouterr().out)
+    assert fix["action"]["reason"] == "changes-requested"
+    assert attention["work_kind"] == "triage"
+    detail["updatedAt"] = "2020-01-02T00:00:00Z"
+    assert pl.main(["--config", str(config)]) == 0
+    assert json.loads(capsys.readouterr().out) == [attention]
+
+
+def merged_event():
+    repo = {"full_name": "example/project"}
+    return {"action": "closed", "repository": repo, "pull_request": {
+        "state": "closed", "merged": True, "number": 12, "merge_commit_sha": H2,
+        "base": {"repo": repo}, "head": {"ref": "fix/demo-aa.2", "sha": H1, "repo": repo},
+        "labels": [],
+        "user": {"login": "dev"}, "title": "Finish demo-dd", "body": "demo-aa.2 and demo-aa.2"}}
+
+
+def merge_row(item, **changes):
+    row = dict(id=item, status="open", issue_type="task", revision=1, labels=[], defer_until=None,
+               description=None, notes=None, acceptance_criteria=None, dependencies=[], dependents=[],
+               dependency_count=0, gates=dict(status="exact", gates=[]),
+               external_blockers=dict(status="exact", blockers=[]))
+    return {**row, **changes}
+
+
+def merge_reads(row, children=()):
+    return {
+        "show": [row],
+        "list": dict(issues=[dict(row, dependent_count=len(row["dependents"]))],
+                     total=1, limit=1, offset=0, has_more=False),
+        "search": dict(issues=list(children), total=len(children), limit=100, offset=0,
+                       has_more=False, hidden_closed_count=0),
+    }
+
+
+def read_span(op):
+    return (f"sd read-stream: phase_span side=client category={op} "
+            "connect_ms=0 connect_to_reply_ms=1002 observed_ms=1003 failed=false\n").encode()
+
+
+@pytest.mark.parametrize("stderr", [
+    read_span("list"), read_span("show").replace(b"false", b"true"),
+    read_span("show") + b"warning", read_span("show") * 2,
+    read_span("show").replace(b"1002", b"unknown"),
+])
+def test_unverified_read_retains_reservation(tmp_path, monkeypatch, stderr):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    delivery = tmp_path / "event.json"
+    delivery.write_text(json.dumps(merged_event()))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[5])
+        doc = dict(schema="tracker-result/v1", ok=True, graph=cfg.graph, operation="show",
+                   data=[merge_row("demo-aa.2")], tasks=["demo-aa.2"], exit_code=0,
+                   error=None, phase="PREPARE", mutation_outcome="NOT_APPLICABLE")
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc).encode(), stderr)
+
+    monkeypatch.setattr(pl.subprocess, "run", run)
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    assert calls == ["show"]
+    assert delivery.exists()
+    assert [path.suffix for path in (tmp_path / "receipts").iterdir()] == [".read"]
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+@pytest.mark.parametrize("read_phase", ["PREPARE", "READ"])
+@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("proof", [None, "After: verify rollout"])
+def test_merge_tick(tmp_path, monkeypatch, forge, read_phase, proof, slow):
+    config = tmp_path / "config.yaml"
+    inbox = tmp_path / "events"
+    inbox.mkdir()
+    config.write_text(f"""repos: [example/project]
+forge: {forge}
+forgejo_url: https://git.example
+trusted_logins: [dev]
+item_prefixes: [demo]
+quipu_url: https://tracker.example
+graph: https://tracker.example/project
+merge_inbox: {inbox}
+""")
+    monkeypatch.setattr(pl, "list_open", lambda cfg: [])
+    monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: [])
+    writes = []
+
+    calls = []
+
+    def run(cmd, **kwargs):
+        assert cmd[:5] == ["sd", "--quipu", "https://tracker.example", "--graph", "https://tracker.example/project"]
+        assert cmd[-1] == "--result-json"
+        args = cmd[5:-1]
+        op = args[0]
+        calls.append(op)
+        tasks = []
+        write = op in ("comments", "close")
+        if op == "show":
+            tasks = [args[1]]
+            data = [merge_row(args[1], description=proof)]
+        elif op == "list":
+            assert args == ["list", "--id", args[2], "--deferred", "--limit", "1"]
+            data = merge_reads(merge_row(args[2]))["list"]
+        elif op == "search":
+            assert args == ["search", "demo-aa.2", "--full", "--deferred", "--limit", "100"]
+            data = merge_reads(merge_row(args[1]))["search"]
+        elif op == "close":
+            tasks = [args[1]]
+            writes.append(args)
+            data = [merge_row(args[1], status="closed", tx=2)]
+        else:
+            assert args[:2] == ["comments", "add"]
+            op = "comments add"
+            tasks = [args[2]]
+            writes.append(args)
+            data = dict(issue_id=args[2], text=args[3], tx=2)
+        doc = dict(schema="tracker-result/v1", ok=True, graph=cmd[4], data=data, operation=op, tasks=tasks,
+                   operation_id="a" * 32, recovery=None, reconcile="No automatic retry or store/credential change",
+                   exit_code=0, error=None, phase="WRITE" if write else read_phase,
+                   mutation_outcome="COMMITTED" if write else "NOT_APPLICABLE")
+        stderr = read_span(op) if slow and op in ("show", "list") else b""
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(doc).encode(), stderr)
+
+    monkeypatch.setattr(pl.subprocess, "run", run)
+    delivery = inbox / "event.json"
+    for _ in range(2):
+        delivery.write_text(json.dumps(merged_event()))
+        assert pl.main(["--config", str(config)]) == 0
+        evidence = f"{forge} example/project#12 head {H1} -> merged {H2}"
+        assert not delivery.exists()
+        expected = (["comments", "add", "demo-aa.2", f"{evidence}. Awaiting post-merge acceptance."]
+                    if proof else ["close", "demo-aa.2", "--reason", evidence])
+        assert calls == ["show", "list", "search", expected[0]]
+        assert writes == [expected]
+
+
+@pytest.mark.parametrize("changes", [
+    {"phase": "WRITE"}, {"phase": "INPUT"}, {"phase": None}, {"ok": False},
+    {"mutation_outcome": "COMMITTED"}, {"graph": "https://other.example"},
+    {"tasks": []}, {"operation": "search"}, {"exit_code": 1}, {"error": {}},
+    {"partial": True}, {"truncated": True},
+    {"phase": "PREPARE", "operation": "close", "mutation_outcome": "COMMITTED"},
+    {"phase": "PREPARE", "operation": "comments add", "mutation_outcome": "COMMITTED"},
+    {"phase": "WRITE", "operation": "close", "mutation_outcome": "UNKNOWN"},
+])
+def test_tracker_rejects_unverified_envelope(monkeypatch, changes):
+    item = "demo-aa"
+    cfg = replace(CFG, graph="https://tracker.example/project")
+    args = ("show", item)
+    data = [merge_row(item)]
+    if changes.get("operation") == "close":
+        args = ("close", item, "--reason", "merged")
+        data = [merge_row(item, status="closed")]
+    elif changes.get("operation") == "comments add":
+        args = ("comments", "add", item, "merged")
+        data = dict(issue_id=item, text="merged")
+    doc = dict(schema="tracker-result/v1", ok=True, graph=cfg.graph, data=data, operation="show",
+               tasks=[item], exit_code=0, error=None, phase="PREPARE", mutation_outcome="NOT_APPLICABLE")
+    doc.update(changes)
+    result = pl.subprocess.CompletedProcess([], 0, json.dumps(doc), "")
+    monkeypatch.setattr(pl.subprocess, "run", lambda *a, **kw: result)
+    with pytest.raises(RuntimeError, match="unverified tracker result"):
+        pl.tracker(cfg, *args)
+
+
+@pytest.mark.parametrize("rc, stderr, error", [
+    (0, "", json.JSONDecodeError), (1, "", RuntimeError), (0, "diagnostic", RuntimeError),
+])
+def test_tracker_rejects_bad_output(monkeypatch, rc, stderr, error):
+    result = pl.subprocess.CompletedProcess([], rc, "{", stderr)
+    monkeypatch.setattr(pl.subprocess, "run", lambda *a, **kw: result)
+    with pytest.raises(error):
+        pl.tracker(CFG, "show", "demo-aa")
+
+
+@pytest.mark.parametrize("body", ["demo-bb demo-cc demo-dd demo-ee demo-ff", "x" * 20000 + " demo-bb"])
+def test_merge_ambiguous_retained(tmp_path, monkeypatch, capsys, body):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    event = merged_event()
+    event["pull_request"]["body"] = body
+    delivery = tmp_path / "event.json"
+    delivery.write_text(json.dumps(event))
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    pl.drain_merges(cfg)
+    assert json.loads(delivery.read_text()) == event
+    assert "ambiguous" in capsys.readouterr().err
+    assert not list((tmp_path / "receipts").iterdir())
+
+
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize("failure", [None, "search", "close"])
+def test_linked_merge_budget(tmp_path, monkeypatch, capsys, count, failure):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    items = ["demo-aa.2", "demo-bb", "demo-cc", "demo-dd", "demo-ee"][:count]
+    event = merged_event()
+    event["pull_request"]["body"] = " ".join(items + items)
+    calls = []
+
+    def track(cfg, cmd, *args):
+        item = args[1] if cmd == "list" else args[0]
+        calls.append((cmd, item))
+        if item == items[-1] and cmd == failure:
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        if cmd != "close":
+            return merge_reads(merge_row(item))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    delivery = tmp_path / "event.json"
+    for _ in range(2):
+        delivery.write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        assert delivery.exists() == bool(failure)
+    expected = [(cmd, item) for item in items for cmd in ("show", "list", "search")]
+    if failure != "search":
+        expected.extend(("close", item) for item in items)
+    assert calls == expected
+    receipts = tmp_path / "receipts"
+    assert not (receipts / ".natural-close").exists()  # retained delivery, not freshly observed
+    assert len(list(receipts.glob("*.pending"))) == int(failure == "close")
+    if failure == "close":
+        for _, key, _ in list(pl.merge_targets(cfg, event))[:-1]:
+            assert (receipts / key).exists()
+    if failure:
+        assert "unresolved merge" in capsys.readouterr().err
+
+    # A changed delivery for the same merge cannot start a new budget.
+    event["pull_request"]["body"] = "demo-zz"
+    delivery.write_text(json.dumps(event))
+    pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert calls == expected
+
+
+@pytest.mark.parametrize("failure", ["full", "partial", "paging", "timeout", "epic", "exact"])
+def test_merge_read_budget(tmp_path, monkeypatch, capsys, failure):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    calls = []
+    row = merge_row("demo-aa.2", issue_type="epic" if failure == "epic" else "task")
+    reads = merge_reads(row, [dict(id=f"other-{i}", status="open", parent=None) for i in range(100)]
+                        if failure == "full" else [])
+    reads["search"].update(partial=failure == "partial", has_more=failure == "paging")
+    reads["list"]["has_more"] = failure == "exact"
+
+    def read(cfg, cmd, *args):
+        calls.append(cmd)
+        if cmd == "search" and failure == "timeout":
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        return reads[cmd]
+
+    monkeypatch.setattr(pl, "tracker", read)
+    for name in ("first.json", "duplicate.json"):
+        (tmp_path / name).write_text(json.dumps(merged_event()))
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    expected = {"epic": ["show"], "exact": ["show", "list"]}
+    assert calls == expected.get(failure, ["show", "list", "search"])
+    assert len(list(tmp_path.glob("*.json"))) == 2
+    assert not list((tmp_path / "receipts").glob("*.pending"))
+    assert "unresolved merge" in capsys.readouterr().err
+
+
+def test_merge_unknown_write_is_not_repeated(tmp_path, monkeypatch, capsys):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    calls = []
+
+    def uncertain(cfg, *args):
+        calls.append(args[0])
+        if args[0] in ("show", "list", "search"):
+            item = args[2] if args[0] == "list" else args[1]
+            return merge_reads(merge_row(item, description="Acceptance: watch"))[args[0]]
+        if args[2] == "demo-aa.2":
+            raise RuntimeError("lost reply")
+
+    monkeypatch.setattr(pl, "tracker", uncertain)
+    (tmp_path / "event.json").write_text(json.dumps(merged_event()))
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    assert calls == ["show", "list", "search", "comments"]
+    assert list((tmp_path / "receipts").glob("*.pending"))
+    assert (tmp_path / "event.json").exists()
+    assert "unresolved merge" in capsys.readouterr().err
+
+
+def test_merge_requires_trusted_author_and_proven_merge():
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",))
+    event = merged_event()
+    assert not list(pl.merge_targets(cfg, event))
+    event["pull_request"]["author_association"] = "MEMBER"
+    assert len(list(pl.merge_targets(cfg, event))) == 1
+    event["pull_request"]["merged"] = False
+    assert not list(pl.merge_targets(cfg, event))
+
+
+@pytest.mark.parametrize("forge, ref, current", [
+    ("github", "https://github.com/example/project/pull/13", "example/project#13"),
+    ("github", "https://github.com/other/project/pull/12", "other/project#12"),
+    ("forgejo", "https://git.example/example/project/pulls/13", "example/project#13"),
+    ("github", "https://git.example/example/project/pulls/12", "example/project#12"),
+    ("github", "https://github.com/Example/project/pull/12/?view=1#discussion", None),
+    ("forgejo", "https://git.example/example/project/pulls/12", None),
+    ("github", "https://github.com/example/project/issues/13", None),
+    ("github", "https://unknown.example/example/project/pull/13", None),
+    ("github", None, None),
+    ("github", {}, "unresolved"),
+])
+def test_merge_external_ref(tmp_path, monkeypatch, forge, ref, current):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    forge=forge, forgejo_url="https://git.example", merge_inbox=str(tmp_path))
+    item = merged_event()["pull_request"]["head"]["ref"].split("/")[-1]
+    reads = merge_reads(merge_row(item, external_ref=ref))
+    writes = []
+
+    def tracker(cfg, op, *args):
+        if op in reads:
+            return reads.pop(op)
+        writes.append((op, *args))
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    delivery = tmp_path / "event.json"
+    for _ in range(2):
+        delivery.write_text(json.dumps(merged_event()))
+        pl.drain_merges(cfg)
+        if current == "unresolved":
+            assert delivery.exists() and not writes
+            continue
+        assert not delivery.exists()
+        action, = writes
+        if current:
+            assert action[:3] == ("comments", "add", item)
+            assert f"{forge} example/project#12" in action[3]
+            assert current in action[3].split("merged")[-1]
+        else:
+            assert action[:2] == ("close", item)
+
+
+@pytest.mark.parametrize("proof", ["Acceptance: receipt", "AFTER: check", "Proof: deploy and watch", "natural receipt"])
+def test_post_merge_proof_prevents_close(proof, monkeypatch):
+    row = merge_row("demo-aa", description=proof)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
+    assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12))[:3] == ("comments", "add", row["id"])
+
+
+@pytest.mark.parametrize("forge", ["github", "forgejo"])
+def test_observe_between_ticks(tmp_path, monkeypatch, forge):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    forge=forge, merge_inbox=str(tmp_path))
+    pr = merged_event()["pull_request"]
+    pr.update(merged_at=(NOW + dt.timedelta(seconds=5)).isoformat(),
+              updated_at=(NOW + dt.timedelta(seconds=6)).isoformat())
+    paths = []
+    partial = True
+
+    def read(config, path):
+        assert config.forge == forge
+        paths.append(path)
+        if path.endswith("/12"):
+            return pr
+        if path.endswith("page=1"):
+            assert "state=closed" in path
+            return [pr, dict(pr, number=11, merged_at=(NOW - dt.timedelta(days=1)).isoformat())]
+        if partial:
+            raise RuntimeError("partial")
+        return []
+
+    monkeypatch.setattr(pl, "_merge_get", read)
+    pl.observe_merges(cfg, NOW)
+    assert not paths
+    cursor, = tmp_path.glob("*.cursor")
+    baseline = cursor.read_bytes()
+    pl.observe_merges(cfg, NOW + dt.timedelta(minutes=5))
+    assert cursor.read_bytes() == baseline and not list(tmp_path.glob("*.json"))
+    partial = False
+    pl.observe_merges(cfg, NOW + dt.timedelta(hours=1))
+    delivery, = tmp_path.glob("*.json")
+    assert delivery.stat().st_mode & 0o777 == 0o600
+    delivered = json.loads(delivery.read_bytes())["pull_request"]
+    assert delivered["body"] == pr["body"] and "title" not in delivered
+    assert cursor.read_bytes() != baseline
+    assert paths.count("repos/example/project/pulls/12") == 2
+
+
+@pytest.mark.parametrize("change", [
+    {"labels": [{"name": "hold"}]}, {"labels": None}, {"user": {"login": "stranger"}},
+    {"head": {"ref": "demo-aa", "sha": H1, "repo": {"full_name": "other/fork"}}},
+    {"head": {"ref": "fix", "sha": H1, "repo": {"full_name": "example/project"}}, "body": ""},
+])
+def test_merge_binding(change):
+    event = merged_event()
+    event["pull_request"].update(change)
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"})
+    assert not list(pl.merge_targets(cfg, event))
+
+
+@pytest.mark.parametrize("child", [
+    dict(id="demo-aa.1.2", parent=None, status="deferred"),
+    dict(id="demo-zz", parent="demo-aa", status="blocked"),
+])
+def test_merge_open_child(monkeypatch, child):
+    row = merge_row("demo-aa")
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row, [child])[cmd])
+    assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12)) is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(labels=["hold"]), dict(defer_until="tomorrow"), dict(status="deferred"),
+    dict(dependents=[dict(id="demo-zz", status="deferred", dependency_type="parent-child")]),
+    dict(dependency_count=1, dependencies=[dict(id="demo-zz", status="open", dependency_type="blocks")]),
+])
+def test_merge_guard(monkeypatch, change):
+    row = merge_row("demo-aa", **change)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
+    assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12)) is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(has_more=True), dict(total=1), dict(offset=1), dict(limit=0), dict(total=False),
+    dict(truncated=True), dict(issues=[{}], total=1), dict(issues=None),
+])
+def test_merge_partial_page(monkeypatch, change):
+    reads = merge_reads(merge_row("demo-aa"))
+    reads["search"].update(change)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
+    with pytest.raises((ValueError, KeyError)):
+        pl.merge_action(CFG, "demo-aa", H2, ("example/project", 12))
+
+
+@pytest.mark.parametrize("change", [
+    dict(labels_complete=False), dict(dependents=None), dict(dependency_count=1),
+    dict(dependents=[dict(id="demo-zz", dependency_type="unknown", status="open")]),
+    dict(gates=dict(status="unknown")), dict(status="unknown"),
+])
+def test_merge_unknown_target(monkeypatch, change):
+    row = merge_row("demo-aa", **change)
+    monkeypatch.setattr(pl, "tracker", lambda *args: [row])
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, row["id"], H2, ("example/project", 12))
+
+
+def test_merge_missing_dependent(monkeypatch):
+    reads = merge_reads(merge_row("demo-aa"))
+    reads["list"]["issues"][0]["dependent_count"] = 1
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: reads[cmd])
+    with pytest.raises(ValueError):
+        pl.merge_action(CFG, "demo-aa", H2, ("example/project", 12))
+
+
+@pytest.mark.parametrize("forge, sort", [
+    ("github", "sort=updated&direction=desc&per_page=50"),
+    ("forgejo", "sort=recentupdate&limit=50"),
+])
+@pytest.mark.parametrize("proof, action", [("", "close"), ("Acceptance: verify", "comments")])
+def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, sort, proof, action):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    forge=forge, merge_inbox=str(tmp_path))
+    monkeypatch.setattr(pl, "load_config", lambda path: cfg)
+    monkeypatch.setattr(pl, "list_open", lambda cfg: [])
+    monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
+    now = dt.datetime.now(dt.timezone.utc)
+    pl.observe_merges(cfg, now - dt.timedelta(seconds=30))
+    pr = merged_event()["pull_request"]
+    at = (now - dt.timedelta(seconds=5)).isoformat()
+    pr.update(merged_at=at, updated_at=at)
+    writes = []
+
+    def read(path):
+        if path.endswith("/12"):
+            return pr
+        assert path.startswith(f"repos/example/project/pulls?state=closed&{sort}&page=")
+        return [pr] if path.endswith("page=1") else []
+
+    def github(cmd, **kwargs):
+        assert cmd[:-1] == ["gh", "api", "--hostname", "github.com"]
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(read(cmd[-1])).encode())
+
+    def tracker(config, cmd, *args):
+        if cmd in ("show", "list", "search"):
+            item = args[1] if cmd == "list" else args[0]
+            row = merge_row(item, description=proof)
+            return merge_reads(row)[cmd]
+        writes.append((cmd, args[0] if cmd == "close" else args[1]))
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    monkeypatch.setenv(cfg.forgejo_token_env, "fixture")
+    monkeypatch.setattr(pl, "_forgejo_get", lambda config, path: read(path))
+    monkeypatch.setattr(pl.subprocess, "run", github)
+    observation = tmp_path / "receipts" / ".natural-close"
+    for tick in range(2):
+        assert pl.main(["--config", "fixture.yaml"]) == 0
+        assert writes == [(action, "demo-aa.2")]
+        assert not list(tmp_path.glob("*.json"))
+        if action == "comments":
+            assert not observation.exists()
+            continue
+        row = json.loads(observation.read_bytes())
+        assert row["merged_at"] == at and pl.timestamp(row["closed_at"]) >= now
+        assert row["forge"] == forge and row["item"] == "demo-aa.2"
+        assert row["event"] == pl.event_id("example/project", 12, H1, f"{forge}:merged")
+        assert row["receipt"] == pl.event_id("example/project", 12, H1, f"{forge}:merged:demo-aa.2")
+        assert row["evidence"] == f"{forge} example/project#12 head {H1} -> merged {H2}"
+        if tick == 0:
+            original = row
+        else:
+            assert row == original
+
+
+def test_close_telemetry_does_not_affect_delivery(tmp_path, monkeypatch, capsys):
+    cfg = replace(CFG, merge_inbox=str(tmp_path))
+    calls = []
+    monkeypatch.setattr(pl, "merge_action", lambda cfg, item, evidence, merged: ("close", item, "--reason", evidence))
+    monkeypatch.setattr(pl, "tracker", lambda cfg, *args: calls.append(args[1]))
+    monkeypatch.setattr(pl, "_publish_json", lambda *args: (_ for _ in ()).throw(OSError()))
+    targets = [("demo-aa", "first", "reason"), ("demo-bb", "second", "reason")]
+    for _ in range(2):
+        pl.apply_merge(cfg, tmp_path, "event", targets, merged=("example/project", 12), observed=NOW.isoformat())
+    assert calls == ["demo-aa", "demo-bb"]
+    assert capsys.readouterr().err.count("close observation unavailable") == 2
+
+
+def test_merge_no_anonymous_forgejo(monkeypatch):
+    cfg = replace(CFG, forge="forgejo")
+    monkeypatch.delenv(cfg.forgejo_token_env, raising=False)
+    monkeypatch.setattr(pl, "_forgejo_get", lambda *args: pytest.fail("anonymous read"))
+    with pytest.raises(RuntimeError, match="authentication"):
+        pl._merge_get(cfg, "repos/example/project/pulls")
+
+
+@pytest.mark.parametrize("change", [{"merged": False}, {"merge_commit_sha": "bad"}, {"number": 15},
+                                    {"base": {"repo": {"full_name": "another/project"}}}])
+def test_unverified_merge_keeps_cursor(tmp_path, monkeypatch, change):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+    cursor, = tmp_path.glob("*.cursor")
+    before = cursor.read_bytes()
+    pr = merged_event()["pull_request"]
+    at = (NOW + dt.timedelta(seconds=1)).isoformat()
+    pr.update(merged_at=at, updated_at=at)
+    monkeypatch.setattr(pl, "_merge_get", lambda cfg, path: dict(pr, **change) if path.endswith("/12") else [pr])
+    pl.observe_merges(cfg, NOW + dt.timedelta(minutes=1))
+    assert cursor.read_bytes() == before
+    assert not list(tmp_path.glob("*.json"))
+
+
+def test_forgejo_full_inventory_with_overlapping_and_repeated_pages():
+    cfg = replace(FJ, repos=FJ.repos[:1])
+    get, _, detail = forgejo_api()
+    pages = [range(1, 26), range(1, 26), range(24, 48), []]
+
+    def inventory(cfg, path):
+        if "/pulls?" in path:
+            page = int(path.split("page=")[1])
+            return [{"number": n, "updated": page} for n in pages[page - 1]]
+        if path.split("/")[-1].isdigit():
+            return dict(detail, number=int(path.split("/")[-1]))
+        return get(cfg, path)
+
+    batches = [pl.forgejo_prs(cfg, inventory, tick=i) for i in range(2)]
+    assert [len(batch) for batch in batches] == [30, 17]
+    assert [p["number"] for batch in batches for p in batch] == list(range(1, 48))
+
+
+def test_forgejo_repeated_verdict_rows_and_unfinished_review_pages(capsys):
+    comment = {"id": 42, "user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
+               "created_at": "2026-01-01T00:00:00Z"}
+    get, calls, _ = forgejo_api(comments=[comment, comment])
+
+    def repeated(cfg, path):
+        if "/infra/pulls/7/reviews?" in path:
+            return [{"id": 1}]
+        return get(cfg, path)
+
+    pr, = pl.forgejo_prs(FJ, repeated)
+    assert pr["repo"] == "owner/config"
+    assert pl.head_verdicts(FJ, pr) == ["changes"]
+    assert len([path for path in calls if "/comments" in path]) == 1
+    assert "owner/infra#7: Forgejo pagination bound" in capsys.readouterr().err
+
+
+def test_forgejo_conflicting_comment_id_cannot_authorize_merge():
+    comment = {"id": 42, "user": {"login": "crew"}, "body": f"REQUEST CHANGES at head {H1}",
+               "created_at": "2026-01-01T00:00:00Z"}
+    assert fj_jobs(comments=[comment, dict(comment, body=f"APPROVE at head {H1}")],
+                   statuses=[{"id": 1, "context": "ci", "status": "success"}]) == []
+
+
+@pytest.fixture
+def publication(tmp_path):
+    cfg = pl.load_config(_write(tmp_path, f"""repos: [example/project]
+item_prefixes: [demo]
+trusted_logins: [dev]
+unbound_triage: true
+publication_dir: {tmp_path}
+"""))
+    name = "eph-task-test-12"
+    branch = f"wt/{name}"
+    binding = dict(repo=cfg.repos[0], pr=12, head=H1, branch=branch)
+    row = dict(name=name, job="task", forge="github", repo=cfg.repos[0], pr=12, item="demo-ab",
+               state="done", publication_binding=binding, publication=dict(binding, verified=True, final=True),
+               end_publication=dict(state="published", pr=12, head=H1, final=True))
+    path = tmp_path / f"{name}.json"
+    path.write_text(json.dumps(row))
+    path.chmod(0o600)
+    opened = pr(repo=cfg.repos[0], number=12, author="dev", author_association="NONE",
+                head_ref=branch, title="Fix", cross_repository=False,
+                updated_at=(NOW - dt.timedelta(days=3)).isoformat())
+    event = merged_event()
+    event["pull_request"].update(title="Fix", body="")
+    event["pull_request"]["head"]["ref"] = branch
+    return cfg, opened, event, path
+
+
+def test_publication_private_binding(publication, monkeypatch):
+    cfg, opened, event, path = publication
+    inventory = opened.copy()
+    del inventory["head"]
+    calls = []
+    read = pl._publication
+
+    def counted(*args):
+        calls.append(args)
+        return read(*args)
+
+    monkeypatch.setattr(pl, "_publication", counted)
+    action, = pl.records(cfg, [opened], NOW, inventory=[inventory])
+    assert len(calls) == 1
+    assert action["action"]["item"] == "demo-ab"
+    assert action["action"]["job"] == "review"
+    assert action["event_id"] == pl.event_id(cfg.repos[0], 12, H1, "review")
+    target, = pl.merge_targets(cfg, event)
+    assert target[:2] == ("demo-ab", pl.event_id(cfg.repos[0], 12, H1, "github:merged:demo-ab"))
+    assert list(pl.merge_targets(cfg, event)) == [target]
+    assert pl.seed_item(cfg, dict(opened, title="Fix demo-xy")) == "demo-xy"
+    event["pull_request"]["title"] = "Fix demo-xy"
+    assert not list(pl.merge_targets(cfg, event))
+    event["pull_request"]["body"] = "Closes demo-cd"
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-cd"]
+    event["pull_request"]["labels"] = [{"name": "hold"}]
+    assert not list(pl.merge_targets(cfg, event))
+
+
+@pytest.mark.parametrize("field,value", [
+    ("name", "other"), ("job", "review"), ("state", "live"), ("forge", "forgejo"),
+    ("item", "demo-ab demo-cd"), ("item", "other-ab"), ("pr", 13), ("repo", "other/project"),
+    ("publication_refusal", "refused"), ("publication.verified", 1), ("publication.final", False),
+    ("publication.head", H2), ("publication.branch", "wt/other"), ("publication.repo", "other/project"),
+    ("publication.pr", 13), ("publication_binding.head", H2), ("end_publication.state", "unpublished"),
+    ("end_publication.pr", 13), ("end_publication.head", H2), ("publication", None),
+])
+def test_publication_mismatch_preserves_triage(publication, field, value):
+    cfg, opened, event, path = publication
+    row = json.loads(path.read_text())
+    parent, _, key = field.rpartition(".")
+    (row[parent] if parent else row)[key] = value
+    path.write_text(json.dumps(row))
+    task, due = pl.records(cfg, [opened], NOW)
+    assert task["action"]["reason"] == "unbound-triage" and task["action"]["item"] is None
+    assert due["evidence"] == "unbound-triage-due"
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_publication_trust_and_unavailable_evidence(publication):
+    cfg, opened, event, path = publication
+    for change in (dict(cross_repository=True), dict(cross_repository=None), dict(author="stranger"),
+                   dict(head=H2), dict(head_ref_oid=None), dict(head_ref="wt/../other"), dict(number=13)):
+        assert pl.seed_item(cfg, dict(opened, **change)) is None
+    assert pl.seed_item(replace(cfg, publication_dir=None), opened) is None
+    event["pull_request"]["head"]["repo"] = {"full_name": "fork/project"}
+    assert not list(pl.merge_targets(cfg, event))
+    data = path.read_text()
+    for invalid in ('{"item":"demo-cd",' + data[1:], data[:-1], data + " " * 1048576):
+        path.write_text(invalid)
+        assert pl.seed_item(cfg, opened) is None
+    path.unlink()
+    assert pl.seed_item(cfg, opened) is None
+    other = path.with_suffix(".other")
+    other.write_text(data)
+    path.symlink_to(other)
+    assert pl.seed_item(cfg, opened) is None
+
+
+def test_publication_merge_delivery_once(publication, monkeypatch, tmp_path):
+    cfg, _, event, _ = publication
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    calls = []
+
+    def tracker(cfg, cmd, *args):
+        calls.append((cmd, args))
+        return merge_reads(merge_row("demo-ab")).get(cmd)
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    for i in range(2):
+        (inbox / f"{i}.json").write_text(json.dumps(event))
+        pl.drain_merges(replace(cfg, merge_inbox=str(inbox)))
+    assert [cmd for cmd, _ in calls] == ["show", "list", "search", "close"]
+    assert calls[-1][1][0] == "demo-ab"
+    assert not list(inbox.glob("*.json"))
+
+
+@pytest.fixture
+def sidecar(publication, monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg, opened, event, legacy = publication
+    path = legacy.with_suffix(".binding-v1.json")
+    row = dict(version=1, forge="github", repo="example/project", pr=12, branch="wt/eph-task-test-12",
+               head=H1, owner_job="eph-task-test-12", publisher_job="eph-task-next-13",
+               items=["demo-ab", "demo-cd.2"], verified=True, final=True)
+    path.write_text(json.dumps(row))
+    path.chmod(0o600)
+    return cfg, opened, event, path, row
+
+
+@pytest.mark.parametrize("repair_item", ["demo-ab", "demo-zz"])
+def test_publication_successor(sidecar, repair_item):
+    cfg, opened, event, path, row = sidecar
+    (path.parent / f"{row['publisher_job']}.json").write_text(json.dumps(dict(item=repair_item)))
+    path.write_text(json.dumps(dict(row, head=H2, items=["demo-ab"])))
+    assert pl.seed_item(cfg, opened) is None
+    opened.update(head=H2, head_ref_oid=H2)
+    event["pull_request"]["head"]["sha"] = H2
+    assert pl.seed_item(cfg, opened) == "demo-ab"
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-ab"]
+
+
+@pytest.mark.parametrize("change", [
+    dict(version=True), dict(version=2), dict(extra=None), dict(forge="forgejo"), dict(repo="other/project"),
+    dict(pr=12.0), dict(pr=13), dict(head=H1.upper()), dict(branch="wt/eph-task-next-13"),
+    dict(owner_job="eph-task-next-13"), dict(publisher_job="../bad"), dict(publisher_job=None),
+    dict(verified=1), dict(final=False), dict(items=[]), dict(items="demo-ab"), dict(items=["demo-ab", []]),
+    dict(items=["demo-ab", "demo-ab"]), dict(items=["other-ab"]), dict(items=[f"demo-a{i}" for i in range(6)]),
+])
+def test_publication_invalid_sidecar_blocks_legacy(sidecar, change):
+    cfg, opened, event, path, row = sidecar
+    path.write_text(json.dumps(dict(row, **change)))
+    assert pl.seed_item(cfg, opened) is None
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_publication_unsafe_sidecar(sidecar, monkeypatch):
+    cfg, opened, _, path, row = sidecar
+    data = json.dumps(row)
+    for invalid in ('{"version":1,' + data[1:], data[:-1], data + " " * 1048576, "[]"):
+        path.write_text(invalid)
+        assert pl.seed_item(cfg, opened) is None
+    path.write_text(data)
+    path.chmod(0o640)
+    assert pl.seed_item(cfg, opened) is None
+    path.chmod(0o600)
+    path.parent.chmod(0o750)
+    assert pl.seed_item(cfg, opened) is None
+    path.parent.chmod(0o700)
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.os, "geteuid", lambda: -1)
+        assert pl.seed_item(cfg, opened) is None
+    other = path.rename(path.with_suffix(".other"))
+    path.symlink_to(other)
+    assert pl.seed_item(cfg, opened) is None
+    path.unlink()
+    path.mkdir()
+    assert pl.seed_item(cfg, opened) is None
+
+
+def test_publication_sidecar_precedence(sidecar):
+    cfg, opened, event, path, row = sidecar
+    assert pl.seed_item(cfg, opened) == row["items"][0]
+    assert pl.seed_item(cfg, dict(opened, body="demo-xy")) == "demo-xy"
+    assert pl.seed_item(cfg, dict(opened, cross_repository=True)) is None
+    assert pl.seed_item(cfg, dict(opened, author="stranger")) is None
+    assert not list(pl.merge_targets(replace(cfg, forge="forgejo"), event))
+    pr_data = event["pull_request"]
+    pr_data["title_has_item"] = True
+    assert not list(pl.merge_targets(cfg, event))
+    pr_data["body"] = "Closes demo-xy"
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-xy"]
+    pr_data.update(body="", title_has_item=False, labels=[{"name": "hold"}])
+    assert not list(pl.merge_targets(cfg, event))
+
+
+def test_publication_sidecar_replay(sidecar, monkeypatch, tmp_path):
+    cfg, _, event, path, row = sidecar
+    path.write_text(json.dumps(dict(row, publisher_job=row["owner_job"])))
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == row["items"]
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    calls = []
+
+    def tracker(cfg, cmd, *args):
+        calls.append((cmd, args))
+        item = next(args[0] for op, args in reversed(calls) if op == "show")
+        return merge_reads(merge_row(item, description="Acceptance: receipt" if item == "demo-cd.2" else None)).get(cmd)
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    for i in range(2):
+        (inbox / f"{i}.json").write_text(json.dumps(event))
+        pl.drain_merges(replace(cfg, merge_inbox=str(inbox)))
+    assert [cmd for cmd, _ in calls] == ["show", "list", "search"] * 2 + ["close", "comments"]
+    assert calls[-2][1][0] == "demo-ab"
+    assert calls[-1][1][:2] == ("add", "demo-cd.2")
+    assert not list(inbox.glob("*.json"))
+
+
+def test_publication_sidecar_without_legacy(sidecar):
+    cfg, opened, event, path, row = sidecar
+    (path.parent / f"{row['owner_job']}.json").unlink()
+    items = [f"demo-a{i}" for i in range(5)]
+    path.write_text(json.dumps(dict(row, items=items)))
+    assert pl.seed_item(cfg, opened) == items[0]
+    assert [t[0] for t in pl.merge_targets(cfg, event)] == items
+    alias = path.parent / "alias"
+    alias.symlink_to(path.parent, target_is_directory=True)
+    assert pl.seed_item(replace(cfg, publication_dir=str(alias)), opened) is None
+
+
+@pytest.fixture
+def retained_merge(tmp_path, monkeypatch):
+    cfg = pl.Config(("example/project",), forge="forgejo", item_prefixes=("demo",),
+                    trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    event = merged_event()
+    event["pull_request"]["body"] = "demo-bb demo-cc"
+    delivery = tmp_path / "merge.json"
+    delivery.write_text(json.dumps(event))
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    targets = list(pl.merge_targets(cfg, event))
+    reservation = receipts / (pl.event_id("example/project", 12, H1, "forgejo:merged") + ".read")
+    pl._reserve_receipt(reservation, "demo-aa.2 demo-bb demo-cc", targets[0][2])
+    pl._reserve_receipt(receipts / targets[0][1], targets[0][0], targets[0][2])
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    return cfg, delivery, reservation, targets
+
+
+def test_resume_retained_merge(retained_merge, monkeypatch):
+    cfg, delivery, reservation, targets = retained_merge
+    original = reservation.read_bytes()
+    payload = delivery.read_bytes()
+    calls = []
+
+    def track(cfg, cmd, *args):
+        item = args[1] if cmd in ("list", "comments") else args[0]
+        calls.append((cmd, item))
+        if cmd in ("show", "list", "search"):
+            proof = "After: verify rollout" if item == "demo-cc" else None
+            return merge_reads(merge_row(item, acceptance_criteria=proof))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    for _ in range(2):
+        delivery.write_bytes(payload)
+        pl.drain_merges(cfg)
+        assert not delivery.exists()
+        assert reservation.read_bytes() == original
+        for item, key, evidence in targets:
+            assert (reservation.parent / key).read_text() == f"{item} {evidence}\n"
+    assert calls == [(cmd, item) for item in ("demo-bb", "demo-cc")
+                     for cmd in ("show", "list", "search")] + [("close", "demo-bb"), ("comments", "demo-cc")]
+
+
+@pytest.mark.parametrize("change", [
+    "order", "missing", "forge", "repo", "number", "head", "merge", "trailing", "empty",
+    "bad_done", "pending", "claimed", "symlink", "ambiguous",
+])
+def test_retained_merge_rejects_uncertain_state(retained_merge, change):
+    cfg, delivery, reservation, targets = retained_merge
+    done = reservation.parent / targets[0][1]
+    if change == "bad_done":
+        done.write_text("wrong\n")
+    elif change == "pending":
+        done.with_suffix(".pending").write_bytes(done.read_bytes())
+    elif change == "claimed":
+        reservation.with_suffix(".started").write_bytes(reservation.read_bytes())
+    elif change == "symlink":
+        reservation.symlink_to(reservation.rename(reservation.with_suffix(".other")))
+    elif change == "ambiguous":
+        event = json.loads(delivery.read_bytes())
+        event["pull_request"]["body"] += " demo-dd demo-ee demo-ff"
+        delivery.write_text(json.dumps(event))
+    else:
+        value = reservation.read_text()
+        changes = {
+            "order": ("demo-bb demo-cc", "demo-cc demo-bb"), "missing": ("demo-aa.2 ", ""),
+            "forge": ("forgejo", "github"), "repo": ("example/project", "other/project"),
+            "number": ("#12", "#13"), "head": (H1, H2), "merge": (H2, H1),
+            "trailing": ("\n", "\nextra"), "empty": (value, ""),
+        }
+        reservation.write_text(value.replace(*changes[change]))
+    before = {p: p.read_bytes() for p in reservation.parent.iterdir()}
+    pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert {p: p.read_bytes() for p in reservation.parent.iterdir()} == before
+
+
+@pytest.mark.parametrize("failure", ["show", "close"])
+def test_retained_merge_never_retries_uncertain_operation(retained_merge, monkeypatch, failure):
+    cfg, delivery, reservation, targets = retained_merge
+    calls = []
+
+    def track(cfg, cmd, *args):
+        calls.append(cmd)
+        if cmd == failure:
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        item = args[1] if cmd == "list" else args[0]
+        return merge_reads(merge_row(item))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+    pl.drain_merges(cfg)
+    pl.drain_merges(cfg)
+    assert calls == (["show"] if failure == "show" else ["show", "list", "search"] * 2 + ["close"])
+    assert delivery.exists() and reservation.exists()
+    assert (reservation.parent / targets[1][1]).with_suffix(".pending").exists() == (failure == "close")
+
+
+def test_retained_merge_busy_reservation(retained_merge):
+    cfg, delivery, reservation, targets = retained_merge
+    with reservation.open("rb") as stream:
+        pl.fcntl.flock(stream, pl.fcntl.LOCK_EX)
+        pl.drain_merges(cfg)
+    assert delivery.exists()
+    assert not reservation.with_suffix(".started").exists()

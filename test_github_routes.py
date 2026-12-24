@@ -425,7 +425,7 @@ def test_cli_fixture_dry_run(tmp_path):
 
 def test_quipu_read_failure_is_unknown_not_empty():
     class Broken(gr.QuipuFacts):
-        def _rows(self, sparql):
+        def _rows(self, sparql, limit=gr.KEYED_LIMIT):
             raise gr.FactsUnknown("down")
     adapter = gr.Adapter(config(), Broken("http://127.0.0.1:9", config().graph, 30))
     with pytest.raises(gr.FactsUnknown):
@@ -437,11 +437,14 @@ def test_queries_are_bounded_to_the_one_graph_and_validated():
     assert "GRAPH <https://camayoc.local/operational/github>" in q and '"intigraph/camayoc"' in q
     with pytest.raises(ValueError):
         gr.activity_query("https://camayoc.local/operational/github", 'x/y" } DROP', "2026")
-    vq = gr.verdict_query(REPO)
+    vq = gr.verdict_query(config().graph, REPO, [gr.review_target(REPO, 177, HEAD)])
     assert "<https://w3id.org/intigraph/quipu/ns#Verdict>" in vq
     assert "<http://aegis.gastown.local/ontology/Verdict>" in vq
     assert "<https://w3id.org/intigraph/camayoc/core/ns#signature> ?sig" in vq
-    assert '"github:pr:intigraph/camayoc#"' in vq
+    assert f'VALUES ?target {{ "github:pr:intigraph/camayoc#177@{HEAD}" }}' in vq
+    assert "STRSTARTS" not in vq and vq.endswith(f" LIMIT {gr.KEYED_LIMIT + 1}")
+    with pytest.raises(ValueError):
+        gr.verdict_query(config().graph, REPO, [gr.review_target("other/repo", 177, HEAD)])
 
 
 def test_config_refuses_unknown_fields_and_needs_members():
@@ -480,10 +483,12 @@ class FakeQuipu:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         fake = self
         self.verify_calls = []
+        self.requests = []   # (path, X-Quipu-Operation, body)
 
         class H(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append((self.path, self.headers.get("X-Quipu-Operation"), body))
                 if self.path == "/verdict/verify":
                     fake.verify_calls.append(body)
                     ok = trusted.get(body["verdict"], False)
@@ -581,3 +586,156 @@ def test_only_required_workflows_recruit_red_tasks(conclusion):
 def test_other_workflow_outcomes_do_not_recruit_red_tasks(conclusion):
     run = variant('workflow_run.completed', conclusion, {'githubConclusion': conclusion})
     assert not only(decide([run], ts(GREEN_AT) + 3600, required_checks=['ci']), 'triage')
+
+
+# ---------------------------------------------------------------- bounded, attributed Quipu reads
+
+def _red_main_rows():
+    red = variant("workflow_run.completed", "red", {"githubConclusion": "failure"})
+    return [{k: v for k, v in r.items() if k != "ts"} for r in gr.rows_from_episodes([red])]
+
+
+def _assert_bounded(query, graph):
+    assert f"GRAPH <{graph}>" in query and "GRAPH ?" not in query
+    assert "CONTAINS" not in query
+    assert " LIMIT " in query
+
+
+def test_triage_only_reads_are_bounded_keyed_and_attributed():
+    """The default-branch triage consumer: only workflow/check runs of the one
+    github graph, a declared LIMIT, no verdict or author scan, and an
+    X-Quipu-Operation label on every request."""
+    cfg = config(enabled_kinds=["triage"], required_checks=["ci"], merge={"enabled": False})
+    assert gr.operation_label(cfg) == "github-main-red"
+    assert gr.operation_label(config()) == "github-routes"
+    fake = FakeQuipu(_red_main_rows(), [], [], {})
+    try:
+        facts = gr.QuipuFacts(fake.url, cfg.graph, 30, operation=gr.operation_label(cfg))
+        now = ts("2026-10-27T19:10:00Z")
+        routed = gr.Adapter(cfg, facts).handle({"now": now, "discover": True})
+    finally:
+        fake.close()
+    assert routed["items"] == [gr.item_key("triage", REPO, "branch/main", MAIN_SHA)]
+    assert len(fake.requests) == 1
+    path, operation, body = fake.requests[0]
+    q = body["query"]
+    assert path == "/query" and operation == "github-main-red"
+    _assert_bounded(q, cfg.graph)
+    assert "GRAPH ?g" not in q and "STRSTARTS" not in q
+    assert f"GRAPH <{cfg.graph}>" in q and q.endswith(f" LIMIT {gr.ACTIVITY_LIMIT + 1}")
+    assert f"VALUES ?etype {{ <{gr.AEGIS}GitHubWorkflowRun> <{gr.AEGIS}GitHubCheckRun> }}" in q
+    assert "authoredByAgent" not in q and "targetRef" not in q
+    assert "githubState" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
+
+
+def test_pr_check_trigger_reads_only_runs_and_pr_heads(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["/bin/pr-check-failure-trigger.py", "--changes"])
+    cfg = config()
+    fake = FakeQuipu(_red_main_rows(), [], [], {})
+    try:
+        facts = gr.QuipuFacts(fake.url, cfg.graph, 1)
+        assert facts.snapshot(REPO, ts("2026-10-27T19:10:00Z")).rows[0]["sha"] == MAIN_SHA
+    finally:
+        fake.close()
+    [(path, operation, body)] = fake.requests
+    assert (path, operation) == ("/query", "github-pr-check-red")
+    q = body["query"]
+    _assert_bounded(q, cfg.graph)
+    assert "STRSTARTS" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
+    assert "VALUES ?etype { " + " ".join(f"<{gr.AEGIS}{t}>" for t in gr.PR_CHECK_TYPES) + " }" in q
+    assert "GitHubPullRequest" in q and "githubState" in q and "githubNumber" in q
+    assert all("?" + field in q for field in ("sha", "base", "name", "attempt", "status", "conclusion", "url"))
+
+
+def test_review_queries_reject_invalid_graph():
+    with pytest.raises(ValueError):
+        gr.author_query("?g", [PR177])
+    with pytest.raises(ValueError):
+        gr.verdict_query("?g", REPO, [gr.review_target(REPO, 177, HEAD)])
+
+
+def test_pr_rule_reads_key_verdicts_and_authors_by_exact_values():
+    authors = [{"pr": PR177, "agent": gr.AEGIS + "agent/lex"}]
+    good = stored_verdict("ok", "malcolm")
+    d, _, fake = quipu_decide([good], authors, {good["v"]: True})
+    assert d[gr.item_key("merge", REPO, "pr/177", HEAD)].verdict == gr.READY
+    queries = [b["query"] for p, _, b in fake.requests if p == "/query"]
+    assert len(queries) == 3  # activity, verdicts of the open heads, authors of the open PRs
+    for q in queries:
+        _assert_bounded(q, config().graph)
+    assert "STRSTARTS" not in queries[1] and f'"{gr.review_target(REPO, 177, HEAD)}"' in queries[1]
+    assert f"VALUES ?pr {{ <{PR177}> }}" in queries[2]
+    assert {op for _, op, _ in fake.requests} == {"github-routes"}
+
+
+def test_no_open_heads_issue_no_verdict_or_author_read():
+    fake = FakeQuipu(_red_main_rows(), [], [], {})
+    try:
+        cfg = config(required_checks=["ci"])
+        gr.QuipuFacts(fake.url, cfg.graph, 30).snapshot(REPO, ts("2026-10-27T19:10:00Z"), cfg.repos[REPO].enabled_kinds)
+    finally:
+        fake.close()
+    assert len(fake.requests) == 1
+
+
+def test_a_read_that_reaches_its_limit_is_unknown_not_partial():
+    class Full(gr.QuipuFacts):
+        def _post(self, path, body):
+            return {"rows": [{}] * (gr.ACTIVITY_LIMIT + 1)}
+    with pytest.raises(gr.FactsUnknown, match="LIMIT"):
+        Full("https://quipu.example", config().graph, 30).snapshot(REPO, 1.0e9, ("triage",))
+
+
+def test_repository_lookup_is_chunked_exact_keys():
+    seen = []
+
+    class Rec(gr.QuipuFacts):
+        def _post(self, path, body):
+            seen.append(body["query"])
+            return {"rows": [{"name": REPO}]}
+    iris = {f"{gr.AEGIS}github.activity.{i}" for i in range(gr.VALUES_MAX * 2 + 1)}
+    assert Rec("https://quipu.example", config().graph, 30).repos_of(iris) == {REPO}
+    assert len(seen) == 3
+    for q in seen:
+        _assert_bounded(q, config().graph)
+        assert q.count("<" + gr.AEGIS + "github.activity.") <= gr.VALUES_MAX
+
+
+def test_client_deadline_is_below_the_server_deadline_and_fails_as_unknown():
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    assert gr.QUIPU_TIMEOUT_S < gr.QUIPU_SERVER_DEADLINE_S
+    assert gr.QuipuFacts("https://quipu.example", config().graph, 30).timeout == gr.QUIPU_TIMEOUT_S
+    for bad in (0, gr.QUIPU_SERVER_DEADLINE_S, 60, True):
+        with pytest.raises(ValueError):
+            gr.QuipuFacts("https://quipu.example", config().graph, 30, timeout=bad)
+    release = threading.Event()
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            release.wait(5)
+
+        def log_message(self, *_):
+            pass
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        facts = gr.QuipuFacts(f"http://127.0.0.1:{server.server_address[1]}", config().graph, 30, timeout=0.2)
+        start = time.monotonic()
+        with pytest.raises(gr.FactsUnknown, match="timed out"):
+            facts.snapshot(REPO, 1.0e9, ("triage",))
+        assert time.monotonic() - start < 2
+    finally:
+        release.set()
+        server.shutdown()
+
+
+def test_cli_rejects_a_client_deadline_at_the_server_deadline(tmp_path):
+    cfg = tmp_path / "routing.yaml"
+    cfg.write_text(json.dumps({"version": 1, "graph": "https://camayoc.local/operational/github",
+                               "administrator": "hammond", "members": ["scbrown"], "repos": {REPO: {}}}))
+    out = subprocess.run([sys.executable, str(HERE / "github_routes.py"), "--config", str(cfg), "--quipu",
+                          "http://127.0.0.1:9", "--quipu-timeout", "15", "--changes"],
+                         input="{}", capture_output=True, text=True)
+    assert out.returncode == 2 and "deadline" in out.stderr

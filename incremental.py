@@ -24,6 +24,18 @@ from emitter import DELIVER_PER_TICK, ProtocolError, Runner, deliver_pending, ob
 LOG = logging.getLogger("chaski.changes")
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 BATCH = 2
+# A failed adapter tick (e.g. a Quipu read that timed out) retries after an
+# exponential back-off: base (at least the drain bound), doubling per
+# consecutive failure, capped. The change inbox keeps the work meanwhile.
+UNKNOWN_BACKOFF_BASE_S = 60
+UNKNOWN_BACKOFF_MAX_S = 3600
+
+
+def unknown_backoff(failures: int, drain_interval_s: float = 0) -> float:
+    base = max(UNKNOWN_BACKOFF_BASE_S, drain_interval_s or 0)
+    return min(UNKNOWN_BACKOFF_MAX_S, base * 2 ** min(max(failures, 1) - 1, 16))
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS change_cursor (id INTEGER PRIMARY KEY CHECK(id=1), tx INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS change_inbox (
@@ -203,7 +215,7 @@ class ChangeRunner(Runner):
     RECONCILE_EVERY = 4
 
     def __init__(self, emitter, conn, sink, budget=None, adapter_budget=None,
-                 request_budget=None, call_requests=40, max_batch=50):
+                 request_budget=None, call_requests=40, max_batch=50, *, stage=False):
         self.emitter = emitter
         self.adapter_budget = adapter_budget
         # aegis-ssvr C1: with a global request budget every adapter call pre-reserves
@@ -251,11 +263,17 @@ class ChangeRunner(Runner):
             if type(max_batch) is not int or max_batch < 1:
                 raise ProtocolError("max_batch must be a positive integer")
         self.retry_at = 0.0
+        self.unknown_streak = 0   # consecutive failed ticks; drives the back-off
         self.last_drain = float("-inf")
-        self._reconcile_on_new_subscription(conn, emitter.label)
+        if not stage:
+            self._reconcile_on_new_subscription(conn, emitter.label)
         super().__init__(emitter, conn, sink, budget)
 
-    def _reconcile_on_new_subscription(self, conn, label):
+    def activate_subscription(self):
+        """Apply staged subscription changes inside the owner's transaction."""
+        self._reconcile_on_new_subscription(self.conn, self.emitter.label, commit=False)
+
+    def _reconcile_on_new_subscription(self, conn, label, *, commit=True):
         """A changed subscription reconciles at once, not on the daily pass.
 
         Changes to an attribute the OLD subscription did not include were
@@ -269,13 +287,16 @@ class ChangeRunner(Runner):
         definition = self.subscription
         if getattr(self.emitter, "resolve_recovery", False):
             definition = {"subscription": definition, "resolve_recovery": True}
+        if emitter_tx := getattr(self.emitter, "definition_tx", None):
+            definition = {"subscription": definition, "definition_tx": emitter_tx}
         digest = hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
         row = conn.execute("SELECT digest FROM adapter_subscription WHERE emitter=?", (label,)).fetchone()
         if row and row[0] == digest:
             return
         conn.execute("DELETE FROM adapter_reconcile WHERE emitter=?", (label,))
         conn.execute("INSERT OR REPLACE INTO adapter_subscription VALUES (?,?)", (label, digest))
-        conn.commit()
+        if commit:
+            conn.commit()
 
     def accepts(self, record):
         if record["graph"] not in self.graphs:
@@ -625,9 +646,14 @@ class ChangeRunner(Runner):
                 # Only a tick that actually ran the adapter starts the drain bound.
                 if self.route_pending(now) | self.evaluate_pending(now):
                     self._drained(now)
+                self.unknown_streak = 0
             except Exception as exc:  # noqa: BLE001
                 self.runs["unknown"] += 1
-                self.retry_at = now + 60
+                self.unknown_streak += 1
+                # With a global request budget the bucket bounds cadence, so
+                # the back-off starts at the base; otherwise at the drain bound.
+                bound = 0 if self.request_budget is not None else getattr(self.emitter, "drain_interval_s", 0)
+                self.retry_at = now + unknown_backoff(self.unknown_streak, bound)
                 # A failed tick starts the bound too: an adapter/quipu error storm
                 # (e.g. 408s) must not drain faster than a healthy backlog.
                 self._drained(now)
@@ -825,9 +851,9 @@ def init_stream_inbox(conn, cursor, identity=None):
 
 
 class ChangeFeed:
-    def __init__(self, quipu, runners):
+    def __init__(self, quipu, runners, *, conn=None):
         self.quipu, self.runners = quipu, runners
-        self.conn = runners[0].conn
+        self.conn = runners[0].conn if conn is None else conn
         self.lag = -1
         self.errors = 0
         self.ready = False
@@ -842,6 +868,8 @@ class ChangeFeed:
         self.request_budget = None   # aegis-ssvr C1: each polled page costs one request
         # Graphs whose committed writes wake a non-runner consumer (Quipu
         # ScheduledJobs); seen only, never routed into the inbox.
+        self.definition_graph = None
+        self.definition_changed = False
         self.watch_graphs = set()
         self.watched = False
 
@@ -915,7 +943,7 @@ class ChangeFeed:
                                       or stream_id != cursor or stream_id <= since):
             raise ProtocolError("stream ID is not the durable transaction cursor")
         cursor = cursor if row and (records or stream_id is not None) else watermark
-        dirty, watched = set(), []
+        dirty, watched = set(), set()
         def deliveries():
             # SQLite consumes this generator inside ONE transaction. A bad late
             # record rolls back earlier inbox inserts as well as the cursor;
@@ -926,8 +954,9 @@ class ChangeFeed:
                         or not since < r["tx"] <= cursor
                         or r.get("op") not in {"assert", "retract", "tombstone"}):
                     raise ProtocolError("invalid change record")
-                if self.watch_graphs and r.get("graph") in self.watch_graphs:
-                    watched.append(True)
+                if r.get("graph") in self.watch_graphs or (
+                        self.definition_graph and r.get("graph") == self.definition_graph):
+                    watched.add(r["graph"])
                 for runner in self.runners:
                     if runner.accepts(r):
                         dirty.add(runner.emitter.label)
@@ -949,7 +978,8 @@ class ChangeFeed:
         self.note_head(watermark, _time.time())
         self.ready = True
         self.dirty.update(dirty)
-        self.watched = self.watched or bool(watched)
+        self.watched = self.watched or bool(watched & self.watch_graphs)
+        self.definition_changed |= self.definition_graph in watched
         if row is None:
             self.dirty.update(r.emitter.label for r in self.runners)
         return row is not None and cursor > since and cursor < watermark

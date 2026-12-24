@@ -1,0 +1,13 @@
+@prefix policy: <https://example.org/config/> .
+
+policy:ApproveReactionRule a policy:Policy ;
+    policy:targets "urn:example:reaction-profile:ReactionRule" ;
+    policy:boundary "action" ;
+    policy:effect "require-approval" ;
+    policy:claim """ASK {
+        $target <urn:example:reaction-profile:command> ?cmd .
+        ?cmd <urn:example:reaction-profile:reach> ?r .
+        FILTER (?r IN ("read", "write"))
+        FILTER NOT EXISTS { $target <urn:example:reaction-profile:command> ?other . FILTER (?other != ?cmd) }
+        FILTER NOT EXISTS { ?cmd <urn:example:reaction-profile:reach> ?second . FILTER (?second != ?r) }
+    }""" .

@@ -628,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
             doc = json.loads(args.fixture.read_text())
             facts = gr.FixtureFacts([e["episode"] for e in doc.get("episodes", [])])
         elif args.quipu:
-            facts = gr.QuipuFacts(args.quipu, cfg.graph, cfg.window_days)
+            facts = gr.QuipuFacts(args.quipu, cfg.graph, cfg.window_days, operation="github-notify")
         else:
             ap.error("--quipu or --fixture is required")
         adapter = Adapter(cfg, facts)
