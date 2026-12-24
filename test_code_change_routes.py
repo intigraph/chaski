@@ -314,3 +314,22 @@ def test_main_falls_back_to_the_judgement_when_shuttle_is_unreadable(tmp_path, c
     out, err = _main(tmp_path, capsys, "exit 3", [pr()])
     assert actions(out) == [("review", "new-head-unreviewed")]
     assert "code-change runs UNKNOWN" in err
+
+
+@pytest.mark.parametrize("labels,landed", [([], [10]), (["hold"], [])])
+def test_a_routed_landing_is_read_again_before_the_request(tmp_path, monkeypatch, capsys, labels, landed):
+    # The hold arrives after the inventory read: the signed transition does not override it.
+    (tmp_path / "c.yaml").write_text(json.dumps({"repos": ["intigraph/quipu"], "code_change": {"enabled": True}}))
+    prs = [pr(number=n, labels=[], labels_complete=True) for n in (10, 11)]
+    runs = {name: run("enqueued", "approve", name) for n in (10, 11) for name in [ccr.run_id("intigraph/quipu", n)]}
+    now = {"state": "OPEN", "isDraft": False, "headRefOid": H1,
+           "labels": {"nodes": [{"name": n} for n in labels], "pageInfo": {"hasNextPage": False}}}
+    monkeypatch.setattr(pl, "list_open", lambda cfg: prs)
+    monkeypatch.setattr(pl, "add_details", lambda cfg, listed: listed)
+    monkeypatch.setattr(pl, "_graphql", lambda cfg, query: {"p0": {"pullRequest": now}})
+    monkeypatch.setattr(ccr, "read_status", lambda settings: {})
+    monkeypatch.setattr(ccr, "runs_for", lambda settings, statuses: runs)
+    assert pl.main(["--config", str(tmp_path / "c.yaml")]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [r["action"]["pr"] for r in out if r["verdict"] == "READY"] == landed
+    assert [r["item"] for r in out if r.get("evidence") == "lane-busy"] == ["intigraph/quipu#11:landing"]

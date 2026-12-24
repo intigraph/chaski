@@ -440,7 +440,9 @@ def held(cfg: Config, pr: dict) -> bool:
     """True when a hold label parks the PR, or its labels could not be read in
     full. A PR dict without a `labels` key (a source that does not read labels)
     is not held. A held PR recruits no `ci-red` fix: a hold gate fails its own
-    check by design, so red there is the hold working, not a fault to fix."""
+    check by design, so red there is the hold working, not a fault to fix. It
+    also makes no landing request: a head has only one, and spending it on a PR
+    that must not land leaves nothing to send when the label is removed."""
     if pr.get("labels_complete") is False:
         return True
     return any(name in cfg.hold_labels for name in pr.get("labels") or ())
@@ -640,6 +642,8 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
         out.append(("review", "new-head-unreviewed"))
     elif verdicts and verdicts[-1] == "approve":
         out.append(("auto-merge", "review-satisfied"))
+    if held(cfg, pr):
+        out = [j for j in out if j[0] != "auto-merge"]  # kept for the first read after the hold
     return cfg.provider.landing(cfg, pr, verdicts, checks, out, forgejo_landing)
 
 
@@ -842,6 +846,53 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
     return out + attention
 
 
+LANDING_JOBS = frozenset({"auto-merge", "merge"})
+
+
+def landing_open(cfg: Config, pr: dict, fresh: dict | None) -> bool:
+    """True when a fresh read proves the judged head may still be landed.
+    A missing read is UNKNOWN, and nothing lands on UNKNOWN."""
+    return bool(fresh and fresh["head_ref_oid"] == pr["head"] and fresh["state"] in ("OPEN", "open")
+                and fresh["draft"] is False and fresh["labels_complete"] is True and not held(cfg, fresh))
+
+
+def reread(cfg: Config, prs: list[dict]) -> dict[tuple[str, int], dict]:
+    """{(repo, number): labels, state, draft and head as they are now}. A PR
+    whose answer is missing or malformed has no entry."""
+    facts = {}
+    for start in range(0, len(prs), MAX_BATCH):
+        try:
+            facts.update(cfg.provider.landing_facts(cfg, prs[start:start + MAX_BATCH],
+                                                    _github_landing_facts, _forgejo_landing_facts))
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError,
+                subprocess.SubprocessError) as exc:
+            print(f"pr-lifecycle: landing re-read UNKNOWN ({type(exc).__name__})", file=sys.stderr)
+    return facts
+
+
+def confirm_landings(cfg: Config, prs: list[dict], rows: list[dict]) -> list[dict]:
+    """Drop each landing request that a last read does not prove.
+
+    The labels were read before the checks, reviews, policy and merge proofs,
+    so a hold can arrive in between. A dropped request was never written, so a
+    later run can still make it."""
+    wanted = {(r["action"]["repo"], r["action"]["pr"]) for r in rows if r["work_kind"] in LANDING_JOBS}
+    pulls = {key: p for p in prs if (key := (p["repo"], p["number"])) in wanted}
+    if not pulls:
+        return rows
+    facts = reread(cfg, list(pulls.values()))
+    out = []
+    for r in rows:
+        if r["work_kind"] in LANDING_JOBS:
+            key = r["action"]["repo"], r["action"]["pr"]
+            if not landing_open(cfg, pulls[key], facts.get(key)):
+                print(f"pr-lifecycle: {key[0]}#{key[1]}: held, changed or unreadable just before the "
+                      "landing request; not sent", file=sys.stderr)
+                continue
+        out.append(r)
+    return out
+
+
 # ---------------------------------------------------------------- review policy
 
 def review_mode_from_rows(rows) -> str:
@@ -1020,6 +1071,34 @@ def _queue_state(node: dict) -> str | None:
     return state if flag is True and isinstance(state, str) and state else "unknown"
 
 
+def _labels(node: dict) -> dict:
+    """Label names, complete only when every one was read."""
+    labels = node.get("labels")
+    rows = labels.get("nodes") if isinstance(labels, dict) else None
+    names = [n.get("name") for n in rows or [] if isinstance(n, dict)]
+    return {"labels": names,
+            "labels_complete": bool(isinstance(rows, list) and len(names) == len(rows)
+                                    and all(isinstance(n, str) and n for n in names)
+                                    and (labels.get("pageInfo") or {}).get("hasNextPage") is False)}
+
+
+def _github_landing_facts(cfg: Config, prs: list[dict]) -> dict:
+    parts = []
+    for i, p in enumerate(prs):
+        owner, name = _split(p["repo"])
+        parts.append(f"p{i}: repository(owner: {owner}, name: {name}) "
+                     f"{{ pullRequest(number: {int(p['number'])}) {{ state isDraft headRefOid "
+                     "labels(first: 20) { nodes { name } pageInfo { hasNextPage } } } }")
+    data = _graphql(cfg, "query { " + " ".join(parts) + " }")
+    out = {}
+    for i, p in enumerate(prs):
+        node = (data.get(f"p{i}") or {}).get("pullRequest")
+        if node:
+            out[p["repo"], p["number"]] = {"state": node.get("state"), "draft": node.get("isDraft"),
+                                           "head_ref_oid": node.get("headRefOid"), **_labels(node)}
+    return out
+
+
 def list_open(cfg: Config) -> list[dict]:
     parts = []
     for i, repo in enumerate(cfg.repos):
@@ -1042,7 +1121,6 @@ def list_open(cfg: Config) -> list[dict]:
                   "updated ones not read this run (truncated)", file=sys.stderr)
         for p in node["pullRequests"]["nodes"]:
             author = p.get("author") or {}
-            labels = p.get("labels")
             prs.append({"repo": repo, "number": p["number"], "draft": bool(p["isDraft"]),
                         "updated_at": p.get("updatedAt"), "cross_repository": p.get("isCrossRepository"),
                         "head_ref_oid": p["headRefOid"], "head_ref": p["headRefName"],
@@ -1050,9 +1128,7 @@ def list_open(cfg: Config) -> list[dict]:
                         "author": author.get("login"),
                         "author_association": p.get("authorAssociation"),
                         "author_is_bot": author.get("__typename") == "Bot",
-                        "labels": [n.get("name") for n in (labels or {}).get("nodes") or []],
-                        "labels_complete": bool(isinstance(labels, dict) and not
-                                                (labels.get("pageInfo") or {}).get("hasNextPage")),
+                        **_labels(p),
                         "merge_queue": _queue_state(p)})
     return prs
 
@@ -1294,6 +1370,17 @@ def _rest_labels(p: dict) -> list[str] | None:
             for lb in labels):
         return None
     return [lb["name"] for lb in labels]
+
+
+def _forgejo_landing_facts(cfg: Config, prs: list[dict]) -> dict:
+    out = {}
+    for p in prs:
+        node = _forgejo_get(cfg, f"repos/{p['repo']}/pulls/{p['number']}")
+        labels = _rest_labels(node)
+        out[p["repo"], p["number"]] = {"state": node.get("state"), "draft": node.get("draft", False),
+                                       "head_ref_oid": node["head"]["sha"], "labels": labels or [],
+                                       "labels_complete": labels is not None}
+    return out
 
 
 def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tick: int | None = None) -> list[dict]:
@@ -1878,6 +1965,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"pr-lifecycle: code-change runs UNKNOWN ({exc}); state-based routes only",
                       file=sys.stderr)
         out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory, runs=runs)
+        if not args.fixture:
+            out = confirm_landings(cfg, prs, out)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
         print(f"pr-lifecycle: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)

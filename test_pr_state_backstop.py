@@ -109,6 +109,46 @@ def test_held_prs_name_their_holder(p, settings, holder):
     assert (row["class"], row["action"], row["held_by"], row["job"]) == ("held", "none", holder, None)
 
 
+def fresh(**kw):
+    return {"state": "OPEN", "draft": False, "head_ref_oid": H1, "labels": [], "labels_complete": True, **kw}
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_an_unheld_pr_is_armed_once_and_a_hold_before_the_write_stops_it(tmp_path, execute):
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    jobs.write_text(snapshot())
+    ledger.touch()
+    options = args(jobs=jobs, ledger=ledger, backlog=execute, execute=execute, emitter=not execute)
+    settings = bs.Settings(enabled=True, held_prs={"intigraph/quipu#8": "lead"})
+
+    def tick(answer, *pulls):
+        out = io.StringIO()
+        bs.run(settings, judged(*pulls or [pr(comments=approve())]), options, NOW, out,
+               reread=lambda cfg, prs: {(p["repo"], p["number"]): answer for p in prs if answer})
+        if not execute:
+            with ledger.open("a") as stream:
+                stream.writelines(json.dumps(r["action"]) + "\n" for r in json.loads(out.getvalue()))
+        return [json.loads(line)["class"] for line in ledger.read_text().splitlines()]
+
+    assert tick(fresh(), pr(comments=approve(), labels=["hold"])) == []
+    assert tick(fresh(), pr(comments=approve(H2))) == ["unreviewed"]
+    ledger.write_text("")
+    for answer in (None, fresh(labels=["hold"]), fresh(labels=["desk"]), fresh(labels_complete=False),
+                   fresh(head_ref_oid=H2), fresh(draft=True), fresh(state="CLOSED")):
+        assert tick(answer) == []
+    assert tick(fresh()) == ["unarmed"]
+    assert tick(fresh()) == ["unarmed"]  # replay
+
+
+def test_only_arms_are_read_again(tmp_path):
+    (tmp_path / "jobs").write_text(snapshot())
+    (tmp_path / "ledger").touch()
+    out = io.StringIO()
+    bs.run(ON, judged(pr(checks=RED)), args(jobs=tmp_path / "jobs", ledger=tmp_path / "ledger"), NOW, out,
+           reread=lambda *a: pytest.fail("a repair makes no landing read"))
+    assert len(json.loads(out.getvalue())) == 1
+
+
 def test_item_prefers_bead_line_then_branch():
     assert bs.item_of(CFG, pr()) == "demo-ab1"
     assert bs.item_of(CFG, pr(body="", head_ref="wt/demo-cd2.3-x")) == "demo-cd2.3"
