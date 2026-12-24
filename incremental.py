@@ -21,6 +21,15 @@ from adapter_process import run as run_process
 from change_stream import StagedRecords
 from emitter import DELIVER_PER_TICK, ProtocolError, Runner, deliver_pending, observe, queue_recoveries
 
+try:
+    import activity_copy
+except ModuleNotFoundError as exc:
+    # Some installations copy a fixed list of files. Following changes must not
+    # depend on this one: a copy the cursor passed without it reads as UNKNOWN.
+    if exc.name != "activity_copy":
+        raise
+    activity_copy = None
+
 LOG = logging.getLogger("chaski.changes")
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 BATCH = 2
@@ -967,6 +976,8 @@ class ChangeFeed:
                 _source_identity(out.get('source'))
                 require_stream_source(self.conn, out['source'])
             self.conn.executemany("INSERT OR IGNORE INTO change_inbox VALUES (?,?,?,?)", deliveries())
+            if row and activity_copy is not None:
+                activity_copy.follow(self.conn, records, since, cursor, out.get("source"))
             self.conn.execute("INSERT OR REPLACE INTO change_cursor VALUES (1,?)", (cursor,))
             self.conn.execute("COMMIT")
         except BaseException:
