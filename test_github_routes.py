@@ -650,14 +650,19 @@ def test_triage_only_reads_are_bounded_keyed_and_attributed():
     assert routed["items"] == [gr.item_key("triage", REPO, "branch/main", MAIN_SHA)]
     assert [p for p, _, _ in fake.requests] == [HEAD_READ, "/query", "/query"]
     assert {op for _, op, _ in fake.requests} == {"github-main-red"}
-    _assert_bounded(fake.requests[1][2]["query"], cfg.graph)
+    count = fake.requests[1][2]["query"]
+    _assert_bounded(count, cfg.graph)
     path, operation, body = fake.requests[2]
     q = body["query"]
     assert path == "/query" and operation == "github-main-red"
     _assert_bounded(q, cfg.graph)
     assert "GRAPH ?g" not in q and "STRSTARTS" not in q
     assert f"GRAPH <{cfg.graph}>" in q and q.endswith(f" LIMIT {gr.SLICE_LIMIT + 1}")
-    assert f"VALUES ?etype {{ <{gr.AEGIS}GitHubWorkflowRun> <{gr.AEGIS}GitHubCheckRun> }}" in q
+    # Speed: one branch for each type, never a VALUES list or a filter on the type.
+    for query in (count, q):
+        assert "VALUES" not in query and "STR(?etype)" not in query
+        assert (f"{{ {{ ?e a <{gr.AEGIS}GitHubWorkflowRun> . BIND(<{gr.AEGIS}GitHubWorkflowRun> AS ?etype) }} UNION "
+                f"{{ ?e a <{gr.AEGIS}GitHubCheckRun> . BIND(<{gr.AEGIS}GitHubCheckRun> AS ?etype) }} }}") in query
     assert "authoredByAgent" not in q and "targetRef" not in q
     assert "githubState" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
 
@@ -677,7 +682,7 @@ def test_pr_check_trigger_reads_only_runs_and_pr_heads(monkeypatch):
     q = body["query"]
     _assert_bounded(q, cfg.graph)
     assert "STRSTARTS" not in q and "githubMergeable" not in q and "onGitHubThread" not in q
-    assert "VALUES ?etype { " + " ".join(f"<{gr.AEGIS}{t}>" for t in gr.PR_CHECK_TYPES) + " }" in q
+    assert re.findall(r"\?e a <([^>]+)>", q) == [gr.AEGIS + t for t in gr.PR_CHECK_TYPES]
     assert "GitHubPullRequest" in q and "githubState" in q and "githubNumber" in q
     assert all("?" + field in q for field in ("sha", "base", "name", "attempt", "status", "conclusion", "url"))
 
@@ -760,6 +765,30 @@ def test_activity_slices_are_whole_hours_up_to_the_target():
     assert gr.activity_slices(hours, since, 6) == [
         ("2026-10-01T04", None, 6), ("2026-10-01T03", "2026-10-01T04", 9), (since, "2026-10-01T03", 5)]
     assert gr.activity_slices({}, since) == []
+
+
+def test_an_activity_about_an_unlisted_type_is_incomplete_not_a_silent_gap():
+    """All kinds: the count takes every GitHub type, the slices only the named ones."""
+    count = gr.activity_hours_query(config().graph, REPO, "2026")
+    q = gr.activity_query(config().graph, REPO, "2026")
+    assert f'?e a ?etype . FILTER(STRSTARTS(STR(?etype), "{gr.AEGIS}GitHub"))' in count and "AS ?etype" not in count
+    assert re.findall(r"\?e a <([^>]+)>", q) == [gr.AEGIS + t for t in gr.GITHUB_TYPES]
+    assert "?e a ?etype" not in q and set(gr.PR_CHECK_TYPES) < set(gr.GITHUB_TYPES)
+    stored = [{"a": "known", "at": "2026-10-02T00:00:00Z", "etype": "GitHubIssue"},
+              {"a": "new", "at": "2026-10-02T00:01:00Z", "etype": "GitHubNewThing"}]
+
+    class Typed(gr.QuipuFacts):
+        def _send(self, path, body):
+            if body is None:
+                return {"watermark_tx": 41}
+            named = re.findall(r"\?e a <[^>]*/(\w+)>", body["query"])
+            rows = [r for r in stored if not named or r["etype"] in named]
+            return {"rows": hour_counts(rows) if "?hour" in body["query"] else rows}
+    facts = Typed("https://quipu.example", config().graph, 30)
+    with pytest.raises(gr.FactsUnknown, match="incomplete: activity slice 1 of 1: 1 of 2 activities"):
+        facts.snapshot(REPO, 1.0e9)
+    stored.pop()
+    assert [r["a"] for r in facts.snapshot(REPO, 1.0e9).rows] == ["known"]
 
 
 def test_an_activity_with_two_times_in_one_slice_is_not_a_short_slice():

@@ -120,8 +120,8 @@ LANE_RECHECK_S = 300
 QUIPU_TIMEOUT_S = 5.0
 QUIPU_SERVER_DEADLINE_S = 15.0
 ACTIVITY_LIMIT = 10000   # activities per repository snapshot; more is UNKNOWN
-SLICE_TARGET = 1000      # activities one slice is planned to hold
-SLICE_LIMIT = 2000       # rows one slice may return; more is truncation, so UNKNOWN
+SLICE_TARGET = 2000      # activities one slice is planned to hold
+SLICE_LIMIT = 4000       # rows one slice may return; more is truncation, so UNKNOWN
 KEYED_LIMIT = 1000       # rows per exact-key lookup (verdicts, authors, repositories)
 VALUES_MAX = 50          # exact keys per lookup; larger sets are read in chunks
 # Kinds whose rules read PR state, signed verdicts and author agents. A repo
@@ -130,6 +130,11 @@ PR_KINDS = ("review", "merge", "outside-contribution", "conflict", "merge-stalle
 # The only subject types the triage rule reads.
 TRIAGE_TYPES = ("GitHubWorkflowRun", "GitHubCheckRun")
 PR_CHECK_TYPES = (*TRIAGE_TYPES, "GitHubPullRequest")
+# Every type camayoc's GitHub shapes declare. An activity about any other type is
+# counted but not read, so the read ends as incomplete until the type is added.
+GITHUB_TYPES = ("GitHubActivity", "GitHubBranch", "GitHubCheckRun", "GitHubCheckSuite", "GitHubComment",
+                "GitHubDiscussion", "GitHubIssue", "GitHubLabel", "GitHubPullRequest", "GitHubPush",
+                "GitHubRelease", "GitHubRepository", "GitHubReview", "GitHubWorkflowRun")
 
 
 class ConfigError(ValueError):
@@ -510,7 +515,7 @@ def _limit(limit: int) -> str:
 
 def _activity_scope(graph: str, repo: str, since: str, until: str | None,
                     etypes: tuple[str, ...] | None) -> tuple[str, str]:
-    """The patterns every activity read shares: (which activities, their subject).
+    """The patterns every activity read shares: (which activities, their kind and subject).
 
     For speed. Quipu reads a group in the written order, so the repository comes
     first: with the class first it lists the activities of every repository. The
@@ -521,9 +526,6 @@ def _activity_scope(graph: str, repo: str, since: str, until: str | None,
         raise ValueError("invalid graph or repo")
     if etypes is not None and (not etypes or any(not re.fullmatch(r"GitHub[A-Za-z]{1,64}", t) for t in etypes)):
         raise ValueError("invalid subject types")
-    typed = ("VALUES ?etype { " + " ".join(f"<{AEGIS + t}>" for t in etypes) + " } ?e a ?etype . "
-             if etypes else
-             "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))")
     which = ("{ " + _read_pattern("?repo", "githubFullName", _q(repo))
              + _read_pattern("?a", "inGitHubRepository", "?repo")
              + _read_class("?a", "GitHubActivity")
@@ -531,15 +533,26 @@ def _activity_scope(graph: str, repo: str, since: str, until: str | None,
              + "FILTER(STR(?at) >= "+_q(since)+") "
              + ("" if until is None else "FILTER(STR(?at) < "+_q(until)+") ") + "} ")
     return which, (_read_pattern("?a", "githubEventKind", "?kind")
-                   + _read_pattern("?a", "aboutGitHubEntity", "?e") + typed)
+                   + _read_pattern("?a", "aboutGitHubEntity", "?e"))
+
+
+def _subject_type(etypes: tuple[str, ...]) -> str:
+    """One branch for each type. Quipu does not finish a VALUES list of types over
+    about 9,000 activities, and a filter on the type gets slower with the graph."""
+    return "{ " + " UNION ".join(f"{{ ?e a <{AEGIS + t}> . BIND(<{AEGIS + t}> AS ?etype) }}" for t in etypes) + " } "
 
 
 def activity_hours_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | None = None,
                          limit: int = ACTIVITY_LIMIT) -> str:
-    """How many activities each hour holds: what the slices are cut from."""
+    """How many activities each hour holds: what the slices are cut from.
+
+    Without `etypes` it counts every aegis:GitHub* type, also one that
+    GITHUB_TYPES does not name, so a slice that leaves one out falls short."""
     which, about = _activity_scope(graph, repo, since, None, etypes)
+    typed = (_subject_type(etypes) if etypes else
+             "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+")) ")
     return ("SELECT ?hour (COUNT(DISTINCT ?a) AS ?n) WHERE { GRAPH <"+graph+"> { " + which + about
-            + "} BIND(SUBSTR(STR(?at), 1, 13) AS ?hour) } GROUP BY ?hour" + _limit(limit))
+            + typed + "} BIND(SUBSTR(STR(?at), 1, 13) AS ?hour) } GROUP BY ?hour" + _limit(limit))
 
 
 def activity_slices(hours: dict[str, int], since: str, target: int = SLICE_TARGET):
@@ -565,8 +578,9 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
     the ONE github graph.
 
     `etypes` (local names) keys the subject type to exact IRIs; without it
-    every aegis:GitHub* subject type is read (the PR rules need them all)."""
+    every type in GITHUB_TYPES is read (the PR rules need them all)."""
     which, about = _activity_scope(graph, repo, since, until, etypes)
+    typed = _subject_type(etypes or GITHUB_TYPES)
     activity = [("commitSha", "sha"), ("githubBaseRef", "base"), ("githubStatus", "status"),
                 ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
                 ("githubRunStartedAt", "started"), ("githubRunPullRequests", "prs"),
@@ -591,7 +605,7 @@ def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | 
     opt = "".join(" OPTIONAL { " + _read_pattern(subject, p, "?"+v) + "}" for subject, p, v in fields)
     return ("SELECT ?a ?kind ?at ?e ?etype " + projection + (" ?thread ?tnum" if thread else "")
             + " WHERE { GRAPH <"+graph+"> { "
-            + which + about + opt + thread + " } }" + _limit(limit))
+            + which + about + typed + opt + thread + " } }" + _limit(limit))
 
 
 def verdict_query(graph: str, repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: int = KEYED_LIMIT) -> str:

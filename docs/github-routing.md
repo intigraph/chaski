@@ -88,12 +88,14 @@ repository's activity is too much for one read, so it is read in slices:
    all slices show the same state.
 2. One query counts the activities of each hour. More than 10,000 in the window
    is UNKNOWN.
-3. The slices are read newest first. Each holds whole hours, about 1,000
-   activities, and has its own `LIMIT 2001` and client deadline.
+3. The slices are read newest first. Each holds whole hours, about 2,000
+   activities, and has its own `LIMIT 4001` and client deadline.
 
 A slice that fails, reaches its limit or returns fewer activities than counted
 ends the read as `incomplete`, which is UNKNOWN. Nothing of a partial read is
-used, and nothing is retried in the same call.
+used, and nothing is retried in the same call. An activity about a GitHub type
+that `GITHUB_TYPES` does not name is counted but not read, so a config that reads
+all types stays UNKNOWN for that repository until the type is added.
 
 Verdict, author and repository lookups are keyed by
 exact values (signed targets of open heads, PR IRIs, activity IRIs) in chunks
