@@ -59,7 +59,9 @@ replaces it. An equal name proves nothing:
   later creation time. The first attempt gives the creation, because a run held for
   approval gets a new time when it starts. Pull request runs must also name the same single PR.
 - **Job:** same Actions run ID and job name, and it finished in a later attempt of
-  that run. If one attempt holds several jobs of that name, as many must run again.
+  that run. If an attempt holds several jobs of that name, as many must run again
+  in one later attempt. A job that ended in the second an attempt changed, or
+  whose attempt is not in the facts, clears nothing.
 - **Default branch:** the workflow rule, across commits. A failed manual run stays
   red until the next manual run or until it leaves the window.
 

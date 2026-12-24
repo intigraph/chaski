@@ -5,6 +5,8 @@ orders, because rows carry no promise about the order they were stored in.
 """
 from __future__ import annotations
 
+import random
+
 import pytest
 
 import github_routes as gr
@@ -87,6 +89,78 @@ def test_a_rerun_that_fails_again_stays_red_and_a_third_attempt_can_pass():
 ])
 def test_an_unproven_rerun_clears_nothing(why, rows):
     assert states(rows) == "red", why
+
+
+def test_a_job_at_the_second_an_attempt_changes_belongs_to_neither():
+    """dearing's case: twins of attempt 1, and attempt 2 starts as it ends."""
+    twins = [flow(101, T(2), "failure"), job(1, T(1), "failure"), job(2, T(2), "success")]
+    second = {"created": T(2), "attempt": 2}
+    assert states([*twins, flow(101, T(4), "success", started=T(2), **second)]) == "red"
+    assert states([*twins, flow(101, T(4), "success", started=T(3), **second)]) == "red"
+    # Only one edge is known, and the pass sits on it.
+    assert states([*twins[1:], flow(101, T(4), "success", started=T(2), **second)]) == "red"
+    assert states([*twins, flow(101, T(4), "success", **second)]) == "red"
+    # The same tie does not stop a real rerun that ends later.
+    real = [*twins[:2], flow(101, T(4), "success", started=T(2), **second), job(2, T(3), "success")]
+    assert states(real) == "green"
+    # A failure on the tie may be from either attempt, so it stays.
+    assert states([twins[0], job(1, T(2), "failure"), *real[2:]]) == "red"
+    # Known and different edges place a job on either of them.
+    edges = [flow(101, T(2), "failure"), job(1, T(2), "failure"),
+             flow(101, T(4), "success", started=T(3), **second), job(2, T(3), "success")]
+    assert states(edges) == "green"
+
+
+def test_jobs_of_an_attempt_missing_from_the_facts_clear_nothing():
+    """Two reruns of the passing twin are not one rerun of both."""
+    rows = [flow(101, T(2), "failure"), job(1, T(1), "failure"), job(2, T(1), "success"),
+            job(3, T(4), "success"), job(4, T(7), "success"),
+            flow(101, T(8), "success", created=T(2), attempt=3, started=None)]
+    assert states(rows) == "red"
+    assert states([*RERUN[:2], job(2, T(4), "success")]) == "red"  # attempt 2 itself is not known yet
+    # Attempt 2 has no end, so the last pass may be from an attempt nobody stored.
+    assert states([*RERUN[:2], flow(101, T(3), None, created=T(2), attempt=2, started=T(3)),
+                   job(2, T(4), "success")]) == "red"
+
+
+def test_reruns_of_different_twins_do_not_clear_each_other():
+    rows = [flow(101, T(2), "failure"), job(1, T(1), "failure"), job(2, T(1), "failure"),
+            flow(101, T(5), "failure", created=T(2), attempt=2, started=T(3)), job(3, T(4), "failure"),
+            flow(101, T(8), "success", created=T(2), attempt=3, started=T(6)), job(4, T(7), "success")]
+    assert states(rows) == "red"
+
+
+def random_run(rnd):
+    """One run with same-named jobs, on a clock coarse enough for ties, and
+    the jobs whose own latest result is a failure. A rerun job takes at least
+    one tick; nothing starts and passes in the second its attempt begins."""
+    slots, clock, rows, n, latest = rnd.choice((1, 2, 2, 3)), 1, [], 0, {}
+    for attempt in range(1, rnd.choice((1, 2, 2, 3)) + 1):
+        start, ran = clock, range(slots) if attempt == 1 else rnd.sample(range(slots), rnd.randint(1, slots))
+        for slot in ran:
+            n, end = n + 1, start + rnd.randint(attempt > 1, 2)
+            latest[slot] = (f"CR_{n}", rnd.choice(("success", "failure")))
+            rows.append(job(n, T(end), latest[slot][1]))
+            clock = max(clock, end)
+        clock += rnd.randint(0, 1)
+        rows.append(flow(101, T(clock), "success", created=T(1), attempt=attempt,
+                         started=rnd.choice((T(start), T(start), None))))
+        if rnd.random() < 0.2:
+            rows.pop()
+        clock += rnd.randint(0, 1)
+    rnd.shuffle(rows)
+    return rows, {e for e, c in latest.values() if c == "failure"}
+
+
+def test_no_unresolved_failure_is_ever_dropped():
+    rnd, cleared = random.Random(9), 0
+    for _ in range(4000):
+        rows, failing = random_run(rnd)
+        kept = {r["e"].removeprefix(gr.AEGIS) for r in gr.current_runs(rows, REPO)}
+        assert failing <= kept, rows
+        failed = {r["e"].removeprefix(gr.AEGIS) for r in rows if r["conclusion"] == "failure"}
+        cleared += bool(failed - kept)
+    assert cleared > 500  # the rule still clears real reruns
 
 
 def test_a_job_is_replaced_only_through_its_own_sound_run():
