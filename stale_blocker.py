@@ -17,18 +17,32 @@ SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-nee
 LIMIT = 512
 
 
+def _unverified(doc, graph: str, operation: str) -> list[str]:
+    """The envelope fields that do not prove a complete read. Names only, never their values."""
+    if not isinstance(doc, dict):
+        return ["not an object"]
+    want = dict(schema="tracker-result/v1", ok=True, graph=graph, operation=operation, error=None,
+                exit_code=0, mutation_outcome="NOT_APPLICABLE")
+    wrong = [k for k, v in want.items() if k not in doc or type(doc[k]) is not type(v) or doc[k] != v]
+    wrong += [k for k in ("partial", "truncated") if doc.get(k)]
+    if doc.get("phase") not in ("READ", "PREPARE"):
+        wrong.append("phase")
+    if "data" not in doc:
+        wrong.append("data")
+    return wrong
+
+
 def read(cfg: Config, *args: str):
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, *args, "--result-json"]
     result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
     # A read of a second or more prints one timing line. It says nothing about completeness.
     if result.stderr.strip() and not successful_read_span(result.stderr, args[0]):
-        raise ValueError(f"tracker {args[0]} returned diagnostics: {stderr_diagnostic(result.stderr)}")
+        raise ValueError(f"unverified {args[0]} read: diagnostics: "
+                         f"{' '.join(stderr_diagnostic(result.stderr, tail=100, head=200).split())}")
     doc = json.loads(result.stdout)
-    if (doc["schema"] != "tracker-result/v1" or doc["ok"] is not True
-            or doc["graph"] != cfg.graph or doc["operation"] != args[0] or doc["error"] is not None
-            or doc["exit_code"] != 0 or doc["phase"] not in ("READ", "PREPARE")
-            or doc["mutation_outcome"] != "NOT_APPLICABLE" or doc.get("partial") or doc.get("truncated")):
-        raise ValueError("unverified read")
+    wrong = _unverified(doc, cfg.graph, args[0])
+    if wrong:
+        raise ValueError(f"unverified {args[0]} read: envelope: {', '.join(wrong)}")
     return doc["data"]
 
 
