@@ -464,25 +464,16 @@ class Reconciler:
             labels).fetchone()[0]
 
     # --- entry ------------------------------------------------------------------
-    def sample_head(self, now: float, every_s: float = 60.0) -> bool:
-        """While paused, read the head at most once per `every_s`, as one FEED
-        request from the shared budget, so the reported lag stays measurable
-        (a paused feed accepts no pages, so nothing else observes the head)."""
-        note = getattr(self.feed, "note_head", None)
-        if note is None or not self.paused:
+    def sample_head(self, now: float) -> bool | None:
+        """While paused, keep the reported lag measurable: a paused feed accepts
+        no pages, so nothing else observes the head. ChangeFeed.sample_head owns
+        the rate limit and the outcome; this adds only the pause and the counter."""
+        if not self.paused:
             return False
-        last = getattr(self.feed, "head_observed_at", None)
-        if last is not None and now - last < every_s:
-            return False
-        if not self.budget.try_reserve(FEED, 1, now):
-            return False
-        try:
-            note(self.head(), now)
-        except Exception as exc:  # noqa: BLE001
+        sampled = self.feed.sample_head(now, head=self._head, budget=self.budget)
+        if sampled is None:
             self.unknown += 1
-            LOG.warning("paused head sample UNKNOWN (lag kept UNKNOWN or stale): %s", exc)
-            return False
-        return True
+        return sampled
 
     def reconcile_due(self, now: float) -> str | None:
         """'new' for a changed subscription (no stored pass), 'daily' when the
@@ -522,6 +513,7 @@ class Reconciler:
     def enter(self, now: float) -> bool:
         if not self.budget.try_reserve(FEED, 1, now):
             return False
+        self.feed.head_attempted_at = now  # the pin is a head read; a sample need not repeat it
         try:
             target = self.head()
         except Exception as exc:  # noqa: BLE001

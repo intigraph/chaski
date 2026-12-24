@@ -3,6 +3,7 @@
 Each test names the review finding (design note v2, B1-B6) it enforces.
 """
 import json
+import sqlite3
 
 import pytest
 
@@ -598,23 +599,20 @@ def test_a_failed_discover_page_does_not_move_progress(tmp_path, monkeypatch):
 
 # --- aegis-ssvr B: the reported change lag is never the -1 sentinel ----------------------
 
-class HeadFeed(Feed):
-    note_head = inc.ChangeFeed.note_head
-    lag_report = inc.ChangeFeed.lag_report
-
-    def __init__(self, cursor_tx=-1):
-        super().__init__()
-        self.cursor_tx, self.head_tx, self.head_observed_at = cursor_tx, -1, None
+def head_feed(cursor_tx=-1):
+    feed = inc.ChangeFeed(None, [], conn=sqlite3.connect(":memory:"))
+    feed.cursor_tx = cursor_tx
+    return feed
 
 
 def test_lag_is_unknown_not_minus_one_until_a_head_is_observed():
-    feed = HeadFeed(cursor_tx=100)
+    feed = head_feed(cursor_tx=100)
     assert feed.lag_report() is None
     feed.note_head(10_000, 5.0)
     assert feed.lag_report() == 9_900
     feed.note_head(9_000, 6.0)                         # an older watermark never moves it back
     assert (feed.head_tx, feed.head_observed_at) == (10_000, 5.0)
-    assert HeadFeed().lag_report() is None             # cursor UNKNOWN stays UNKNOWN
+    assert head_feed().lag_report() is None             # cursor UNKNOWN stays UNKNOWN
 
 
 def test_paused_reconcile_samples_the_head_once_per_interval(tmp_path, monkeypatch):
@@ -625,7 +623,7 @@ def test_paused_reconcile_samples_the_head_once_per_interval(tmp_path, monkeypat
     def head():
         reads.append(1)
         return next(heads)
-    feed = HeadFeed(cursor_tx=100)
+    feed = head_feed(cursor_tx=100)
     recon = rc.Reconciler(conn, feed, runners, budget, page_requests=10, head=head)
     budget.try_reserve(rc.LIVE, 1, 900.0)              # the persisted bucket starts empty
     assert not recon.sample_head(1000.0)               # stream state: never sampled
@@ -642,13 +640,45 @@ def test_a_failed_head_sample_keeps_the_last_measurement(tmp_path, monkeypatch):
 
     def head():
         raise RuntimeError("quipu 408")
-    feed = HeadFeed(cursor_tx=100)
+    feed = head_feed(cursor_tx=100)
     feed.note_head(900, 10.0)
     recon = rc.Reconciler(conn, feed, runners, budget, page_requests=10, head=head)
     budget.try_reserve(rc.LIVE, 1, 900.0)              # the persisted bucket starts empty
     conn.execute("INSERT OR REPLACE INTO reconcile_run VALUES (1,1,4000,'reconcile',0,NULL)")
-    assert not recon.sample_head(1000.0)
+    assert recon.sample_head(1000.0) is None
     assert feed.lag_report() == 800 and recon.unknown == 1
+    assert feed.lag_report(1000.0) is None             # kept, but too old to call a measurement
+
+
+def test_a_failing_paused_head_is_read_once_a_minute_not_once_a_tick(tmp_path, monkeypatch):
+    conn, budget, runners, _recon, adapters, _feed = build(tmp_path, monkeypatch)
+    reads = []
+
+    def head():
+        reads.append(1)
+        raise RuntimeError("quipu 408")
+    feed = head_feed(cursor_tx=100)
+    recon = rc.Reconciler(conn, feed, runners, budget, page_requests=10, head=head)
+    budget.try_reserve(rc.LIVE, 1, 900.0)              # the persisted bucket starts empty
+    conn.execute("INSERT OR REPLACE INTO reconcile_run VALUES (1,1,4000,'reconcile',0,NULL)")
+    for now in range(1000, 1060, 5):
+        recon.sample_head(float(now))
+    assert len(reads) == 1 and recon.unknown == feed.head_unknown == 1
+    recon.sample_head(1060.0)
+    assert len(reads) == 2
+
+
+def test_a_failed_entry_pin_counts_as_the_head_read_of_that_minute(tmp_path, monkeypatch):
+    conn, budget, runners, _recon, adapters, _feed = build(tmp_path, monkeypatch)
+    feed = head_feed(cursor_tx=100)
+
+    def head():
+        raise RuntimeError("quipu 408")
+    recon = rc.Reconciler(conn, feed, runners, budget, page_requests=10, head=head)
+    budget.try_reserve(rc.LIVE, 1, 900.0)              # the persisted bucket starts empty
+    assert not recon.enter(1000.0)
+    assert feed.sample_head(1000.0, head=lambda: pytest.fail("second head read")) is False
+    assert feed.head_due == 1060.0
 
 
 # --- aegis-g68w.14: reserve against measured cost; bounded reconcile share --------------
