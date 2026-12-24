@@ -9,8 +9,11 @@ No command creates it yet. Without its tables the follower does nothing here.
 `filling`     facts up to `target_tx` are being read from history; the follower
               puts what comes after into the waiting table
 `complete`    the follower applies each transaction as it commits its cursor
-`incomplete`  something was missed. Nothing repairs this: `begin` starts again,
-              and only someone who decides to calls it
+`incomplete`  something was missed. Nothing repairs this: `clear` removes the copy
+              and `begin` starts another, and only someone who decides to calls them
+
+The follower waits a few seconds for the write lock and then gives up, so every
+write here is short: `clear`, `fill` and `drain` work in steps limited by time.
 
 Only `current` says whether the copy may be read. Everything else is UNKNOWN.
 """
@@ -20,6 +23,8 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
+import time
 
 from emitter import ProtocolError
 
@@ -35,6 +40,13 @@ PREDICATES = frozenset({TYPE} | {AEGIS + name for name in (
     "githubAppId", "githubWorkflowId", "githubRunEvent")})
 MAX_BYTES = 1 << 30          # text in the copy and its waiting table together
 DISK_FLOOR_BYTES = 2 << 30   # free space the copy leaves to the inbox and the cursor
+FILE_FACTOR = 3              # the file grows by about 2.5 times the text (measured); the rest is for the WAL
+STEP_SECONDS = 0.5           # aim for the whole write lock, COMMIT included; the follower waits up to 5
+PAUSE_SECONDS = 0.15         # between steps: a waiting SQLite writer looks at least every 0.1 seconds
+BATCH = 500                  # rows in one statement, at most
+STEP_ROWS = (20, 200, 50_000)  # rows in one step: least, first, most
+WAL_BYTES = 64 << 20         # give the WAL back above this, not after every step
+CACHE_KIB = 64 << 10         # with SQLite's 2 MiB the same pages go to the WAL many times in one step
 SCHEMA = (
     "CREATE TABLE activity_copy_state (id INTEGER PRIMARY KEY CHECK(id=1), graph TEXT NOT NULL,"
     " predicates TEXT NOT NULL, store_id TEXT NOT NULL, log_epoch TEXT NOT NULL,"
@@ -59,9 +71,13 @@ def _definition():
     return json.dumps(sorted(PREDICATES))
 
 
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def load(conn):
     """The state row, or None when there is no copy."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_copy_state'").fetchone():
+    if not _has_table(conn, "activity_copy_state"):
         return None
     row = conn.execute(f"SELECT {','.join(FIELDS)} FROM activity_copy_state WHERE id=1").fetchone()
     return dict(zip(FIELDS, row)) if row else None
@@ -78,6 +94,9 @@ def current(conn):
         raise CopyUnknown(f"the activity copy is {state['status']}: {state['reason'] or 'the first fill is not done'}")
     if state["predicates"] != _definition():
         raise CopyUnknown("the activity copy holds another set of predicates")
+    if not _has_table(conn, "change_source") or conn.execute(
+            "SELECT store_id,log_epoch FROM change_source").fetchall() != [(state["store_id"], state["log_epoch"])]:
+        raise CopyUnknown("the follower reads another store or log epoch than the activity copy")
     cursor = conn.execute("SELECT tx FROM change_cursor WHERE id=1").fetchone()
     if cursor is None or cursor[0] != state["applied_tx"]:
         raise CopyUnknown(f"the activity copy stands at tx {state['applied_tx']}, the cursor at "
@@ -130,10 +149,14 @@ def _apply(conn, facts, room=None):
     return grown
 
 
-def _check_disk(conn, floor):
-    path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
-    if path and shutil.disk_usage(os.path.dirname(path) or ".").free < floor:
-        raise CopyUnknown(f"less than {floor} bytes are free on the disk of the activity copy")
+def _path(conn):
+    return next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), "")
+
+
+def _check_disk(conn, needed):
+    path = _path(conn)
+    if path and shutil.disk_usage(os.path.dirname(path) or ".").free < needed:
+        raise CopyUnknown(f"less than {needed} bytes are free on the disk of the activity copy")
 
 
 def follow(conn, records, since, cursor, source, *, max_bytes=MAX_BYTES, floor=DISK_FLOOR_BYTES):
@@ -141,7 +164,11 @@ def follow(conn, records, since, cursor, source, *, max_bytes=MAX_BYTES, floor=D
 
     A failure here must not stop the follower, which every other rule needs: only
     this part is rolled back, and the copy is marked. If the mark cannot be
-    written either, the error leaves here and the whole page rolls back."""
+    written either, the error leaves here and the whole page rolls back.
+
+    A full disk is such a case: SQLite ends the whole transaction itself. Nothing
+    is lost, but the follower stands still until there is space again. `floor` is
+    there to end the copy before that."""
     if not conn.in_transaction:
         raise ProtocolError("the activity copy needs the follower's transaction")
     state = load(conn)
@@ -167,6 +194,8 @@ def follow(conn, records, since, cursor, source, *, max_bytes=MAX_BYTES, floor=D
         conn.execute("UPDATE activity_copy_state SET applied_tx=?,bytes=bytes+? WHERE id=1", (cursor, grown))
         conn.execute("RELEASE activity_copy")
     except Exception as exc:  # noqa: BLE001 — any failure ends the copy, not the follower
+        if not conn.in_transaction:
+            raise
         conn.execute("ROLLBACK TO activity_copy")
         conn.execute("RELEASE activity_copy")
         reason = str(exc) if isinstance(exc, CopyUnknown) else f"{type(exc).__name__}: {exc}"
@@ -175,30 +204,96 @@ def follow(conn, records, since, cursor, source, *, max_bytes=MAX_BYTES, floor=D
 
 
 class _Step:
-    """One short write transaction of the fill."""
+    """One short write transaction, then a pause that lets the follower write.
+
+    A look at the clock between two batches is not enough. At 1.4 million facts
+    on a busy disk most of the lock time was the COMMIT, 4 to 11 seconds for 300
+    scattered facts. So a step also has a number of rows, and the time the last
+    one held the lock, with its COMMIT, sets the number for the next."""
+    rows = STEP_ROWS[1]  # learned; shared by all steps of this process
+
     def __init__(self, conn):
         self.conn = conn
 
     def __enter__(self):
+        self.conn.execute(f"PRAGMA cache_size=-{CACHE_KIB}")
         self.conn.execute("BEGIN IMMEDIATE")
-        return self.conn
+        self.start = time.monotonic()
+        self.left = _Step.rows
+        return self
+
+    def batch(self):
+        """Rows the next statement may take."""
+        return min(BATCH, self.left)
+
+    def more(self, rows):
+        """Count `rows` as done; is there room for another batch?"""
+        self.left -= rows
+        return self.left > 0 and time.monotonic() - self.start < STEP_SECONDS
 
     def __exit__(self, kind, exc, trace):
         if self.conn.in_transaction:
             self.conn.execute("COMMIT" if kind is None else "ROLLBACK")
+        held = time.monotonic() - self.start
+        if held > STEP_SECONDS:
+            _Step.rows = max(STEP_ROWS[0], int(_Step.rows * STEP_SECONDS / held))
+        elif self.left <= 0 and held < STEP_SECONDS / 2:
+            _Step.rows = min(STEP_ROWS[2], _Step.rows * 2)
+        self._reset_wal()
+        time.sleep(PAUSE_SECONDS)
+
+    def _reset_wal(self):
+        """Give the WAL back once it is larger than WAL_BYTES.
+
+        Beside a second writer the ordinary checkpoint never reaches the end, and
+        the WAL grew to 20 times the text. The first call copies nearly all and
+        blocks nobody. The second blocks the follower, but has little left to do;
+        a reader can make it give up, and then the next step does it."""
+        path = _path(self.conn)
+        if not path or not os.path.exists(f"{path}-wal") or os.path.getsize(f"{path}-wal") <= WAL_BYTES:
+            return
+        wait = self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        self.conn.execute("PRAGMA busy_timeout=500")
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.OperationalError as exc:
+            LOG.warning("the WAL stays as it is after this step: %s", exc)
+        finally:
+            self.conn.execute(f"PRAGMA busy_timeout={wait}")
 
 
-def begin(conn, graph, source):
+def clear(conn):
+    """Remove one part of an old copy; True once nothing is left of it.
+
+    The first step already makes the copy unreadable, so it can stop anywhere."""
+    with _Step(conn) as step:
+        if load(conn) is None:
+            return True
+        conn.execute("UPDATE activity_copy_state SET status='incomplete',reason='it is being removed' WHERE id=1")
+        for table, key in (("fact", "entity,attribute,value"), ("wait", "tx,seq")):
+            while gone := conn.execute(f"DELETE FROM activity_copy_{table} WHERE ({key}) IN"
+                                       f" (SELECT {key} FROM activity_copy_{table} LIMIT {step.batch()})").rowcount:
+                if not step.more(gone):
+                    return False
+        for table in ("state", "fact", "wait"):
+            conn.execute(f"DROP TABLE activity_copy_{table}")
+    return True
+
+
+def begin(conn, graph, source, *, max_bytes=MAX_BYTES, floor=DISK_FLOOR_BYTES):
     """Start an empty copy at the follower's cursor; the transaction to fill up to.
 
-    It replaces a copy that exists. The follower sees it with its next page."""
+    The follower sees it with its next page. An old copy must be cleared first."""
     store_id, log_epoch = _source(source)
     with _Step(conn):
+        if load(conn) is not None:
+            raise CopyUnknown("there is an activity copy already; clear it first")
+        reusable = conn.execute("PRAGMA freelist_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+        _check_disk(conn, floor + max(0, FILE_FACTOR * max_bytes - reusable))
         cursor = conn.execute("SELECT tx FROM change_cursor WHERE id=1").fetchone()
         if cursor is None:
             raise CopyUnknown("the follower has no cursor")
-        for table in ("state", "fact", "wait"):
-            conn.execute(f"DROP TABLE IF EXISTS activity_copy_{table}")
         for statement in SCHEMA:
             conn.execute(statement)
         conn.execute("INSERT INTO activity_copy_state VALUES (1,?,?,?,?,'filling',NULL,?,?,0,0)",
@@ -217,44 +312,63 @@ def fill(conn, records, since, through, source, *, max_bytes=MAX_BYTES, floor=DI
     """Apply history after `since` up to and including `through`; the new position.
 
     `through` is what the page proves it covers, not its last record. History
-    after the target is dropped: the follower has it."""
-    with _Step(conn):
-        state = _filling(conn)
-        if _source(source) != (state["store_id"], state["log_epoch"]):
-            raise CopyUnknown("the store or its log epoch has changed")
-        if since != state["fill_tx"] or type(through) is not int or through < since:
-            raise CopyUnknown(f"the fill stands at tx {state['fill_tx']}, the page covers {since} to {through}")
-        _check_disk(conn, floor)
+    after the target is dropped: the follower has it.
 
-        def history():
-            last = (since, float("inf"))
-            for fact in _facts(state, records):
-                if not last < fact[:2] or fact[0] > through:
-                    raise CopyUnknown(f"tx {fact[0]} is out of order or outside the page")
-                last = fact[:2]
-                if fact[0] <= state["target_tx"]:
-                    yield fact
-        grown = _apply(conn, history(), max_bytes - state["bytes"])
-        position = min(through, state["target_tx"])
-        conn.execute("UPDATE activity_copy_state SET fill_tx=?,bytes=bytes+? WHERE id=1", (position, grown))
-    return position
+    The page is checked whole before anything is written. A large one takes
+    several steps, and only the last moves the position. After a stop the same
+    history is applied again from there, in order, which gives the same facts."""
+    state = _filling(conn)
+    if type(through) is not int or through < since:
+        raise CopyUnknown(f"the page covers {since} to {through}")
+    facts, last = [], (since, float("inf"))
+    for fact in _facts(state, records):
+        if not last < fact[:2] or fact[0] > through:
+            raise CopyUnknown(f"tx {fact[0]} is out of order or outside the page")
+        last = fact[:2]
+        if fact[0] <= state["target_tx"]:
+            facts.append(fact)
+    position, at = min(through, state["target_tx"]), 0
+    while True:
+        with _Step(conn) as step:
+            state = _filling(conn)
+            if _source(source) != (state["store_id"], state["log_epoch"]):
+                raise CopyUnknown("the store or its log epoch has changed")
+            if since != state["fill_tx"]:
+                raise CopyUnknown(f"the fill stands at tx {state['fill_tx']}, the page starts at {since}")
+            _check_disk(conn, floor)
+            grown, room = 0, max_bytes - state["bytes"]
+            while at < len(facts):
+                batch = facts[at:at + step.batch()]
+                grown += _apply(conn, batch, room - grown)
+                at += len(batch)
+                if not step.more(len(batch)):
+                    break
+            done = at >= len(facts)
+            conn.execute("UPDATE activity_copy_state SET fill_tx=?,bytes=bytes+? WHERE id=1",
+                         (position if done else since, grown))
+        if done:
+            return position
 
 
-def drain(conn, limit=2000):
-    """Apply up to `limit` waiting facts; True once the copy is complete.
+def drain(conn, limit=1_000_000):
+    """Apply waiting facts in one step, at most `limit`; True once the copy is complete.
 
     The follower may add more between two steps. Only the step that leaves the
     waiting table empty marks the copy complete."""
     if type(limit) is not int or limit < 1:
         raise ValueError("limit must be a positive integer")
-    with _Step(conn):
-        state = _filling(conn)
+    with _Step(conn) as step:
+        state, grown = _filling(conn), 0
         if state["fill_tx"] != state["target_tx"]:
             raise CopyUnknown(f"the fill stands at tx {state['fill_tx']} of {state['target_tx']}")
-        facts = conn.execute("SELECT * FROM activity_copy_wait ORDER BY tx,seq LIMIT ?", (limit,)).fetchall()
-        grown = _apply(conn, facts)
-        conn.executemany("DELETE FROM activity_copy_wait WHERE tx=? AND seq=?", [f[:2] for f in facts])
-        grown -= sum(_size(*f[3:]) for f in facts)
+        while limit > 0:
+            facts = conn.execute("SELECT * FROM activity_copy_wait ORDER BY tx,seq LIMIT ?",
+                                 (min(limit, step.batch()),)).fetchall()
+            grown += _apply(conn, facts) - sum(_size(*f[3:]) for f in facts)
+            conn.executemany("DELETE FROM activity_copy_wait WHERE tx=? AND seq=?", [f[:2] for f in facts])
+            limit -= len(facts)
+            if not facts or not step.more(len(facts)):
+                break
         done = not conn.execute("SELECT 1 FROM activity_copy_wait LIMIT 1").fetchone()
         conn.execute("UPDATE activity_copy_state SET bytes=bytes+?,status=? WHERE id=1",
                      (grown, "complete" if done else "filling"))
