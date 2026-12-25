@@ -95,7 +95,7 @@ def endpoint(tmp_path, monkeypatch, mode, operation):
 def test_sd_routing(endpoint, mode, operation):
     sd, url, reads, ephemeral = endpoint
     cfg = ready_work.Config(url, GRAPH, (), sd=(sd,))
-    lifecycle = SimpleNamespace(quipu_url=url, graph=GRAPH, sd=(sd,), timeout_s=10)
+    lifecycle = SimpleNamespace(quipu_url=url, graph=GRAPH, sd=(sd,), timeout_s=10, read_deadline=None)
     items = github_work.SeedsItems({"argv_prefix": [sd, "--quipu", url, "--graph", GRAPH]}, "admin")
     calls = {
         "intake": lambda: items.find(REQUEST),

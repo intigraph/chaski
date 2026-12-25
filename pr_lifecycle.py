@@ -79,9 +79,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -145,6 +146,9 @@ class Config:
     unbound_triage: bool = False
     publication_dir: str | None = None
     merge_inbox: str | None = None
+    merge_metrics: str | None = None
+    merge_budget_s: int = 30
+    read_deadline: float | None = None  # monotonic, set per merge pass and never configured
     graph: str | None = None
     sd: tuple[str, ...] = ("sd",)
     code_change: ccr.Settings | None = None
@@ -258,12 +262,20 @@ def load_config(path: Path | str) -> Config:
     if inbox is not None and (not isinstance(inbox, str) or not Path(inbox).is_absolute()
                               or not quipu or not isinstance(graph, str) or not graph.strip()):
         raise ConfigError("merge_inbox requires an absolute directory, quipu_url and graph")
+    metrics = doc.get("merge_metrics")
+    if metrics is not None and (inbox is None or not isinstance(metrics, str)
+                                or not Path(metrics).is_absolute() or not metrics.endswith(".prom")):
+        raise ConfigError("merge_metrics requires merge_inbox and an absolute .prom path")
+    budget = doc.get("merge_budget_s", 30)
+    if type(budget) is not int or not 1 <= budget <= 600:
+        raise ConfigError("merge_budget_s must be an integer 1..600")
     try:
         code_change = ccr.parse_settings(doc.get("code_change"))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     return Config(code_change=code_change,
-                  publication_dir=publications, merge_inbox=inbox, graph=graph, sd=command("sd", "sd"),
+                  publication_dir=publications, merge_inbox=inbox, merge_metrics=metrics,
+                  merge_budget_s=budget, graph=graph, sd=command("sd", "sd"),
                   unbound_hours=hours, unbound_triage=triage,
                   repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
                   churn_bot_logins=frozenset(strings("churn_bot_logins")),
@@ -1657,10 +1669,36 @@ class TrackerReadError(RuntimeError):
     """Safe to display without forwarding tracker output or credentials."""
 
 
+class TrackerNotFound(TrackerReadError):
+    """The tracker answered, and it has no such item."""
+
+
+def _proves_absence(cfg, result, item):
+    """Only a complete tracker answer proves absence. Any other failure is unknown."""
+    try:
+        doc = json.loads(result.stdout)
+        error = doc["error"]
+        return (doc["schema"] == "tracker-result/v1" and doc["ok"] is False and doc["graph"] == cfg.graph
+                and doc["operation"] == "show" and doc["tasks"] == [item] and doc["data"] is None
+                and doc["mutation_outcome"] == "NOT_APPLICABLE" and doc["exit_code"] == result.returncode == 3
+                and error["category"] == error["code"] == "NOT_FOUND" and error["http_status"] is None
+                and not doc.get("partial") and not doc.get("truncated"))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def tracker(cfg: Config, *args):
     command = [*cfg.sd, "--quipu", cfg.quipu_url, "--graph", cfg.graph, *args, "--result-json"]
-    result = subprocess.run(command, capture_output=True, timeout=cfg.timeout_s, check=False)
+    timeout = cfg.timeout_s
+    if cfg.read_deadline is not None and args[0] in ("show", "list", "search"):
+        # Never shorten a write, since that would make its outcome uncertain.
+        timeout = min(timeout, cfg.read_deadline - time.monotonic())
+        if timeout <= 0:
+            raise TrackerReadError("no read time left in this pass")
+    result = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
     if result.returncode:
+        if args[0] == "show" and _proves_absence(cfg, result, args[1]):
+            raise TrackerNotFound("not in the tracker")
         if args[0] in ("show", "list", "search"):
             raise TrackerReadError(f"tracker {args[0]} failed, check reader credentials and query support")
         raise RuntimeError(f"tracker {args[0]} failed")
@@ -1723,12 +1761,13 @@ def _active(row):
     return row["status"] != "closed"
 
 
-def _clear_relations(cfg, row):
+def _open_relation(cfg, row):
+    """Name the open child or blocker that keeps an item open, or None."""
     item = row["id"]
     deps, dependents = row["dependencies"], row["dependents"]
     if not isinstance(deps, list) or not isinstance(dependents, list) or _count(row["dependency_count"]) != len(deps):
         raise ValueError("incomplete dependencies")
-    for edges, blocking_type in ((deps, "blocks"), (dependents, "parent-child")):
+    for edges, blocking_type, relation in ((deps, "blocks", "blocker"), (dependents, "parent-child", "child")):
         seen = set()
         for edge in edges:
             kind = edge["dependency_type"]
@@ -1737,7 +1776,7 @@ def _clear_relations(cfg, row):
                 raise ValueError("invalid dependency")
             seen.add(identity)
             if _active(edge) and kind == blocking_type:
-                return False
+                return f"{relation} {edge['id']} is open"
 
     # Check reverse-edge coverage against the exact target, including closed dependents.
     page = tracker(cfg, "list", "--id", item, "--deferred", "--limit", "1")
@@ -1755,8 +1794,8 @@ def _clear_relations(cfg, row):
         if not _active(child) or (child["parent"] is not None and not isinstance(child["parent"], str)):
             raise ValueError("invalid active issue")
         if child["parent"] == item or child["id"].startswith(prefix):
-            return False
-    return True
+            return f"child {child['id']} is open"
+    return None
 
 
 def _external_pr(cfg: Config, ref):
@@ -1779,28 +1818,44 @@ def _external_pr(cfg: Config, ref):
     return None
 
 
-def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
-    row = _single_issue(tracker(cfg, "show", item), item)
-    if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
-        return None
+def _open_reason(cfg: Config, row):
+    """Say why an unfinished item must stay open after a merge, or None."""
+    if row["issue_type"] == "epic":
+        return "it is an epic"
+    if row["status"] not in ("open", "in_progress", "in_review"):
+        return f"its status is {row['status']}"
     if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
             or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
         raise ValueError("invalid target labels")
-    if (row.get("blocker_kind") or row.get("open_blockers") or row["defer_until"]
-            or row.get("hold") or row.get("held") or row.get("open_children")
-            or row.get("unreadable_deps") or held(cfg, row)):
-        return None
-    for section, key in (("external_blockers", "blockers"), ("gates", "gates")):
+    if row.get("unreadable_deps"):
+        raise ValueError("unreadable dependencies")
+    if row.get("hold") or row.get("held") or held(cfg, row):
+        return "it is on hold"
+    if row.get("blocker_kind") or row.get("open_blockers"):
+        return "it has an open blocker"
+    if row["defer_until"]:
+        return f"it is deferred until {row['defer_until']}"
+    if row.get("open_children"):
+        return "it has an open child"
+    for section, key, why in (("external_blockers", "blockers", "it has an open external blocker"),
+                              ("gates", "gates", "it has an open gate")):
         if row[section]["status"] != "exact" or not isinstance(row[section][key], list):
             raise ValueError("unknown tracker blockers")
         if row[section][key]:
-            return None
-    if row["issue_type"] == "epic":
-        raise ValueError("epic eligibility requires unbounded reads")
-    elif row["issue_type"] not in ("task", "bug", "feature", "chore"):
+            return why
+    if row["issue_type"] not in ("task", "bug", "feature", "chore"):
+        return f"its type is {row['issue_type']}"
+    return _open_relation(cfg, row)
+
+
+def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
+    """The one write this merge owes the item. None means it is already closed."""
+    row = _single_issue(tracker(cfg, "show", item), item)
+    if not _active(row):
         return None
-    if not _clear_relations(cfg, row):
-        return None
+    why = _open_reason(cfg, row)
+    if why:
+        return ("comments", "add", item, f"{evidence}. Left open because {why}.")
     current = _external_pr(cfg, row.get("external_ref"))
     if current:
         forge, repo, number = current
@@ -1811,6 +1866,17 @@ def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int])
     if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
     return ("close", item, "--reason", evidence)
+
+
+def _write_landed(cfg: Config, item: str, evidence: str):
+    """Look on the item itself for the result of an earlier uncertain write."""
+    row = _single_issue(tracker(cfg, "show", item, "--all-comments"), item)
+    if not _active(row):
+        return True
+    comments = row["comments"]
+    if not isinstance(comments, list) or _count(row["comments_total"]) != len(comments):
+        raise ValueError("incomplete comments")
+    return any(comment["text"].startswith(f"{evidence}.") for comment in comments)
 
 
 def _reserve_receipt(path: Path, item: str, evidence: str):
@@ -1854,93 +1920,164 @@ def _matching_receipt(path, item, evidence):
     return True
 
 
-def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: tuple[str, int], observed=None):
-    targets = list(targets)
-    if not targets:
-        return
-    remaining = []
-    for item, key, evidence in targets:
-        done = receipts / key
-        try:
-            done.with_suffix(".pending").lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            raise RuntimeError("merge receipt requires reconciliation")
-        if not _matching_receipt(done, item, evidence):
-            remaining.append((item, done, evidence))
+_MERGE_ERRORS = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
+                 subprocess.TimeoutExpired)
 
-    reservation = receipts / f"{read_key}.read"
-    items = " ".join(row[0] for row in targets)
-    evidence = targets[0][2]
-    if cfg.provider.batch_reservation:
-        # Legacy reservations bind the entire ordered batch, including completed
-        # siblings. A separate exclusive claim survives crashes and failed reads.
-        if not _matching_receipt(reservation, items, evidence):
-            if len(remaining) != len(targets):
-                raise ValueError("missing merge reservation")
-            _reserve_receipt(reservation, items, evidence)
-        if not remaining:
-            return
-        _reserve_receipt(reservation.with_suffix(".started"), items, evidence)
+
+def _failure(exc):
+    """A bounded reason without the command line, which names the endpoint."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        text = "tracker did not answer in time"
+    elif isinstance(exc, OSError):
+        text = exc.strerror or "I/O failure"
+    elif isinstance(exc, KeyError):
+        text = f"missing field {exc}"
     else:
-        if not remaining:
-            return
-        _reserve_receipt(reservation, items, evidence)
-    # Finish every bounded lookup before writing anything.
-    actions = [(done, item, evidence, merge_action(cfg, item, evidence, merged))
-               for item, done, evidence in remaining]
-    for done, item, evidence, action in actions:
-        pending = done.with_suffix(".pending")
-        _reserve_receipt(pending, item, evidence)
-        ran = action and not done.exists()
-        if ran:
-            tracker(cfg, *action)
+        text = str(exc)
+    return " ".join(f"{type(exc).__name__}: {text}".split())[:200]
+
+
+def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, observed):
+    item, key, evidence = target
+    done = receipts / key
+    if _matching_receipt(done, item, evidence):
+        return
+    pending = done.with_suffix(".pending")
+    if _matching_receipt(pending, item, evidence):
+        # The write may have landed. Reading can prove that. Never write again.
+        if not _write_landed(cfg, item, evidence):
+            raise RuntimeError("an earlier write is uncertain and not visible on the item, review it")
         pending.replace(done)
-        if ran and action[0] == "close" and observed is not None:
-            # tracker verified the committed close for this exact item. Neither
-            # the receipt nor a successful comment by itself establishes that.
-            # Never make a telemetry failure retry or interrupt tracker writes.
-            try:
-                _publish_json(receipts / ".natural-close", {
-                    "forge": cfg.forge, "event": read_key, "receipt": done.name,
-                    "item": item, "evidence": evidence, "merged_at": observed,
-                    "closed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                })
-            except OSError as exc:
-                print(f"pr-lifecycle: close observation unavailable: {type(exc).__name__}", file=sys.stderr)
+        return
+    # Reads reserve nothing, so any failure up to here is simply retried.
+    action = merge_action(cfg, item, evidence, merged)
+    _reserve_receipt(pending, item, evidence)
+    ran = action and not done.exists()
+    if ran:
+        tracker(cfg, *action)
+    pending.replace(done)
+    if ran and action[0] == "close" and observed is not None:
+        # tracker verified the committed close for this exact item. Neither
+        # the receipt nor a successful comment by itself establishes that.
+        # Never make a telemetry failure retry or interrupt tracker writes.
+        try:
+            _publish_json(receipts / ".natural-close", {
+                "forge": cfg.forge, "event": event, "receipt": done.name,
+                "item": item, "evidence": evidence, "merged_at": observed,
+                "closed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            })
+        except OSError as exc:
+            print(f"pr-lifecycle: close observation unavailable: {type(exc).__name__}", file=sys.stderr)
+
+
+def apply_merge(cfg: Config, receipts: Path, event: str, targets, *, merged: tuple[str, int], observed=None):
+    """Handle each item for itself. True when no item needs another pass."""
+    complete = True
+    for target in targets:
+        name = f"{merged[0]}#{merged[1]} {target[0]}"
+        try:
+            _apply_target(cfg, receipts, event, target, merged=merged, observed=observed)
+        except TrackerNotFound as exc:
+            print(f"pr-lifecycle: skipped merge reference {name}: {exc}", file=sys.stderr)
+        except _MERGE_ERRORS as exc:
+            complete = False
+            print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
+    return complete
+
+
+def _drain_order(deliveries, fresh, last):
+    """New merges first, then resume the backlog after the last one attempted."""
+    return sorted(deliveries, key=lambda path: (path not in fresh, path.name <= last, path.name))
+
+
+def _publish_merge_metrics(cfg: Config, oldest_age, count, now):
+    graph = (cfg.graph or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
+    lines = []
+    for name, text, value in (
+            ("chaski_merge_unresolved", "Merged pull requests whose items still need a pass.", count),
+            ("chaski_merge_oldest_unresolved_age_seconds", "Time since the oldest of them merged.", oldest_age),
+            ("chaski_merge_last_pass_timestamp_seconds", "End of the last completed pass.", now)):
+        lines += [f"# HELP {name} {text}", f"# TYPE {name} gauge", f"{name}{labels} {value:.0f}"]
+    path = Path(cfg.merge_metrics)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temp.write_text("\n".join(lines) + "\n")
+        temp.chmod(0o644)  # The collector runs as another user.
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def drain_merges(cfg: Config, *, fresh=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write."""
     inbox = Path(cfg.merge_inbox)
-    deliveries = sorted(inbox.glob("*.json"))
+    fresh = fresh or {}
+    deliveries = list(inbox.glob("*.json"))
     check_merge_route(cfg, required=any(p.name.startswith("webhook-") for p in deliveries))
     receipts = inbox / "receipts"
     receipts.mkdir(mode=0o700, exist_ok=True)
     _sync_dir(inbox)
-    errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
-    for path in deliveries:
+    position = inbox / ".last-delivery"
+    try:
+        last = position.read_text()
+    except (OSError, ValueError):
+        last = ""
+    # Failed reads repeat every pass. Leave time for the open pull requests.
+    cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
+    waiting, postponed = {}, 0
+    for path in _drain_order(deliveries, fresh, last):
+        name, merged_at = path.name, None
         try:
             payload = path.read_bytes()
             event = json.loads(payload)
             targets = list(merge_targets(cfg, event))
             if targets:
                 pr = event["pull_request"]
+                repo, number = event["repository"]["full_name"], pr["number"]
+                name, merged_at = f"{repo}#{number}", pr.get("merged_at")
                 if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
-                    print(f"pr-lifecycle: unresolved merge {path.name}: ambiguous or incomplete references",
-                          file=sys.stderr)
+                    raise ValueError("ambiguous or incomplete references: "
+                                     + " ".join(item for item, _, _ in targets))
+                complete = False
+                if time.monotonic() >= cfg.read_deadline:
+                    postponed += 1
+                else:
+                    if path not in fresh:
+                        position.write_text(path.name)
+                    is_new = fresh.get(path) == hashlib.sha256(payload).digest()
+                    complete = apply_merge(
+                        cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
+                        targets, merged=(repo, number), observed=merged_at if is_new else None)
+                if not complete:
+                    waiting[name] = _merged_time(path, merged_at)
                     continue
-                read_key = event_id(event["repository"]["full_name"], pr["number"], pr["head"]["sha"],
-                                    f"{cfg.forge}:merged")
-                is_new = fresh and fresh.get(path) == hashlib.sha256(payload).digest()
-                observed = pr.get("merged_at") if is_new else None
-                apply_merge(cfg, receipts, read_key, targets,
-                            merged=(event["repository"]["full_name"], pr["number"]), observed=observed)
             path.unlink()
-        except errors as exc:
-            detail = str(exc) if isinstance(exc, TrackerReadError) else type(exc).__name__
-            print(f"pr-lifecycle: unresolved merge delivery {path.name}: {detail}", file=sys.stderr)
+        except _MERGE_ERRORS as exc:
+            waiting[name] = _merged_time(path, merged_at)
+            print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
+    now = time.time()
+    oldest = max(0, now - min(waiting.values(), default=now))
+    if waiting:
+        print(f"pr-lifecycle: {len(waiting)} unresolved merges, oldest {oldest:.0f}s, "
+              f"{postponed} deliveries left for the next pass", file=sys.stderr)
+    if cfg.merge_metrics:
+        try:
+            _publish_merge_metrics(cfg, oldest, len(waiting), now)
+        except OSError as exc:
+            print(f"pr-lifecycle: merge metrics unavailable: {_failure(exc)}", file=sys.stderr)
+
+
+def _merged_time(path: Path, merged_at):
+    """When the merge happened, else when its delivery arrived."""
+    try:
+        return timestamp(merged_at).timestamp()
+    except (ValueError, TypeError, AttributeError):
+        pass
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return time.time()
 
 
 def main(argv: list[str] | None = None) -> int:
