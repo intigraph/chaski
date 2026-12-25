@@ -49,6 +49,9 @@ timeout_s: 60
 sd: [sd]
 # Optional persistent directory for merge polling and tracker writes (see docs/pr-lifecycle.md).
 # merge_inbox: /var/lib/chaski/merge-events
+# Item labels that mean work continues after the merge. The merge is recorded
+# as a comment and the item stays open. Empty by default.
+# keep_open_labels: [post-merge-acceptance]
 # Seconds of tracker reads per tick for merges. Keep it well below the tick's own timeout.
 # merge_budget_s: 30
 # Optional node_exporter textfile with the unresolved merges and the age of the oldest.
