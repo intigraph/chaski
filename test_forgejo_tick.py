@@ -19,11 +19,12 @@ START = dt.datetime(2026, 1, 2, tzinfo=dt.timezone.utc)
 class Forge:
     """Every request, tracker calls included, takes `latency` seconds of fake time."""
 
-    def __init__(self, latency):
-        self.now, self.latency = 1000.0, latency
+    def __init__(self, latency, policy_latency):
+        self.now, self.latency, self.policy_latency = 1000.0, latency, policy_latency
         self.open = {repo: [] for repo in REPOS}
         self.merged = {repo: [] for repo in REPOS}
         self.broken = set()
+        self.changes = {}  # what the forge says differently about one PR
         self.closed = []
 
     def monotonic(self):
@@ -32,10 +33,16 @@ class Forge:
     def wall(self):
         return START + dt.timedelta(seconds=self.now)
 
-    def spend(self, timeout):
-        self.now += min(self.latency, timeout)
-        if self.latency > timeout:
+    def spend(self, timeout, latency=None):
+        latency = self.latency if latency is None else latency
+        self.now += min(latency, timeout)
+        if latency > timeout:
             raise TimeoutError
+
+    def policy(self, cfg, name, params):
+        """The review mode of a repository, which every PR here waits for."""
+        self.spend(pl._time_left(cfg, 10), self.policy_latency)
+        return [{"mode": "none"}]
 
     def merge(self, repo, number):
         self.merged[repo].append((number, self.wall().isoformat()))
@@ -46,7 +53,8 @@ class Forge:
         return {"number": number, "state": "closed" if at else "open", "merged": bool(at), "draft": False,
                 "merged_at": at, "updated_at": at or "2026-01-01T00:00:00Z", "merge_commit_sha": H2 if at else None,
                 "head": {"sha": H1, "ref": f"fix/{item}", "repo": name}, "base": {"repo": name},
-                "title": "change", "body": "", "user": {"login": "dev"}, "labels": []}
+                "title": "change", "body": "", "user": {"login": "dev"}, "labels": [],
+                **self.changes.get((repo, number), {})}
 
     def fetch(self, cfg, path, timeout):
         self.spend(timeout)
@@ -56,8 +64,9 @@ class Forge:
         if rest.startswith("pulls?state=open"):
             return [{"number": n} for n in self.open[repo]][(page - 1) * 50:page * 50]
         if rest.startswith("pulls?state=closed"):
-            rows = sorted(self.merged[repo], key=lambda row: row[1], reverse=True)
-            return [self.pull(repo, *row) for row in rows][(page - 1) * 50:page * 50]
+            rows = [self.pull(repo, *row) for row in self.merged[repo]]
+            rows.sort(key=lambda row: row["updated_at"] or "", reverse=True)
+            return rows[(page - 1) * 50:page * 50]
         if rest.startswith("statuses/"):
             return [{"id": 1, "context": "ci", "status": "success"}] if page == 1 else []
         if rest.endswith("/comments") or "/reviews" in rest:
@@ -85,13 +94,15 @@ def tick(tmp_path, monkeypatch, capsys):
         item_prefixes=["demo"], merge_inbox=str(inbox), quipu_url="https://tracker.example", graph="demo")))
     monkeypatch.setenv("FORGEJO_TOKEN", "fixture")
 
-    def start(latency):
-        forge = Forge(latency)
+    def start(latency, policy_latency=0):
+        forge = Forge(latency, policy_latency)
         clock = SimpleNamespace(monotonic=forge.monotonic, time=lambda: forge.wall().timestamp())
         monkeypatch.setattr(pl, "time", clock)
         monkeypatch.setattr(pl, "_forgejo_fetch", forge.fetch)
+        monkeypatch.setattr(pl.os, "fsync", lambda fd: None)  # thousands of runs, and no crash to survive
         monkeypatch.setattr(pl, "tracker", forge.tracker)
-        monkeypatch.setattr(pl, "review_modes", lambda cfg, repos, ask: dict.fromkeys(repos, "none"))
+        review_modes = pl.review_modes
+        monkeypatch.setattr(pl, "review_modes", lambda cfg, repos, ask=None: review_modes(cfg, repos, forge.policy))
         monkeypatch.setattr(pl.dt, "datetime", type("Clock", (dt.datetime,), {
             "now": classmethod(lambda cls, tz=None: forge.wall())}))
 
@@ -111,12 +122,19 @@ def tick(tmp_path, monkeypatch, capsys):
 
 
 def offered(result):
-    return [(r["action"]["repo"], r["action"]["pr"]) for r in result.records]
+    return [(r["action"]["repo"], r["action"]["pr"]) for r in result.records if "action" in r]
 
 
-@pytest.mark.parametrize("latency", [0.1, 1.0, 2.5])
-def test_backlog_is_accounted_for_once(tick, latency):
-    run = tick(latency)
+def waiting(result):
+    """The PRs this run names as not settled, with the reason."""
+    return {r["item"]: r["evidence"] for r in result.records if "action" not in r}
+
+
+@pytest.mark.parametrize("latency, policy_latency", [
+    (0.1, 0), (0.4, 0), (0.6, 0), (1.0, 0), (1.0, 0.5), (0.6, 8), (2.5, 0),
+])
+def test_backlog_is_accounted_for_once(tick, latency, policy_latency):
+    run = tick(latency, policy_latency)
     forge = run.forge
     for repo in REPOS:
         forge.open[repo] = list(range(1, 41))
@@ -165,6 +183,215 @@ def test_merge_backlog_above_the_detail_bound_advances(tick):
     assert all(json.loads(p.read_bytes())["through"] > max(cursor) for p in run.inbox.glob(".*.cursor"))
 
 
+def cursor_of(run, repo=REPOS[0]):
+    key = pl.hashlib.sha256(json.dumps(["forgejo", "https://forge.example", "demo", repo]).encode()).hexdigest()
+    return json.loads((run.inbox / f".{key}.cursor").read_bytes())
+
+
+@pytest.mark.parametrize("seconds", [1, 60])
+def test_merge_shortly_after_its_last_update_is_normal(tick, seconds):
+    run = tick(0.05)
+    run()
+    for number in range(1, 71):
+        run.forge.merge(REPOS[0], number)
+        run.forge.now += 5
+    at = pl.timestamp(dict(run.forge.merged[REPOS[0]])[1])
+    run.forge.changes[REPOS[0], 1] = {"updated_at": (at - dt.timedelta(seconds=seconds)).isoformat()}
+    counts = []
+    for _ in range(3):
+        assert "unresolved merge " not in run().err
+        counts.append(len(run.forge.closed))
+    assert counts == [30, 60, 70] and "delivered" not in cursor_of(run)
+
+
+def test_merge_beyond_the_bound_waits_for_the_next_change_of_the_pr(tick):
+    run = tick(0.05)
+    run()
+    run.forge.merge(REPOS[0], 1)
+    at = pl.timestamp(run.forge.merged[REPOS[0]][0][1])
+    run.forge.changes[REPOS[0], 1] = {"updated_at": (at - dt.timedelta(seconds=61)).isoformat()}
+    assert "merged 61s later than its last update, at most 60s is normal" in run().err
+    run.forge.changes[REPOS[0], 1] = {"updated_at": run.forge.wall().isoformat()}  # such as a comment
+    run()
+    assert run.forge.closed == ["demo-one1"]
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"updated_at": "2026-01-01T00:00:00Z"}, "later than its last update"),
+    ({"merged_at": "2099-01-01T00:00:00Z"}, "later than its last update"),
+    ({"merged_at": "yesterday"}, "Invalid isoformat"),
+    ({"updated_at": None}, "expected a timestamp"),
+    ({"merge_commit_sha": "bad"}, "invalid merged PR identity"),
+    ({"labels": None}, "inconsistent merge detail"),
+    ({"head": None}, "TypeError"),
+    ("broken", "Forgejo read failed (OSError)"),
+])
+def test_one_bad_row_is_named_and_stops_nothing_else(tick, change, reason):
+    run = tick(0.05)
+    run()
+    before = cursor_of(run)["through"]
+    for number in range(1, 71):
+        run.forge.merge(REPOS[0], number)
+        run.forge.now += 5
+    bad = REPOS[0], 35
+    if change == "broken":
+        run.forge.broken = {bad}
+    else:
+        run.forge.changes[bad] = change
+    results = [run() for _ in range(4)]
+    assert len(set(run.forge.closed)) == 69 and cursor_of(run)["through"] > before
+    run.forge.merge(REPOS[0], 71)
+    results.append(run())
+    assert "demo-one71" in run.forge.closed and "demo-one35" not in run.forge.closed
+    for result in results[2:]:  # every run says so, long after the scan passed the row
+        assert f"unresolved merge {REPOS[0]}#35: " in result.err and reason in result.err
+        assert "1 unresolved merges" in result.err
+    # Once the forge gives a sound answer, the merge is delivered like any other.
+    run.forge.broken, run.forge.changes = set(), {}
+    assert "unresolved" not in run().err
+    assert sorted(run.forge.closed) == sorted(f"demo-one{n}" for n in range(1, 72))
+    assert "unresolved" not in cursor_of(run)
+
+
+def test_many_failed_details_do_not_use_up_the_run_or_block_later_merges(tick):
+    run = tick(0.05)
+    run()
+    for number in range(1, 11):
+        run.forge.merge(REPOS[0], number)
+    run.forge.broken = {(REPOS[0], n) for n in range(1, 11)}
+    first = run()
+    assert first.err.count(f"unresolved merge {REPOS[0]}#") == 3 and "detail reads keep failing" in first.err
+    for _ in range(5):
+        run()
+    assert len(cursor_of(run)["unresolved"]) == 10 and "delivered" not in cursor_of(run)
+    run.forge.merge(REPOS[0], 11)
+    run()
+    assert run.forge.closed == ["demo-one11"]
+    run.forge.broken = set()
+    for _ in range(4):
+        run()
+    assert len(set(run.forge.closed)) == 11
+
+
+def test_list_that_shifts_while_it_is_read_keeps_the_place(tick, monkeypatch):
+    run = tick(0.05)
+    run()
+    for number in range(1, 61):
+        run.forge.merge(REPOS[0], number)
+    before = cursor_of(run)["through"]
+    fetch, page_1 = run.forge.fetch, []
+
+    def shifting(cfg, path, timeout):
+        rows = fetch(cfg, path, timeout)
+        if "state=closed" in path and REPOS[0] in path:
+            if path.endswith("page=1"):
+                page_1[:] = rows
+            elif path.endswith("page=2"):
+                return page_1[-1:] + rows[:-1]
+        return rows
+
+    monkeypatch.setattr(pl, "_forgejo_fetch", shifting)
+    for _ in range(3):
+        result = run()
+    assert "closed PR list changed while it was read" in result.err
+    assert len(run.forge.closed) == 59 and cursor_of(run)["through"] == before
+    monkeypatch.setattr(pl, "_forgejo_fetch", fetch)
+    run()
+    assert len(set(run.forge.closed)) == 60 and cursor_of(run)["through"] > before
+
+
+def test_row_without_a_number_does_not_stop_later_merges(tick):
+    run = tick(0.05)
+    run()
+    before = cursor_of(run)["through"]
+    for number in (1, 2, 3):
+        run.forge.merge(REPOS[0], number)
+    run.forge.changes[REPOS[0], 2] = {"number": None}
+    assert "closed PR without a valid number" in run().err
+    run.forge.merge(REPOS[0], 4)
+    run()
+    # It cannot be named, so the scan keeps its place and stays in the count.
+    assert run.forge.closed == ["demo-one1", "demo-one3", "demo-one4"] and cursor_of(run)["through"] == before
+    run.forge.changes = {}
+    run()
+    assert "demo-one2" in run.forge.closed and cursor_of(run)["through"] > before
+
+
+def test_scan_that_stays_behind_is_counted(tick, monkeypatch):
+    run = tick(0.05)
+    run()
+    fetch = run.forge.fetch
+    monkeypatch.setattr(pl, "_forgejo_fetch", lambda cfg, path, timeout: {} if (
+        "state=closed" in path and REPOS[0] in path) else fetch(cfg, path, timeout))
+    run.forge.now += 7200
+    err = run().err
+    assert f"unresolved merge scan {REPOS[0]}: ValueError: invalid closed PR page" in err
+    assert "1 unresolved merges, oldest 73" in err
+
+
+def test_landings_without_a_second_read_come_first_in_the_next_run(tick, monkeypatch):
+    run = tick(0.6)
+    run.forge.open[REPOS[0]] = list(range(1, 41))
+    fetch = run.forge.fetch
+
+    def slower(cfg, path, timeout):
+        # From here on the forge is too slow for the second reads of all these PRs.
+        if cfg.read_deadline == cfg.tick_deadline:
+            run.forge.latency = 3
+        try:
+            return fetch(cfg, path, timeout)
+        finally:
+            run.forge.latency = 0.6
+
+    monkeypatch.setattr(pl, "_forgejo_fetch", slower)
+    seen = []
+    for _ in range(3):
+        result = run()
+        names = [n for _, n in offered(result)]
+        assert result.code == 0 and names
+        late = waiting(result)
+        assert late and set(late.values()) == {"landing-postponed"}
+        assert min(int(item.split("#")[1].split(":")[0]) for item in late) == names[-1] + 1
+        assert "not confirmed in time" in result.err
+        seen += names
+    assert seen == list(range(1, len(seen) + 1))  # no gap, no repeat
+
+
+def test_no_time_for_any_second_read_is_a_failed_run(tick, monkeypatch):
+    run = tick(0.6)
+    run.forge.open[REPOS[0]] = [1, 2, 3]
+    fetch = run.forge.fetch
+
+    def stuck(cfg, path, timeout):
+        if cfg.read_deadline == cfg.tick_deadline and path.endswith("pulls/1"):
+            run.forge.now = cfg.read_deadline
+            raise TimeoutError
+        return fetch(cfg, path, timeout)
+
+    monkeypatch.setattr(pl, "_forgejo_fetch", stuck)
+    first = run()
+    assert first.code == 1 and first.records is None
+    assert "no landing request could be confirmed within the tick budget" in first.err
+    assert [n for _, n in offered(run())] == [2, 3]
+
+
+def test_failed_second_read_is_named_and_does_not_hold_the_place(tick, monkeypatch):
+    run = tick(0.1)
+    run.forge.open[REPOS[0]] = list(range(1, 41))
+    fetch = run.forge.fetch
+
+    def failing(cfg, path, timeout):
+        if cfg.read_deadline == cfg.tick_deadline and path.endswith("pulls/3"):
+            raise OSError("synthetic")
+        return fetch(cfg, path, timeout)
+
+    monkeypatch.setattr(pl, "_forgejo_fetch", failing)
+    result = run()
+    assert [n for _, n in offered(result)] == [1, 2, *range(4, 31)]
+    assert waiting(result) == {f"forgejo:{REPOS[0]}#3:read": "landing-unreadable"}
+    assert [n for _, n in offered(run())][0] == 31
+
+
 def test_forge_that_never_answers_fails_inside_the_limit(tick):
     run = tick(1000)
     run.forge.open[REPOS[0]] = [1]
@@ -177,15 +404,26 @@ def test_forge_that_never_answers_fails_inside_the_limit(tick):
     assert offered(run()) == [(REPOS[0], 1)]
 
 
-def test_failed_read_prints_nothing_and_is_stepped_over(tick):
+def test_one_pr_that_always_fails_does_not_stop_the_others(tick):
+    run = tick(0.1)
+    run.forge.open[REPOS[0]] = list(range(1, 13))
+    run.forge.broken = {(REPOS[0], 3)}
+    for _ in range(3):
+        result = run()
+        assert result.code == 0 and sorted(n for _, n in offered(result)) == [1, 2, *range(4, 13)]
+        assert waiting(result) == {f"forgejo:{REPOS[0]}#3:read": "pull-unreadable"}
+        assert f"{REPOS[0]}#3: unreadable" in result.err
+
+
+def test_run_stops_after_three_failed_reads_and_fails_when_nothing_was_read(tick):
     run = tick(0.1)
     run.forge.open[REPOS[0]] = list(range(1, 41))
-    run.forge.broken = {(REPOS[0], 3)}
-    assert run().code == 1
+    run.forge.broken = {(REPOS[0], n) for n in (1, 2, 3, 8, 9, 10)}
+    first = run()
+    assert first.code == 1 and first.records is None and "Forgejo read failed (OSError)" in first.err
     second = run()
-    assert [n for _, n in offered(second)] == list(range(4, 34))
-    run.forge.broken = set()
-    assert [n for _, n in offered(run())] == [*range(34, 41), *range(1, 24)]
+    assert [n for _, n in offered(second)] == [4, 5, 6, 7] and len(waiting(second)) == 3
+    assert [n for _, n in offered(run())] == list(range(11, 41))
 
 
 def test_place_is_kept_when_the_output_was_not_printed(tick, monkeypatch):

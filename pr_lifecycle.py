@@ -1445,13 +1445,24 @@ def _rest_labels(p: dict) -> list[str] | None:
 
 
 def _forgejo_landing_facts(cfg: Config, prs: list[dict]) -> dict:
+    """One read per PR. A failed one, or the end of the run, keeps the facts of the others."""
     out = {}
     for p in prs:
-        node = _forgejo_get(cfg, f"repos/{p['repo']}/pulls/{p['number']}")
-        labels = _rest_labels(node)
-        out[p["repo"], p["number"]] = {"state": node.get("state"), "draft": node.get("draft", False),
-                                       "head_ref_oid": node["head"]["sha"], "labels": labels or [],
-                                       "labels_complete": labels is not None}
+        key, reason = (p["repo"], p["number"]), "landing-unreadable"
+        try:
+            node = _forgejo_get(cfg, f"repos/{p['repo']}/pulls/{p['number']}")
+            labels = _rest_labels(node)
+            out[key] = {"state": node.get("state"), "draft": node.get("draft", False),
+                        "head_ref_oid": node["head"]["sha"], "labels": labels or [],
+                        "labels_complete": labels is not None}
+            continue
+        except ReadDeadline:
+            reason = "landing-postponed"
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            print(f"pr-lifecycle: {key[0]}#{key[1]}: landing re-read UNKNOWN ({type(exc).__name__})",
+                  file=sys.stderr)
+        if cfg.resume is not None:
+            cfg.resume["unsettled"][key] = reason
     return out
 
 
@@ -1539,27 +1550,50 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
     Forgejo has no GitHub authorAssociation: only explicit trusted/verdict
     logins count. No commit-chain proof is attempted, so approvals never carry
     across a changed head. Any failed detail read aborts the run before output.
-    A run that reaches its deadline returns the PRs it read completely, and the
-    next run continues with the first one it did not.
+    A run that can resume names that PR and goes on instead. When it reaches its
+    deadline it returns the PRs it read completely, and the next run continues
+    with the first one it did not.
     keep_drafts returns trusted drafts too, with checks and verdicts; the judge
     still skips them.
     """
     keep_drafts = keep_drafts or cfg.stale_drafts
     out, done, number = [], {}, None
+    read, failed = 0, 0
     if cfg.resume is not None:
-        cfg.resume["done"] = {}
+        cfg.resume.update(done={}, unsettled={})
     for repo in _run_order(cfg):
-        number = None
+        number, modes = None, {}
         try:
             pulls = _forgejo_pages(cfg, f"repos/{repo}/pulls?state=open&sort=oldest", get, key="number")
             if not pulls:
                 continue
             for listed in _open_window(cfg, repo, pulls, tick):
                 number = listed["number"]
-                pr = _forgejo_pr(cfg, repo, number, get, keep_drafts)
-                done[repo] = number
+                try:
+                    pr = _forgejo_pr(cfg, repo, number, get, keep_drafts)
+                    if pr is not None and cfg.resume is not None:
+                        # Read the policy here, so that a slow answer cannot use up the end of the run.
+                        modes = modes or _review_mode_in_time(cfg, repo)
+                        pr["review_mode"] = modes[repo]
+                except ReadDeadline:
+                    raise
+                except Exception as exc:
+                    failed += 1
+                    if cfg.resume is None or (failed == MAX_FAILED_READS and not read):
+                        raise
+                    print(f"pr-lifecycle: {repo}#{number}: unreadable, the others go on: {_failure(exc)}",
+                          file=sys.stderr)
+                    cfg.resume["unsettled"][repo, number] = "pull-unreadable"
+                    pr = None
+                else:
+                    read += 1
+                done.setdefault(repo, []).append(number)
                 if pr is not None:
                     out.append(pr)
+                if failed == MAX_FAILED_READS:
+                    print(f"pr-lifecycle: {repo}: {failed} failed reads, the next run continues", file=sys.stderr)
+                    cfg.resume["done"] = done
+                    return out
         except IncompleteInventory as exc:
             print(f"pr-lifecycle: {repo}: {exc}", file=sys.stderr)
         except ReadDeadline:
@@ -1575,7 +1609,19 @@ def forgejo_prs(cfg: Config, get=_forgejo_get, *, keep_drafts: bool = False, tic
             raise
     if cfg.resume is not None:
         cfg.resume["done"] = done
+        if failed and not read:
+            for repo, numbers in done.items():
+                _step_over(cfg, repo, numbers[-1])
+            raise RuntimeError("no open pull request could be read")
     return out
+
+
+def _review_mode_in_time(cfg: Config, repo: str) -> dict[str, str | None]:
+    """An unreadable mode means that review is required. No time to ask is not an answer."""
+    modes = review_modes(cfg, [repo])
+    if modes[repo] is None:
+        _time_left(cfg, 1)
+    return modes
 
 
 # ---------------------------------------------------------------- place of the next run
@@ -1593,7 +1639,8 @@ def _step_over(cfg: Config, repo: str, number: int | None):
 
 
 def _load_resume(cfg: Config) -> dict:
-    resume = {"turn": 0, "after": {}, "done": None}
+    # done: the PRs read, in order. unsettled: why a PR has no final answer in this run.
+    resume = {"turn": 0, "after": {}, "done": None, "unsettled": {}}
     try:
         state = json.loads((Path(cfg.merge_inbox) / ".open-pulls").read_bytes())
         turn, after = state["turn"], state["after"]
@@ -1609,11 +1656,40 @@ def _load_resume(cfg: Config) -> dict:
     return resume
 
 
+def _finished(cfg: Config) -> dict[str, int]:
+    """The last finished PR per repository. One that waits for its landing read is not finished."""
+    postponed = {key for key, reason in cfg.resume["unsettled"].items() if reason == "landing-postponed"}
+    out = {}
+    for repo, numbers in cfg.resume["done"].items():
+        for number in numbers:
+            if (repo, number) in postponed:
+                break
+            out[repo] = number
+    return out
+
+
+def _unsettled_rows(cfg: Config) -> list[dict]:
+    """A visible WAIT record for each PR that this run could not settle."""
+    if cfg.resume is None:
+        return []
+    unsettled = cfg.resume["unsettled"]
+    postponed = [key for key, reason in unsettled.items() if reason == "landing-postponed"]
+    if postponed:
+        print(f"pr-lifecycle: {len(postponed)} landing requests not confirmed in time, "
+              "the next run reads them again", file=sys.stderr)
+        if not _finished(cfg):
+            # Not even one fits. Say so, and do not let it block the others.
+            _step_over(cfg, *postponed[0])
+            raise RuntimeError("no landing request could be confirmed within the tick budget")
+    return [{"item": f"{cfg.provider.identity(repo)}#{number}:read", "verdict": "WAIT",
+             "work_kind": "read", "evidence": reason} for (repo, number), reason in unsettled.items()]
+
+
 def _save_resume(cfg: Config, *, printed: bool):
     """Only records that were printed count as done."""
     if cfg.resume is None or cfg.resume["done"] is None:
         return  # The run stopped before the open pull requests, perhaps for a wrong inbox.
-    after = {**cfg.resume["after"], **(cfg.resume["done"] if printed else {})}
+    after = {**cfg.resume["after"], **(_finished(cfg) if printed else {})}
     try:
         _publish_json(Path(cfg.merge_inbox) / ".open-pulls", {"turn": cfg.resume["turn"] + 1, "after": after})
     except OSError as exc:
@@ -1625,8 +1701,11 @@ def _merge_get(cfg: Config, path: str):
 
 
 def _github_merge_get(cfg: Config, path: str):
-    result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
-                            capture_output=True, timeout=cfg.timeout_s, check=False)
+    try:
+        result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
+                                capture_output=True, timeout=cfg.timeout_s, check=False)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("GitHub merge read timed out") from None
     if result.returncode or len(result.stdout) > 4_000_000:
         raise RuntimeError("GitHub merge read failed")
     return json.loads(result.stdout)
@@ -1658,58 +1737,106 @@ class ScanPaused(RuntimeError):
     """A verified part of the scan is done. The next run reads the rest."""
 
 
-def _recent_merges(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime, delivered=frozenset()):
-    root = f"repos/{repo}/pulls"
-    sort = cfg.provider.closed_sort
-    previous = None
-    details = 0
-    seen = set()
+# A forge writes the two times one after the other, so a merge can be a little later than its last
+# update. Below the two-minute overlap of the scans, so a merge at the edge is still seen.
+MERGE_SKEW = dt.timedelta(seconds=60)
+# So many failed detail reads in one pass mean that the forge has a problem, not a single PR.
+MAX_FAILED_READS = 3
+
+
+def _time_or_none(value):
+    try:
+        return timestamp(value)
+    except ValueError:
+        return None
+
+
+def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime, known=frozenset()):
+    """Yield each listed PR that merged in the window, or whose times do not say.
+
+    A row is never a reason to stop. A doubt about the list as a whole is raised
+    at the end, so the rows are delivered and the window is read again."""
+    previous, doubt, seen, details = None, None, set(), 0
     for page in range(1, 12):
-        rows = _merge_get(cfg, f"{root}?state=closed&{sort}&page={page}")
-        if not isinstance(rows, list) or len(rows) > 50:
+        rows = _merge_get(cfg, f"repos/{repo}/pulls?state=closed&{cfg.provider.closed_sort}&page={page}")
+        if not isinstance(rows, list) or len(rows) > 50 or not all(isinstance(row, dict) for row in rows):
             raise ValueError("invalid closed PR page")
-        if not rows:
-            return
         for row in rows:
-            updated = timestamp(row["updated_at"])
-            number = row["number"]
-            if (type(number) is not int or number < 1 or number in seen
-                    or (previous and updated > previous) or row["state"] != "closed"):
-                raise ValueError("unstable closed PR inventory")
-            previous = updated
+            number, updated = row.get("number"), _time_or_none(row.get("updated_at"))
+            if type(number) is not int or number < 1:
+                doubt = "closed PR without a valid number"
+                continue
+            repeated = number in seen
+            if repeated or (previous and updated and updated > previous):
+                doubt = "closed PR list changed while it was read"
+            previous = updated or previous
             seen.add(number)
-            if updated < since:
+            merged_at = row.get("merged_at", "")  # null is not merged, absent is unknown
+            if repeated or number in known or merged_at is None:
                 continue
-            if row["merged_at"] is None:
-                continue
-            merged = timestamp(row["merged_at"])
-            if merged > updated:
-                raise ValueError("invalid merge chronology")
-            if not since <= merged <= until or number in delivered:
+            merged = _time_or_none(merged_at)
+            if merged and (merged < since or until < merged <= (updated or until) + MERGE_SKEW):
                 continue
             details += 1
             if details > cfg.max_prs_per_repo:
                 raise ScanPaused("merge detail bound reached")
-            pr = _merge_get(cfg, f"{root}/{number}")
-            if (pr["number"] != number or pr["merged"] is not True or pr["state"] != "closed"
-                    or timestamp(pr["merged_at"]) != merged or pr["base"]["repo"]["full_name"] != repo
-                    or pr["head"]["sha"] != row["head"]["sha"] or _rest_labels(pr) is None
-                    or row.get("merge_commit_sha") not in (None, pr["merge_commit_sha"])):
-                raise ValueError("inconsistent merge detail")
-            # Keep the private delivery small and omit unrelated forge metadata.
-            payload = {k: pr[k] for k in ("state", "merged", "number", "merge_commit_sha", "merged_at", "labels")}
-            payload.update(user={"login": pr["user"]["login"], "type": pr["user"].get("type", "")},
-                           author_association=pr.get("author_association"), draft=pr.get("draft", False),
-                           base={"repo": {"full_name": repo}},
-                           head={"sha": pr["head"]["sha"], "ref": pr["head"]["ref"],
-                                 "repo": {"full_name": (pr["head"]["repo"] or {}).get("full_name")}},
-                           body=(pr["body"] or "")[:20000])
-            if cfg.publication_dir and cfg.item_re.search(pr.get("title") or ""):
-                payload["title_has_item"] = True
-            yield {"action": "closed", "repository": {"full_name": repo}, "pull_request": payload}
-        if previous < since:
-            return
-    raise RuntimeError("closed PR page bound reached")
+            yield row
+        if not rows or (previous and previous + MERGE_SKEW < since):
+            break
+    else:
+        doubt = "closed PR page bound reached, older merges need a manual review"
+    if doubt:
+        raise ScanPaused(doubt)
+
+
+def _merge_event(cfg: Config, repo: str, number: int, row: dict | None):
+    """The delivery for one merged PR, proved by a detail read. `row` is its list entry, if there is one."""
+    pr = _merge_get(cfg, f"repos/{repo}/pulls/{number}")
+    row = row or pr
+    merged = timestamp(pr["merged_at"])
+    if (pr["number"] != number or pr["merged"] is not True or pr["state"] != "closed"
+            or timestamp(row["merged_at"]) != merged or pr["base"]["repo"]["full_name"] != repo
+            or pr["head"]["sha"] != row["head"]["sha"] or _rest_labels(pr) is None
+            or row.get("merge_commit_sha") not in (None, pr["merge_commit_sha"])):
+        raise ValueError("inconsistent merge detail")
+    late = merged - timestamp(pr["updated_at"])
+    if late > MERGE_SKEW:
+        raise ValueError(f"merged {late.total_seconds():.0f}s later than its last update, "
+                         f"at most {MERGE_SKEW.total_seconds():.0f}s is normal")
+    # Keep the private delivery small and omit unrelated forge metadata.
+    payload = {k: pr[k] for k in ("state", "merged", "number", "merge_commit_sha", "merged_at", "labels")}
+    payload.update(user={"login": pr["user"]["login"], "type": pr["user"].get("type", "")},
+                   author_association=pr.get("author_association"), draft=pr.get("draft", False),
+                   base={"repo": {"full_name": repo}},
+                   head={"sha": pr["head"]["sha"], "ref": pr["head"]["ref"],
+                         "repo": {"full_name": (pr["head"]["repo"] or {}).get("full_name")}},
+                   body=(pr["body"] or "")[:20000])
+    if cfg.publication_dir and cfg.item_re.search(pr.get("title") or ""):
+        payload["title_has_item"] = True
+    return {"action": "closed", "repository": {"full_name": repo}, "pull_request": payload}
+
+
+def _verified_merges(cfg: Config, repo: str, rows, unresolved: dict, now: dt.datetime):
+    """Yield (number, event or None) for each (number, list entry) that a detail read proves.
+
+    One that fails is named, joins the end of `unresolved` and does not stop the others."""
+    failed = 0
+    for number, row in rows:
+        try:
+            event = _merge_event(cfg, repo, number, row)
+            wanted = any(True for _ in merge_targets(cfg, event))
+        except ReadDeadline:
+            raise
+        except _MERGE_ERRORS as exc:
+            merged = _time_or_none((row or {}).get("merged_at")) or now
+            unresolved[str(number)] = unresolved.pop(str(number), min(merged, now).isoformat())
+            print(f"pr-lifecycle: unresolved merge {repo}#{number}: {_failure(exc)}", file=sys.stderr)
+            failed += isinstance(exc, (OSError, RuntimeError))
+            if failed == MAX_FAILED_READS:
+                raise ScanPaused("detail reads keep failing") from None
+            continue
+        unresolved.pop(str(number), None)
+        yield number, event if wanted else None
 
 
 def observe_merges(cfg: Config, now: dt.datetime):
@@ -1717,15 +1844,21 @@ def observe_merges(cfg: Config, now: dt.datetime):
 
     A scan that reaches its detail bound or deadline delivers what it verified and
     keeps the watermark. `delivered` names those merges, so each run gets further.
+    `unresolved` names the merges that could not be verified. They do not hold the
+    watermark, and every run tries a few of them again.
+
+    Returns the new deliveries, and since when each unresolved merge or unfinished
+    scan waits.
     """
     inbox = Path(cfg.merge_inbox)
     # Never publish into an inbox bound to a different forge or graph.
     check_merge_route(cfg, required=False)
-    fresh = {}
+    fresh, behind = {}, {}
     for repo in _run_order(cfg):
         source = [cfg.forge, cfg.provider.cursor_host(cfg), cfg.graph, repo]
         key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
         cursor = inbox / f".{key}.cursor"
+        unresolved, position, complete = {}, None, False
         try:
             if not cursor.exists():
                 _publish_json(cursor, {"start": now.isoformat(), "through": now.isoformat()})
@@ -1734,33 +1867,43 @@ def observe_merges(cfg: Config, now: dt.datetime):
             start, through = timestamp(state["start"]), timestamp(state["through"])
             if not start <= through <= now:
                 raise ValueError("invalid merge cursor")
+            position = state["through"]
             since = max(start + dt.timedelta(microseconds=1), through - dt.timedelta(minutes=2))
             delivered = set(state.get("delivered", ()))
-            deliveries, paused = [], None
-            try:
-                for event in _recent_merges(cfg, repo, since, now, delivered):
-                    number = event["pull_request"]["number"]
-                    if list(merge_targets(cfg, event)):
-                        deliveries.append((inbox / f"{key}-{number}.json", event))
-                    delivered.add(number)
-            except (ScanPaused, ReadDeadline) as exc:
-                paused = exc
+            unresolved = {str(int(n)): timestamp(at).isoformat() for n, at in state.get("unresolved", {}).items()}
+            again = [(int(n), None) for n in list(unresolved)[:MAX_FAILED_READS]]
+            known = delivered | {int(n) for n in unresolved}
+            listed = ((row["number"], row) for row in _merged_rows(cfg, repo, since, now, known))
+            deliveries, paused = [], []
+            for rows in (listed, again):
+                try:
+                    for number, event in _verified_merges(cfg, repo, rows, unresolved, now):
+                        if event:
+                            deliveries.append((inbox / f"{key}-{number}.json", event))
+                        delivered.add(number)
+                except (ScanPaused, ReadDeadline) as exc:
+                    if rows is listed:  # the others only wait for their next turn
+                        paused.append(exc)
             for path, event in deliveries:
                 if not path.exists():
                     _publish_json(path, event)
                     # Exclude overlap scans and pre-existing inbox deliveries.
                     if timestamp(event["pull_request"]["merged_at"]) > through:
                         fresh[path] = hashlib.sha256(json.dumps(event).encode()).digest()
+            place = {"start": start.isoformat(), "through": now.isoformat()}
             if paused:
-                _publish_json(cursor, {"start": start.isoformat(), "through": through.isoformat(),
-                                       "delivered": sorted(delivered)})
-                print(f"pr-lifecycle: merge scan {repo} continues in the next run: {paused}", file=sys.stderr)
-                continue
-            _publish_json(cursor, {"start": start.isoformat(), "through": now.isoformat()})
-        except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
-                subprocess.TimeoutExpired) as exc:
-            print(f"pr-lifecycle: unresolved merge scan {repo}: {type(exc).__name__}", file=sys.stderr)
-    return fresh
+                place.update(through=through.isoformat(), delivered=sorted(delivered))
+                print(f"pr-lifecycle: merge scan {repo} continues in the next run: {paused[0]}", file=sys.stderr)
+            if unresolved:
+                place["unresolved"] = unresolved
+            _publish_json(cursor, place)
+            complete = not paused
+        except _MERGE_ERRORS as exc:
+            print(f"pr-lifecycle: unresolved merge scan {repo}: {_failure(exc)}", file=sys.stderr)
+        if not complete:
+            behind[f"merge scan {repo}"] = _merged_time(cursor, position)
+        behind.update({f"{repo}#{n}": _merged_time(cursor, at) for n, at in unresolved.items()})
+    return fresh, behind
 
 
 POST_MERGE = re.compile(
@@ -2161,8 +2304,9 @@ def _publish_merge_metrics(cfg: Config, oldest_age, count, now):
     labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
     lines = []
     for name, text, value in (
-            ("chaski_merge_unresolved", "Merged pull requests whose items still need a pass.", count),
-            ("chaski_merge_oldest_unresolved_age_seconds", "Time since the oldest of them merged.", oldest_age),
+            ("chaski_merge_unresolved", "Merged pull requests and merge scans that still need a pass.", count),
+            ("chaski_merge_oldest_unresolved_age_seconds",
+             "Time since the oldest of them merged or advanced.", oldest_age),
             ("chaski_merge_last_pass_timestamp_seconds", "End of the last completed pass.", now)):
         lines += [f"# HELP {name} {text}", f"# TYPE {name} gauge", f"{name}{labels} {value:.0f}"]
     path = Path(cfg.merge_metrics)
@@ -2175,8 +2319,10 @@ def _publish_merge_metrics(cfg: Config, oldest_age, count, now):
         temp.unlink(missing_ok=True)
 
 
-def drain_merges(cfg: Config, *, fresh=None):
-    """One trusted inbox per forge and graph. Never replay an uncertain write."""
+def drain_merges(cfg: Config, *, fresh=None, behind=None):
+    """One trusted inbox per forge and graph. Never replay an uncertain write.
+
+    `behind` holds what the scan could not deliver. It is unresolved as well."""
     inbox = Path(cfg.merge_inbox)
     fresh = fresh or {}
     deliveries = list(inbox.glob("*.json"))
@@ -2192,7 +2338,7 @@ def drain_merges(cfg: Config, *, fresh=None):
     # Failed reads repeat every pass. Leave time for the open pull requests.
     if cfg.read_deadline is None:
         cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
-    waiting, postponed = {}, 0
+    waiting, postponed = dict(behind or {}), 0
     for path in _drain_order(deliveries, fresh, last):
         name, merged_at = path.name, None
         try:
@@ -2268,28 +2414,31 @@ def main(argv: list[str] | None = None) -> int:
         if cfg.merge_inbox and not args.fixture:
             # Merges get at most half of the run, and the forge scan at most half of that.
             merges = min(cfg.merge_budget_s, span / 2)
-            fresh = observe_merges(until(merges / 2), dt.datetime.now(dt.timezone.utc))
-            drain_merges(until(merges), fresh=fresh)
+            fresh, behind = observe_merges(until(merges / 2), dt.datetime.now(dt.timezone.utc))
+            drain_merges(until(merges), fresh=fresh, behind=behind)
         if args.fixture:
             prs = json.loads(Path(args.fixture).read_text())
         else:
-            # Keep time to judge and confirm what was read.
-            inventory, prs = cfg.provider.inventory(until(span - min(10, span / 5)),
-                                                    list_open, add_details, forgejo_prs)
+            # A landing needs one more read of its PR, and reading a PR takes at least six.
+            # So a sixth of the time that is left confirms what the rest of it can read.
+            left = span - (time.monotonic() - begun)
+            inventory, prs = cfg.provider.inventory(until(span - left / 6), list_open, add_details, forgejo_prs)
         cfg = until(span)
         prs = add_review_modes(cfg, prs)
         prs = cfg.provider.merge_proofs(cfg, prs, add_merge_proofs)
         runs = None
         if cfg.code_change is not None:
             try:
-                settings = replace(cfg.code_change, timeout_s=_time_left(cfg, cfg.code_change.timeout_s))
+                # At most half of what is left, since the landings still have to be confirmed.
+                half = until((span + time.monotonic() - begun) / 2)
+                settings = replace(cfg.code_change, timeout_s=_time_left(half, cfg.code_change.timeout_s))
                 runs = ccr.runs_for(settings, ccr.read_status(settings))
             except (ccr.StatusUnknown, ReadDeadline) as exc:
                 print(f"pr-lifecycle: code-change runs UNKNOWN ({exc}); state-based routes only",
                       file=sys.stderr)
         out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory, runs=runs)
         if not args.fixture:
-            out = confirm_landings(cfg, prs, out)
+            out = confirm_landings(cfg, prs, out) + _unsettled_rows(cfg)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
         print(f"pr-lifecycle: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)

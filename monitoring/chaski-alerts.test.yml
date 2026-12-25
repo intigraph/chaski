@@ -55,7 +55,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: 'A merged pull request on github has not updated its items for over an hour'
-              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines. Reads are retried every pass. An uncertain write needs a review of the item.'
+              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines, or the repository and reason on its merge scan lines. Reads are retried every pass. An uncertain write needs a review of the item.'
   - interval: 1m
     input_series:
       - series: 'chaski_merge_last_pass_timestamp_seconds{forge="github",graph="demo"}'
