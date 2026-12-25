@@ -82,7 +82,7 @@ import tempfile
 import time
 import urllib.request
 import urllib.parse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -147,6 +147,8 @@ class Config:
     publication_dir: str | None = None
     merge_inbox: str | None = None
     merge_metrics: str | None = None
+    merge_budget_s: int = 30
+    read_deadline: float | None = None  # monotonic, set per merge pass and never configured
     graph: str | None = None
     sd: tuple[str, ...] = ("sd",)
     code_change: ccr.Settings | None = None
@@ -264,13 +266,16 @@ def load_config(path: Path | str) -> Config:
     if metrics is not None and (inbox is None or not isinstance(metrics, str)
                                 or not Path(metrics).is_absolute() or not metrics.endswith(".prom")):
         raise ConfigError("merge_metrics requires merge_inbox and an absolute .prom path")
+    budget = doc.get("merge_budget_s", 30)
+    if type(budget) is not int or not 1 <= budget <= 600:
+        raise ConfigError("merge_budget_s must be an integer 1..600")
     try:
         code_change = ccr.parse_settings(doc.get("code_change"))
     except ValueError as exc:
         raise ConfigError(str(exc)) from None
     return Config(code_change=code_change,
                   publication_dir=publications, merge_inbox=inbox, merge_metrics=metrics,
-                  graph=graph, sd=command("sd", "sd"),
+                  merge_budget_s=budget, graph=graph, sd=command("sd", "sd"),
                   unbound_hours=hours, unbound_triage=triage,
                   repo_lanes=routes("repo_lanes", repos), lane_leads=routes("lane_leads"),
                   churn_bot_logins=frozenset(strings("churn_bot_logins")),
@@ -1684,7 +1689,13 @@ def _proves_absence(cfg, result, item):
 
 def tracker(cfg: Config, *args):
     command = [*cfg.sd, "--quipu", cfg.quipu_url, "--graph", cfg.graph, *args, "--result-json"]
-    result = subprocess.run(command, capture_output=True, timeout=cfg.timeout_s, check=False)
+    timeout = cfg.timeout_s
+    if cfg.read_deadline is not None and args[0] in ("show", "list", "search"):
+        # Never shorten a write, since that would make its outcome uncertain.
+        timeout = min(timeout, cfg.read_deadline - time.monotonic())
+        if timeout <= 0:
+            raise TrackerReadError("no read time left in this pass")
+    result = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
     if result.returncode:
         if args[0] == "show" and _proves_absence(cfg, result, args[1]):
             raise TrackerNotFound("not in the tracker")
@@ -2013,7 +2024,7 @@ def drain_merges(cfg: Config, *, fresh=None):
     except (OSError, ValueError):
         last = ""
     # Failed reads repeat every pass. Leave time for the open pull requests.
-    deadline = time.monotonic() + 3 * cfg.timeout_s
+    cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
     waiting, postponed = {}, 0
     for path in _drain_order(deliveries, fresh, last):
         name, merged_at = path.name, None
@@ -2029,7 +2040,7 @@ def drain_merges(cfg: Config, *, fresh=None):
                     raise ValueError("ambiguous or incomplete references: "
                                      + " ".join(item for item, _, _ in targets))
                 complete = False
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= cfg.read_deadline:
                     postponed += 1
                 else:
                     if path not in fresh:

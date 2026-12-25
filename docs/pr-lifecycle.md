@@ -888,8 +888,9 @@ across restarts to suppress redelivery even if an item is reopened.
 Reads reserve nothing. An unresolved delivery stays in the inbox and every
 tick tries its unfinished items again. New merges go first. The backlog then
 resumes after the last delivery attempted, whose name is in `.last-delivery`.
-A tick starts no further delivery once it has spent three times `timeout_s`,
-so a slow tracker cannot keep the tick from the open PRs. `.read` and
+One tick spends at most `merge_budget_s` (default 30) on tracker reads, so a
+slow tracker cannot keep it from the open PRs. Keep the budget well below the
+timeout of the whole tick. Writes always keep the full `timeout_s`. `.read` and
 `.started` files from earlier versions have no effect.
 
 An exclusive `.pending` receipt is made only around a write and becomes the

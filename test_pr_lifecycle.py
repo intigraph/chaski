@@ -2625,7 +2625,7 @@ def test_slow_tracker_leaves_the_backlog_to_later_passes(merge_drain, monkeypatc
     seen = []
 
     def slow(config, cmd, *args):
-        clock[0] += 2 * cfg.timeout_s
+        clock[0] += cfg.merge_budget_s
         raise pl.TrackerReadError("tracker show failed")
 
     paths = [delivery.with_name(f"{n}.json") for n in "abc"]
@@ -2633,11 +2633,29 @@ def test_slow_tracker_leaves_the_backlog_to_later_passes(merge_drain, monkeypatc
     monkeypatch.setattr(pl, "apply_merge", lambda *args, **kw: (seen.append(kw["merged"][1]), apply(*args, **kw))[1])
     for number, path in enumerate(paths, 1):
         drain(slow, number=number, path=path, passes=0)
-    for _ in range(2):
+    for _ in range(4):
         pl.drain_merges(cfg)
     assert seen == [1, 2, 3, 1]
     assert metric(cfg, "unresolved") == 3
     assert "3 unresolved merges" in capsys.readouterr().err
+
+
+def test_merge_budget_limits_reads_but_not_writes(monkeypatch):
+    cfg = replace(CFG, read_deadline=10, timeout_s=60)
+    monkeypatch.setattr(pl.time, "monotonic", lambda: now)
+    limits = []
+
+    def run(cmd, *, timeout, **kwargs):
+        limits.append(timeout)
+        raise pl.subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(pl.subprocess, "run", run)
+    for now, args in ((4, ("show", "demo-aa")), (11, ("close", "demo-aa", "--reason", "merged"))):
+        with pytest.raises(pl.subprocess.TimeoutExpired):
+            pl.tracker(cfg, *args)
+    with pytest.raises(pl.TrackerReadError, match="no read time left"):
+        pl.tracker(cfg, "show", "demo-aa")
+    assert limits == [6, 60]
 
 
 @pytest.mark.parametrize("change", [
@@ -2656,6 +2674,12 @@ def test_only_a_complete_answer_proves_absence(monkeypatch, change):
     with pytest.raises(pl.TrackerReadError) as caught:
         pl.tracker(cfg, "show", "demo-aa")
     assert (caught.type is pl.TrackerNotFound) == (change is None)
+
+
+@pytest.mark.parametrize("value", ["0", "601", "true", "1.5"])
+def test_merge_budget_config(tmp_path, value):
+    with pytest.raises(pl.ConfigError, match="merge_budget_s"):
+        pl.load_config(_write(tmp_path, f"repos: [example/project]\nmerge_budget_s: {value}\n"))
 
 
 @pytest.mark.parametrize("value", ["/var/lib/merges.prom", "merges.prom", "/var/lib/merges.txt", "3"])
