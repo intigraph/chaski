@@ -59,7 +59,7 @@ each once.
 | --- | --- |
 | `version`, `forge` | Integer `1` and string `github` |
 | `repo`, `pr`, `branch`, `head` | Observed repository, positive integer PR number, exact branch and full lowercase 40-hex head |
-| `owner_job`, `publisher_job` | Valid `eph-task-` job names for the branch owner and final publisher |
+| `owner_job`, `publisher_job` | Valid job names for the branch owner and final publisher: `<word>-<6 hex>` such as `raptor-3f9a1c`, or `eph-task-<token>` |
 | `items` | Ordered array of one to five distinct item IDs matching configured prefixes |
 | `verified`, `final` | Both JSON `true` |
 
