@@ -454,10 +454,41 @@ the endpoint repeats the thread for page parameters. Conflicting verdict or
 status IDs skip that PR. A missing terminal page skips the affected repository
 for open lists or the affected PR for details. Other read failures abort the run.
 
-The reader sorts the full open inventory by PR number and rotates through
-groups of at most `max_prs_per_repo` per repository every two minutes
-(UTC epoch time). Run on the two-minute schedule to visit every group.
+The reader sorts the full open inventory by PR number and reads at most
+`max_prs_per_repo` of them per repository and run. With a `merge_inbox` it
+saves the last PR it finished in the hidden file `.open-pulls` there, and the
+next run continues after that one and wraps around. Without a `merge_inbox` it
+rotates through groups every two minutes (UTC epoch time), so run it on the
+two-minute schedule to visit every group.
 A final PR read rejects closed, merged, changed-head or changed-draft PRs.
+
+### Time limit of a Forgejo run
+
+One PR takes about eight requests, one after the other, so a slow forge can
+make a run longer than its caller allows. A killed run prints nothing. A
+Forgejo source with a `merge_inbox` therefore ends its own reads:
+
+```yaml
+tick_budget_s: 75   # default. 10 to 600, below the timeout of the caller
+```
+
+- Merges get the first `merge_budget_s`, at most half of the run. The scan of
+  closed PRs gets half of that and tracker reads the rest.
+- Open PRs get the time up to ten seconds before the end. The run then prints
+  the records of the PRs it read completely. A half-read PR is dropped and is
+  the first one of the next run.
+- Each run starts with another repository, so a large one cannot starve the rest.
+- The place is saved after the records are printed. If that fails, the next run
+  offers the same PRs again under the same event IDs.
+- A tracker write can start only in the first half and ends with the run. The
+  pending receipt then settles its outcome as usual.
+
+A run that cannot finish even one PR exits with an error and prints nothing.
+So does a run with any other failed read. The next run starts after the PR that
+failed, and that PR has its turn again in the next round. Use `chaski-run-streak`
+below to get an alert when runs keep failing.
+
+GitHub sources have no such budget, because their reader cannot resume.
 
 Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
 Instead, a head whose every reported status context is terminal success (none
@@ -850,11 +881,14 @@ two-minute overlap bounded by that starting point. The actual merge time
 must be after enrollment and no later than tick start. Each scan requests
 at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
 repository. Allow for these calls in the tick timeout and API budget.
-A failed, inconsistent or incomplete scan keeps its previous cursor and
+A scan that reaches the detail bound or the time limit of the run delivers the
+merges it verified, lists their numbers in the cursor file and logs `merge scan
+... continues in the next run`. The next tick reads only the others. The
+starting point moves once the whole gap is covered.
+A failed or inconsistent scan keeps its previous cursor, delivers nothing and
 logs `unresolved merge scan`. Existing deliveries and open PRs still run.
-Investigate repeated warnings, especially gaps exceeding the page or
-detail bounds. Resolve the read error or raise the detail budget (up to
-100) where applicable. A gap beyond the page bound needs manual review.
+Investigate repeated warnings, especially gaps exceeding the page bound,
+which need manual review.
 Deleting a cursor would discard coverage of the gap.
 
 The tick verifies closed and merged detail, head and merge commits, trusted
@@ -905,7 +939,8 @@ tick tries its unfinished items again. New merges go first. The backlog then
 resumes after the last delivery attempted, whose name is in `.last-delivery`.
 One tick spends at most `merge_budget_s` (default 30) on tracker reads, so a
 slow tracker cannot keep it from the open PRs. Keep the budget well below the
-timeout of the whole tick. Writes always keep the full `timeout_s`. `.read` and
+timeout of the whole tick. Writes keep the full `timeout_s`, except that a
+Forgejo run with a `tick_budget_s` ends them with the run. `.read` and
 `.started` files from earlier versions have no effect.
 
 An exclusive `.pending` receipt is made only around a write and becomes the
@@ -937,6 +972,30 @@ needs write access to that directory. Each tick replaces the file, with
 
 `monitoring/chaski-alerts.yml` alerts when the oldest is over an hour old and
 when passes stop, since the file keeps its last values then.
+
+### Alert when runs keep failing
+
+`chaski-run-streak` runs any scheduled command and counts its failed runs in a
+row. Put it around the whole tick, inside the lock that keeps ticks apart:
+
+```sh
+flock --nonblock --no-fork /var/lib/chaski/merges/forgejo/demo \
+  chaski-run-streak --metrics /var/lib/node_exporter/textfile/chaski-run-forgejo.prom \
+  --name forgejo-pr-lifecycle -- TICK_COMMAND
+```
+
+The command keeps its output and exit code. Any exit code but 0 is a failure,
+and so is a command that cannot start. A run that was killed together with the
+counter is counted when the next one starts. Use one file per name.
+
+| Metric | Value |
+| --- | --- |
+| `chaski_run_consecutive_failures{run}` | failed runs since the last success, 0 after a success |
+| `chaski_run_in_progress{run}` | 1 while the command runs |
+
+`ChaskiRunFailing` in `monitoring/chaski-alerts.yml` fires at three failures in
+a row and clears after the next success. A timer that no longer starts keeps the
+last value, so watch the timer itself separately.
 
 ### Provision the optional merge webhook command
 
