@@ -79,6 +79,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import urllib.parse
 from dataclasses import dataclass, field
@@ -307,6 +308,7 @@ _PLAIN_JOB = (r"(?:rex|raptor|trike|brachio|dilo|galli|compy|para|stego|ptera|sp
 _JOB = re.compile(rf"{_PLAIN_JOB}|eph-task-(?:[0-9a-f]{{6}}|[a-z][a-z0-9]{{1,15}}(?:-[0-9]{{1,20}})?)")
 _JOB_BRANCH = re.compile(rf"wt/(?:eph-task-.*|{_PLAIN_JOB})", re.S)
 _MAX_TARGETS = 5
+MERGE_RETRY_S = 3600
 
 
 def _read_publication(directory, name):
@@ -1779,7 +1781,7 @@ def _external_pr(cfg: Config, ref):
     return None
 
 
-def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
+def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int], *, since=None):
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row) or row["status"] not in ("open", "in_progress", "in_review"):
         return None
@@ -1810,6 +1812,10 @@ def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int])
     proof = [row[key] for key in ("description", "notes", "acceptance_criteria")]
     if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
+    if since is not None and timestamp(row["updated_at"]) > since:
+        # A late close could undo a decision made after the merge, such as a reopen.
+        return ("comments", "add", item,
+                f"{evidence}. Left open because the item changed after the first closure check failed.")
     return ("close", item, "--reason", evidence)
 
 
@@ -1854,7 +1860,28 @@ def _matching_receipt(path, item, evidence):
     return True
 
 
-def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: tuple[str, int], observed=None):
+class MergeHeld(RuntimeError):
+    """An earlier lookup ended before any tracker write to the remaining items."""
+
+
+def _claim_retry(claim: Path, items: str, evidence: str, retried: set):
+    """Allow one more lookup per merge, and one such lookup per run.
+
+    The caller has matched the claim exactly and found no pending receipt. A
+    pending receipt is synced before every tracker write, so none has started
+    for an item without a completed receipt. The claims are never removed.
+    """
+    retry = claim.with_suffix(".retry")
+    if _matching_receipt(retry, items, evidence):
+        raise MergeHeld("had two incomplete lookups, reconcile manually")
+    if retried or time.time() - claim.stat().st_mtime < MERGE_RETRY_S:
+        raise MergeHeld("await a second lookup")
+    _reserve_receipt(retry, items, evidence)
+    retried.add(retry)
+
+
+def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: tuple[str, int], observed=None,
+                retried: set | None = None):
     targets = list(targets)
     if not targets:
         return
@@ -1880,15 +1907,19 @@ def apply_merge(cfg: Config, receipts: Path, read_key: str, targets, *, merged: 
             if len(remaining) != len(targets):
                 raise ValueError("missing merge reservation")
             _reserve_receipt(reservation, items, evidence)
-        if not remaining:
-            return
-        _reserve_receipt(reservation.with_suffix(".started"), items, evidence)
+        claim = reservation.with_suffix(".started")
     else:
-        if not remaining:
-            return
-        _reserve_receipt(reservation, items, evidence)
+        claim = reservation
+    if not remaining:
+        return
+    since = None
+    if _matching_receipt(claim, items, evidence):
+        _claim_retry(claim, items, evidence, set() if retried is None else retried)
+        since = dt.datetime.fromtimestamp(reservation.stat().st_mtime, dt.timezone.utc)
+    else:
+        _reserve_receipt(claim, items, evidence)
     # Finish every bounded lookup before writing anything.
-    actions = [(done, item, evidence, merge_action(cfg, item, evidence, merged))
+    actions = [(done, item, evidence, merge_action(cfg, item, evidence, merged, since=since))
                for item, done, evidence in remaining]
     for done, item, evidence, action in actions:
         pending = done.with_suffix(".pending")
@@ -1920,6 +1951,7 @@ def drain_merges(cfg: Config, *, fresh=None):
     receipts.mkdir(mode=0o700, exist_ok=True)
     _sync_dir(inbox)
     errors = (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired)
+    retried, held = set(), {}
     for path in deliveries:
         try:
             payload = path.read_bytes()
@@ -1936,11 +1968,16 @@ def drain_merges(cfg: Config, *, fresh=None):
                 is_new = fresh and fresh.get(path) == hashlib.sha256(payload).digest()
                 observed = pr.get("merged_at") if is_new else None
                 apply_merge(cfg, receipts, read_key, targets,
-                            merged=(event["repository"]["full_name"], pr["number"]), observed=observed)
+                            merged=(event["repository"]["full_name"], pr["number"]), observed=observed,
+                            retried=retried)
             path.unlink()
+        except MergeHeld as exc:
+            held.setdefault(str(exc), []).append(path.name)
         except errors as exc:
             detail = str(exc) if isinstance(exc, TrackerReadError) else type(exc).__name__
             print(f"pr-lifecycle: unresolved merge delivery {path.name}: {detail}", file=sys.stderr)
+    for reason, names in held.items():
+        print(f"pr-lifecycle: {len(names)} unresolved merge deliveries {reason}: {' '.join(names)}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
