@@ -16,6 +16,8 @@ import re
 import subprocess
 import urllib.request
 
+from operator_settings import SETTINGS
+
 FAMILY = re.compile(r"[0-9a-f]{64}\Z")
 OWNER = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
 TOOL = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]{0,127}\Z")
@@ -41,7 +43,7 @@ def validate_policy(policy):
             or any(not isinstance(tool, str) or not TOOL.fullmatch(tool) for tool in owners)):
         raise ValueError("invalid tool ownership")
     for owner in [policy.get("default_owner", ""), *owners.values()]:
-        if not isinstance(owner, str) or not OWNER.fullmatch(owner) or owner in {"human", "stiwi"}:
+        if not isinstance(owner, str) or not OWNER.fullmatch(owner) or owner in SETTINGS.reserved_owners:
             raise ValueError("policy requires crew ownership")
     return policy
 

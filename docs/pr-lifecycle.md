@@ -37,7 +37,7 @@ One JSONL line per needed action:
  "observed_at": "<UTC>"}
 ```
 
-`item` is the first seed id (`item_prefixes`, default `aegis`) in the PR
+`item` is the first seed id (`item_prefixes`, default `item`) in the PR
 title, then the branch, then the body.
 
 ### Private publication records

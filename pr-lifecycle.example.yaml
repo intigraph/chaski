@@ -22,7 +22,7 @@ verdict_logins: [scbrown]
 # recruits nothing.
 trusted_associations: [OWNER, MEMBER, COLLABORATOR]
 trusted_logins: []
-item_prefixes: [aegis]
+item_prefixes: [item]
 skip_authors: []
 skip_branch_prefixes: [release-please--]
 # Labels that park a PR: a red head there recruits no ci-red fix task.

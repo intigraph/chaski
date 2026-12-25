@@ -48,8 +48,10 @@ import yaml
 import pr_lifecycle as pl
 from forge_providers import configured_repository_key, provider_for, repository_key
 from chaski_version import add_version_argument
+from operator_settings import SETTINGS
 
 CONDITION = "pr_state_backstop"
+DEFAULT_HELD_LABELS = SETTINGS.hold_labels | {"hold", "desk"}
 # class -> (job, action)
 CLASSES = {
     "ci-red": ("task", "fix"),
@@ -74,7 +76,7 @@ class Settings:
     stale_days: int = 3
     stale_hours: dict[str, int] = field(default_factory=dict)
     label_owners: dict[str, str] = field(default_factory=dict)
-    held_labels: frozenset[str] = frozenset({"hold", "needs-stiwi", "desk"})
+    held_labels: frozenset[str] = DEFAULT_HELD_LABELS
     held_items: dict = field(default_factory=dict)
     held_prs: dict = field(default_factory=dict)
     diff_bound_repos: frozenset[str] = frozenset()
@@ -151,7 +153,7 @@ def load_settings(path: Path | str) -> Settings:
     return Settings(enabled=enabled, per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
                     stale_hours=hours, label_owners=tables["labels"],
                     stale_days=bounded("stale_days", 3, 90),
-                    held_labels=names("held_labels", ("hold", "needs-stiwi", "desk")),
+                    held_labels=names("held_labels", DEFAULT_HELD_LABELS),
                     held_items=tables["items"], held_prs=tables["prs"], diff_bound_repos=repos)
 
 

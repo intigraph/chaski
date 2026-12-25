@@ -20,6 +20,7 @@ from pathlib import Path
 import yaml
 
 import graph_sink
+from operator_settings import SETTINGS
 import pr_lifecycle as pl
 from forge_providers import supports_deadlines
 from chaski_version import add_version_argument
@@ -29,8 +30,8 @@ LAPSE_TYPE = "entity.lapsed"
 PR_CLASS = graph_sink.NS + "GitHubPullRequest"
 SUBJECT_PREFIX = graph_sink.NS + "github."
 # Label names that veto recruitment in the consumer contract (case and ":suffix" ignored).
-VETO_LABELS = frozenset({"hold", "held", "blocked", "parked", "decision", "desk", "needs-stiwi",
-                         "operator-hold"})
+VETO_LABELS = frozenset({"hold", "held", "blocked", "parked", "decision", "desk",
+                         "operator-hold"}) | SETTINGS.hold_labels
 HOLDS_MAX_AGE = dt.timedelta(minutes=5)
 MAX_PENDING = 500
 

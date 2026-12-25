@@ -29,8 +29,10 @@ import re
 import socket
 import urllib.request
 
+from operator_settings import SETTINGS
+
 # Instance identity stays deployment-selected until its separate migration.
-NS = "http://aegis.gastown.local/ontology/"
+NS = SETTINGS.legacy_vocabulary
 QUECHUA_NS = "https://scbrown.github.io/quechua/ns#"  # historical read alias
 CORE = "https://w3id.org/intigraph/camayoc/core/ns#"
 QUIPU = "https://w3id.org/intigraph/quipu/ns#"

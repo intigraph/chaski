@@ -10,10 +10,11 @@ import yaml
 
 from adapter_stderr import stderr_diagnostic
 from chaski_version import add_version_argument
+from operator_settings import SETTINGS
 from pr_lifecycle import REPO_RE, complete_tracker_page, successful_read_span
 from ready_work import EXCLUDED, ITEM_RE, Config, load_config
 
-SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-needed", "gate", "human"}
+SKIP = EXCLUDED | SETTINGS.hold_labels | {"external", "desk", "desk-card", "decision-needed", "gate", "human"}
 LIMIT = 512
 
 
@@ -90,7 +91,9 @@ def eligible(row, now):
         raise ValueError("invalid labels")
     if any(v.strip().lower().split(":")[0] in SKIP for v in labels):
         return False
-    if row["title"].strip().lower().startswith("ask stiwi") or row["lane"] in ("later", "icebox") or row["defer_until"]:
+    if row["title"].strip().lower().startswith(SETTINGS.question_prefixes):
+        return False
+    if row["lane"] in ("later", "icebox") or row["defer_until"]:
         return False
     for field, key in (("gates", "gates"), ("external_blockers", "blockers")):
         if row[field]["status"] != "exact" or row[field][key] != []:

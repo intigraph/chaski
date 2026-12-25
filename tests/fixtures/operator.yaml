@@ -1,0 +1,3 @@
+# Stored test facts use the older address, so the suite runs as a configured deployment.
+operator_names: [stiwi]
+legacy_vocabulary: http://aegis.gastown.local/ontology/
