@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +30,14 @@ READY_INFO = re.compile(
     rb"|sd: push read source tx \d+, local tx \d+, freshness bound <= \d+ ms"
 )
 EXCLUDED = {"hold", "held", "blocked", "parked", "decision"}
+# The refusal codes of the tracker's push reader. Only these words are ever printed.
+REFUSAL_REASONS = frozenset({
+    "freshness_unknown", "proof_budget", "binding_mismatch", "transport_unavailable", "protocol_invalid",
+    "replica_unavailable", "read_refused", "source_moved", "new_copy_needed",
+})
+REFUSED_EXIT = 5
+MAX_TRIES = 3
+RETRY_PAUSE_S = 2
 
 
 @dataclass(frozen=True)
@@ -85,15 +94,69 @@ def read_stopped(cfg: Config) -> frozenset[str]:
         return frozenset()
 
 
+class BoardReadError(subprocess.CalledProcessError):
+    """A failed board read. Its text holds no command line, tracker output or credentials."""
+
+    def __init__(self, exc: subprocess.CalledProcessError, reason: str, tries: int):
+        super().__init__(exc.returncode, exc.cmd, exc.output, exc.stderr)
+        self.reason, self.tries = reason, tries
+
+    def __str__(self):
+        text = f"exit {self.returncode} reason={self.reason}, {self.tries} {'try' if self.tries == 1 else 'tries'}"
+        return text + ("; check graph and reader credentials" if self.reason == "other" else "")
+
+
+def refusal_reason(stderr: bytes | None) -> str:
+    """The one known reason word that stderr names, else "other"."""
+    words = {word.decode() for word in re.findall(rb"\breason=(\w+)", stderr or b"")}
+    return words.pop() if len(words) == 1 and words <= REFUSAL_REASONS else "other"
+
+
+def read_board(cfg: Config, cmd: list[str]) -> tuple[subprocess.CompletedProcess, int]:
+    """Run one board read and return it with the number of tries.
+
+    Only a read refused for its proof budget is repeated: the reader answers it
+    seconds later. All tries and pauses share one timeout_s.
+    """
+    deadline = time.monotonic() + cfg.timeout_s
+    timeout = cfg.timeout_s
+    tries = 1
+    while True:
+        try:
+            return subprocess.run(cmd, capture_output=True, timeout=timeout, check=True), tries
+        except subprocess.CalledProcessError as exc:
+            failure = BoardReadError(exc, refusal_reason(exc.stderr), tries)
+        except subprocess.TimeoutExpired:
+            if tries > 1:
+                print(f"board-read: no answer in time on try {tries}, after reason=proof_budget", file=sys.stderr)
+            raise
+        if (failure.returncode != REFUSED_EXIT or failure.reason != "proof_budget" or tries == MAX_TRIES
+                or deadline - time.monotonic() <= RETRY_PAUSE_S):
+            raise failure
+        time.sleep(RETRY_PAUSE_S)
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise failure
+        tries += 1
+
+
+def report_repeats(operation: str, tries: int):
+    """Keep slow reads visible. Call only after the answer is verified."""
+    if tries > 1:
+        print(f"board-read: {operation} succeeded after {tries} tries, reason=proof_budget", file=sys.stderr)
+
+
 def read_ready(cfg: Config) -> list[dict]:
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready"]
     if cfg.hauls:
         cmd.append("--hauls")
     cmd.append("--json")
-    result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
+    result, tries = read_board(cfg, cmd)
     if any(line and not READY_INFO.fullmatch(line) for line in result.stderr.splitlines()):
         raise ValueError("ready returned diagnostics, completeness unknown")
-    return json.loads(result.stdout)
+    rows = json.loads(result.stdout)
+    report_repeats("ready", tries)
+    return rows
 
 
 def report_verdicts(cfg: Config, candidates: list[dict]) -> list[str]:
@@ -263,8 +326,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config(args.config)
         rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)
         out = records(cfg, rows, dt.datetime.now(dt.UTC), offline=bool(args.fixture))
-    except subprocess.CalledProcessError:
-        print("ready-work: tracker read failed, check graph and reader credentials", file=sys.stderr)
+    except BoardReadError as exc:
+        print(f"ready-work: tracker read failed: {exc}", file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"ready-work: {type(exc).__name__}: ready snapshot unavailable", file=sys.stderr)
