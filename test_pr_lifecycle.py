@@ -16,7 +16,7 @@ import pr_lifecycle as pl
 
 H1, H2 = "a" * 40, "b" * 40
 NOW = dt.datetime(2026, 11, 27, 8, 0, tzinfo=dt.timezone.utc)
-CFG = pl.Config(repos=("intigraph/quipu",), verdict_logins=frozenset({"scbrown"}))
+CFG = pl.Config(item_prefixes=("aegis",), repos=("intigraph/quipu",), verdict_logins=frozenset({"scbrown"}))
 
 
 def pr(**kw):
@@ -96,7 +96,8 @@ def test_drive_by_reviews_recruit_nothing():
         approve = pr(reviews=[{"author": "drive-by", "association": assoc, "state": "APPROVED",
                                "commit": H1, "at": "t"}])
         assert jobs(approve) == [("review", "new-head-unreviewed")]  # independent review still runs
-    allowed = pl.Config(repos=CFG.repos, verdict_logins=CFG.verdict_logins, trusted_logins=frozenset({"drive-by"}))
+    allowed = pl.Config(item_prefixes=("aegis",), repos=CFG.repos, verdict_logins=CFG.verdict_logins,
+                        trusted_logins=frozenset({"drive-by"}))
     changes = pr(reviews=[{"author": "drive-by", "association": "NONE", "state": "CHANGES_REQUESTED",
                            "commit": H1, "at": "t"}])
     assert jobs(changes, allowed) == [("task", "changes-requested")]
@@ -241,20 +242,20 @@ def test_config_validation(tmp_path):
     assert "intigraph/quipu" in cfg.repos and "scbrown" in cfg.verdict_logins
     assert cfg.trusted_associations == {"OWNER", "MEMBER", "COLLABORATOR"}
     assert cfg.carry_verdicts_over_base_merges is True
-    c.write_text("repos: [intigraph/quipu]\ncarry_verdicts_over_base_merges: \"yes\"\n")
+    c.write_text("repos: [intigraph/quipu]\nitem_prefixes: [aegis]\ncarry_verdicts_over_base_merges: \"yes\"\n")
     with pytest.raises(pl.ConfigError):
         pl.load_config(c)
-    c.write_text("repos: [not a repo]\n")
+    c.write_text("repos: [not a repo]\nitem_prefixes: [aegis]\n")
     with pytest.raises(pl.ConfigError):
         pl.load_config(c)
-    c.write_text("repos: [intigraph/quipu]\ntrusted_associations: [EVERYONE]\n")
+    c.write_text("repos: [intigraph/quipu]\nitem_prefixes: [aegis]\ntrusted_associations: [EVERYONE]\n")
     with pytest.raises(pl.ConfigError):
         pl.load_config(c)
 
 
 def test_cli_runs_offline_against_a_fixture(tmp_path, capsys):
     c = tmp_path / "c.yaml"
-    c.write_text("repos: [intigraph/quipu]\nverdict_logins: [scbrown]\n")
+    c.write_text("repos: [intigraph/quipu]\nitem_prefixes: [aegis]\nverdict_logins: [scbrown]\n")
     f = tmp_path / "prs.json"
     f.write_text(json.dumps([pr(comments=[verdict("APPROVE", H1)]), pr(number=7, draft=True)]))
     assert pl.main(["--config", str(c), "--fixture", str(f)]) == 0
@@ -295,7 +296,7 @@ def test_pixelsrc_cross_owner_recruitment_follows_its_own_policy(monkeypatch, tm
                                                                mode, job, reason):
     # Exercise discovery through the contract sink: an org alias must not
     # hide a personal repo or lend it another repo's review exemption.
-    cfg = pl.Config(repos=("intigraph/quipu", "scbrown/pixelsrc"),
+    cfg = pl.Config(item_prefixes=("aegis",), repos=("intigraph/quipu", "scbrown/pixelsrc"),
                     quipu_url="https://graph.example", verdict_logins=frozenset({"scbrown"}))
     calls = []
 
@@ -427,7 +428,7 @@ def test_no_carry_without_the_complete_commit_list_or_when_disabled():
     truncated = synced(M1, commits, comments=[verdict("APPROVE", C1)])
     truncated["commits_complete"] = False
     assert jobs(truncated) == [("review", "new-head-unreviewed")]
-    off = pl.Config(repos=CFG.repos, verdict_logins=CFG.verdict_logins,
+    off = pl.Config(item_prefixes=("aegis",), repos=CFG.repos, verdict_logins=CFG.verdict_logins,
                     carry_verdicts_over_base_merges=False)
     assert jobs(synced(M1, commits, comments=[verdict("APPROVE", C1)]), off) == [
         ("review", "new-head-unreviewed")]
@@ -523,7 +524,7 @@ def repo(tmp_path):
 
 
 def _cfg_git(d):
-    return pl.Config(repos=CFG.repos, git=("git",), timeout_s=30)
+    return pl.Config(item_prefixes=("aegis",), repos=CFG.repos, git=("git",), timeout_s=30)
 
 
 def test_a_clean_update_branch_merge_carries(repo):
@@ -607,7 +608,7 @@ def test_review_mode_rows_fail_closed_like_st():
 
 
 def test_review_modes_read_once_per_repo_and_unreadable_is_none(capsys):
-    cfg = pl.Config(repos=("intigraph/quipu", "intigraph/chaski"), quipu_url="http://quipu.svc")
+    cfg = pl.Config(item_prefixes=("aegis",), repos=("intigraph/quipu", "intigraph/chaski"), quipu_url="http://quipu.svc")
     asked = []
 
     def ask(c, name, params):
@@ -631,7 +632,7 @@ def test_review_modes_read_once_per_repo_and_unreadable_is_none(capsys):
 def test_ask_rejects_incomplete_answers(monkeypatch):
     import io
 
-    cfg = pl.Config(repos=CFG.repos, quipu_url="http://quipu.svc")
+    cfg = pl.Config(item_prefixes=("aegis",), repos=CFG.repos, quipu_url="http://quipu.svc")
 
     def answer(doc):
         class R(io.BytesIO):
@@ -654,15 +655,15 @@ def test_ask_rejects_incomplete_answers(monkeypatch):
 
 def test_config_reads_quipu_url_git_cache_and_git(tmp_path):
     f = tmp_path / "c.yaml"
-    f.write_text("repos: [intigraph/quipu]\nquipu_url: http://quipu.svc\n"
+    f.write_text("repos: [intigraph/quipu]\nitem_prefixes: [aegis]\nquipu_url: http://quipu.svc\n"
                  "git_cache: /var/lib/chaski/git\ngit: [git, -c, core.x=1]\n")
     cfg = pl.load_config(f)
     assert (cfg.quipu_url, cfg.git_cache, cfg.git) == ("http://quipu.svc", "/var/lib/chaski/git",
                                                        ("git", "-c", "core.x=1"))
-    assert pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\n")).quipu_url is None
+    assert pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\nitem_prefixes: [aegis]\n")).quipu_url is None
     for bad in ("quipu_url: quipu.svc", "git_cache: relative/dir", "git: []"):
         with pytest.raises(pl.ConfigError):
-            pl.load_config(_write(tmp_path, f"repos: [intigraph/quipu]\n{bad}\n"))
+            pl.load_config(_write(tmp_path, f"repos: [intigraph/quipu]\nitem_prefixes: [aegis]\n{bad}\n"))
 
 
 def _write(tmp_path, text):
@@ -694,7 +695,7 @@ def test_none_mode_draft_to_ready_at_same_head_emits_first_action():
 
 
 # Forgejo REST fixtures use the fields documented by modules/structs/pull_review.go.
-FJ = pl.Config(repos=("owner/infra", "owner/config"), forge="forgejo",
+FJ = pl.Config(item_prefixes=("aegis",), repos=("owner/infra", "owner/config"), forge="forgejo",
                forgejo_url="https://forge.example", trusted_logins=frozenset({"author", "reviewer"}),
                verdict_logins=frozenset({"crew"}))
 
@@ -814,7 +815,7 @@ def test_forgejo_pagination_and_failed_details_never_emit():
 
 
 def test_forgejo_configuration(tmp_path):
-    text = "repos: [owner/infra]\nforge: forgejo\nforgejo_url: https://forge.example\n"
+    text = "repos: [owner/infra]\nitem_prefixes: [aegis]\nforge: forgejo\nforgejo_url: https://forge.example\n"
     cfg = pl.load_config(_write(tmp_path, text))
     assert (cfg.forge, cfg.forgejo_token_env) == ("forgejo", "FORGEJO_TOKEN")
     for bad in ("https://user:secret@forge.example", "file:///tmp/x", "https://forge.example/a",
@@ -822,7 +823,7 @@ def test_forgejo_configuration(tmp_path):
         with pytest.raises(pl.ConfigError):
             pl.load_config(_write(tmp_path, text.replace("https://forge.example", bad)))
     with pytest.raises(pl.ConfigError):
-        pl.load_config(_write(tmp_path, "repos: [owner/infra]\nforge: typo\n"))
+        pl.load_config(_write(tmp_path, "repos: [owner/infra]\nitem_prefixes: [aegis]\nforge: typo\n"))
 
 
 def test_forgejo_http_auth_and_redirect_refusal(monkeypatch):
@@ -843,7 +844,7 @@ def test_forgejo_http_auth_and_redirect_refusal(monkeypatch):
 
 
 def test_forgejo_cli_selects_reader_and_failure_prints_no_records(tmp_path, monkeypatch, capsys):
-    config = _write(tmp_path, "repos: [owner/infra]\nforge: forgejo\n"
+    config = _write(tmp_path, "repos: [owner/infra]\nitem_prefixes: [aegis]\nforge: forgejo\n"
                     "forgejo_url: https://forge.example\ntrusted_logins: [author]\n")
     get, _, _ = forgejo_api()
     reader = pl.forgejo_prs
@@ -979,7 +980,7 @@ def live(oid=H1, labels=(), state="OPEN", draft=False, more=False):
 def tick(tmp_path, monkeypatch):
     """One scheduled run and its contract sink: `seen` is the inventory read and
     `now` is the answer to the last read before the landing request."""
-    config = _write(tmp_path, "repos: [intigraph/quipu]\nverdict_logins: [scbrown]\n")
+    config = _write(tmp_path, "repos: [intigraph/quipu]\nitem_prefixes: [aegis]\nverdict_logins: [scbrown]\n")
     sink = em.JsonlSink(tmp_path / "events.jsonl", project="action")
     sink.path.touch()
 
@@ -1055,7 +1056,7 @@ def test_forgejo_landing_is_read_again_before_the_request(monkeypatch, change, s
 
 
 def test_hold_labels_are_configurable(tmp_path):
-    cfg = pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\nhold_labels: [parked]\n"))
+    cfg = pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\nitem_prefixes: [aegis]\nhold_labels: [parked]\n"))
     assert jobs(pr(checks=RED, labels=["parked"], labels_complete=True), cfg) == []
     assert jobs(pr(checks=RED, labels=["hold"], labels_complete=True), cfg) == [("task", "ci-red")]
     assert pl.load_config(_write(tmp_path, "repos: [intigraph/quipu]\n")).hold_labels == {"hold"}
@@ -1235,7 +1236,7 @@ def draft_config(tmp_path, jobs=(), **overrides):
     snapshot = tmp_path / "jobs.json"
     snapshot.write_text(json.dumps({"complete": True, "observed_at": NOW.isoformat(), "jobs": jobs,
                                     "recruits_last_hour": 0, "offered": [], **overrides}))
-    return pl.Config(repos=CFG.repos, stale_drafts=True, draft_jobs=str(snapshot))
+    return pl.Config(item_prefixes=("aegis",), repos=CFG.repos, stale_drafts=True, draft_jobs=str(snapshot))
 
 
 def draft(hours=49, **kw):
@@ -1301,7 +1302,8 @@ def test_draft_reoffers_without_duplicate_or_starvation(tmp_path):
 
 def test_draft_reader_rechecks_open_draft_and_uses_head_date(tmp_path, monkeypatch):
     snapshot = draft_config(tmp_path).draft_jobs
-    cfg = pl.load_config(_write(tmp_path, f"repos: [{CFG.repos[0]}]\nstale_drafts: true\ndraft_jobs: {snapshot}\n"))
+    cfg = pl.load_config(_write(tmp_path, f"repos: [{CFG.repos[0]}]\nstale_drafts: true\n"
+                                f"draft_jobs: {snapshot}\nitem_prefixes: [aegis]\n"))
     node = {"state": "OPEN", "isDraft": True,
             "commits": {"nodes": [{"commit": {"oid": H1, "committedDate": draft()["last_commit_at"]}}]},
             "reviews": {"pageInfo": {"hasPreviousPage": False}, "nodes": []},
@@ -1377,7 +1379,8 @@ def test_churn_respects_lifecycle_gates(fields):
 
 def test_missing_lead_never_uses_pr_input(tmp_path, capsys):
     path = tmp_path / "config.yaml"
-    path.write_text(f"repos: [{CFG.repos[0]}]\nrepo_lanes: {{{CFG.repos[0]}: tools}}\nverdict_logins: [example]\n")
+    path.write_text(f"repos: [{CFG.repos[0]}]\nrepo_lanes: {{{CFG.repos[0]}: tools}}\n"
+                    "verdict_logins: [example]\nitem_prefixes: [aegis]\n")
     p = pr(comments=[dict(c, author="example") for c in change_thread(3)], labels=["lane:other"], lead="guest")
     assert not pl.records(pl.load_config(path), [p], NOW)
     assert "no lead" in capsys.readouterr().err
@@ -1559,7 +1562,8 @@ def test_release_lookalikes_cannot_recruit(changes):
 
 
 def test_unbound_inventory_and_opt_in_triage(tmp_path):
-    cfg = pl.load_config(_write(tmp_path, "repos: [example/repo]\nunbound_triage: true\nunbound_hours: 2\n"))
+    cfg = pl.load_config(_write(tmp_path, "repos: [example/repo]\nitem_prefixes: [aegis]\n"
+                                "unbound_triage: true\nunbound_hours: 2\n"))
     p = pr(repo="example/repo", title="Fix", head_ref="topic", updated_at=NOW.isoformat(),
            cross_repository=False)
     [attention] = pl.records(cfg, [], NOW, inventory=[p])
@@ -1597,7 +1601,8 @@ def test_shared_login_change_request_preempts_unbound_triage_and_merge():
 
 
 def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypatch, tmp_path, capsys):
-    config = _write(tmp_path, "repos: [example/repo]\ntrusted_logins: [author]\nunbound_triage: true\n")
+    config = _write(tmp_path, "repos: [example/repo]\nitem_prefixes: [aegis]\n"
+                    "trusted_logins: [author]\nunbound_triage: true\n")
     stamp = "2020-01-01T00:00:00Z"
     listed = {"number": 1, "headRefOid": H1, "headRefName": "topic", "updatedAt": stamp,
               "isCrossRepository": False, "isInMergeQueue": False, "author": {"login": "author"}, "isDraft": False}

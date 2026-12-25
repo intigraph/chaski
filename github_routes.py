@@ -58,8 +58,9 @@ from pathlib import Path
 import yaml
 
 from forge_providers import provider_for
+from operator_settings import SETTINGS
 
-AEGIS = "http://aegis.gastown.local/ontology/"
+AEGIS = SETTINGS.legacy_vocabulary
 
 # Read-only ownership crosswalk a389be53; unmapped GitHub terms stay explicit
 # historical read references pending the vocabulary-owner child. No writer uses it.

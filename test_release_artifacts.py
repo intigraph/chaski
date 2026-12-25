@@ -46,7 +46,7 @@ def test_checksums_bind_actual_artifacts_and_reject_extra_payload(tmp_path):
         release.distributions(tmp_path, "0.1.0")
 
 
-@pytest.mark.parametrize("private", ["/home/someone/x", "see aegis-X"])
+@pytest.mark.parametrize("private", ["/home/someone/x", "see aegis-X", "needs-stiwi", "http://a.example.local/ontology/"])
 def test_distributions_refuse_private_references(tmp_path, private):
     make_distributions(tmp_path)
     wheel = tmp_path / "chaski_reactor-0.1.0-py3-none-any.whl"

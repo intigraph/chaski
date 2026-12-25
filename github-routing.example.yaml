@@ -3,7 +3,7 @@
 version: 1
 
 # The ONE operational graph camayoc's GitHub ingress writes into.
-graph: https://camayoc.local/operational/github
+graph: https://example.org/operational/github
 
 # Work requests are assigned to, and outside contributions routed to, this agent.
 administrator: example-admin

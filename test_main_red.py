@@ -18,7 +18,7 @@ NOW = dt.datetime(2026, 11, 27, 15, 0, tzinfo=dt.timezone.utc)
 
 def cfg(tmp_path, **extra):
     p = tmp_path / "c.yaml"
-    p.write_text(json.dumps({"repos": ["intigraph/chaski", "intigraph/quipu"], **extra}))
+    p.write_text(json.dumps({"repos": ["intigraph/chaski", "intigraph/quipu"], "item_prefixes": ["aegis"], **extra}))
     return mr.load_config(p)
 
 

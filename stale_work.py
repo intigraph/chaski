@@ -16,6 +16,7 @@ from chaski import parse_emitters
 from chaski_version import add_version_argument
 from external_event import MAX_BYTES
 from forge_providers import provider_for
+from operator_settings import SETTINGS
 from pr_lifecycle import REPO_RE, SHA_RE
 from ready_work import EXCLUDED, ITEM_RE
 from stale_blocker import timestamp
@@ -83,7 +84,7 @@ def owner(cfg, row):
     return cfg["leads"][lane]
 
 
-HOLD_LABELS = EXCLUDED | {"desk", "needs-stiwi", "operator-hold"}
+HOLD_LABELS = EXCLUDED | SETTINGS.hold_labels | {"desk", "operator-hold"}
 
 
 def recruitable(cfg, row):

@@ -11,9 +11,9 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# Internal hosts, home paths and tracker references. The one permitted match is
+# Internal hosts, home paths, operator names and tracker references. The one permitted match is
 # the version tag of the legacy vocabulary, which stored rows carry.
-PRIVATE = re.compile(rb"\b[\w-]+\.(?:svc|lan)\b|/home/|\baegis-(?!legacy/v)[A-Za-z0-9]")
+PRIVATE = re.compile(rb"\b[\w-]+\.(?:svc|lan|local)\b(?!\()|/home/|(?i:stiwi)|\baegis-(?!legacy/v)[A-Za-z0-9]")
 
 
 def source_version(root, tag):

@@ -1,7 +1,13 @@
 """Private lease namespace for tests; never use the real account's custody files."""
+import os
+from pathlib import Path
+
 import pytest
 
-import consumer_lease
+# Before any chaski import: the settings are read once per process.
+os.environ["CHASKI_OPERATOR_CONFIG"] = str(Path(__file__).resolve().parent / "tests/fixtures/operator.yaml")
+
+import consumer_lease  # noqa: E402
 
 real_darwin_lock_root = consumer_lease._darwin_lock_root
 

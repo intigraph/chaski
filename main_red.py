@@ -54,7 +54,7 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Config:
     repos: tuple[str, ...]
-    item_prefixes: tuple[str, ...] = ("aegis",)
+    item_prefixes: tuple[str, ...] = pl.DEFAULT_ITEM_PREFIXES
     gh: tuple[str, ...] = ("gh",)
     timeout_s: int = 60
     item_re: re.Pattern = field(init=False, repr=False, compare=False)
@@ -75,7 +75,7 @@ def load_config(path: Path | str) -> Config:
         raise ConfigError("repos must be a non-empty list of owner/name")
     if len(set(repos)) != len(repos):
         raise ConfigError("repos lists a repo twice")
-    prefixes = doc.get("item_prefixes", ["aegis"])
+    prefixes = doc.get("item_prefixes", list(pl.DEFAULT_ITEM_PREFIXES))
     if (not isinstance(prefixes, list) or not prefixes
             or not all(isinstance(p, str) and re.fullmatch(r"[a-z][a-z0-9]{0,15}", p) for p in prefixes)):
         raise ConfigError("item_prefixes must be lowercase seed prefixes")

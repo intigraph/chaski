@@ -61,6 +61,14 @@ establishes the writer and possible inputs. It cannot establish what a running
 process loaded. No live unit, launch agent or rendered file was available in
 this checkout. Keep these distinctions when comparing the two hosts.
 
+Every chaski process of one deployment also reads the file named by
+`CHASKI_OPERATOR_CONFIG`: `operator_names` (label `needs-<name>`, title prefix
+`ask <name>`, reserved owner) and `legacy_vocabulary` (address of older stored
+facts). Set the variable for every unit before installing a release that needs
+it: without it the neutral defaults apply, so older hold labels no longer hold
+and older facts are not found. A named file that is missing or invalid stops
+the process.
+
 | Host or role | Authority to check for effective values | Inputs and custody |
 |---|---|---|
 | Crew host user services | The workstation operator sets overrides in the deployment's configuration. Service templates render the files. | Under `~/.config/chaski/`, timer adapters use `pr-lifecycle.yaml` and `forgejo-pr-lifecycle.yaml`. Graph service uses `github-routing-rules.yaml`, `github-routing-emitters.yaml`, `github-change-source.json` and `github-routing.yaml`. The latter feeds both route selection and delivery. Optional check-failure helper owns `pr-check-failure-trigger.yaml` and its spool. |

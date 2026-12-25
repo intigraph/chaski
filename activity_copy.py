@@ -27,9 +27,10 @@ import sqlite3
 import time
 
 from emitter import ProtocolError
+from operator_settings import SETTINGS
 
 LOG = logging.getLogger("chaski.activity_copy")
-AEGIS = "http://aegis.gastown.local/ontology/"
+AEGIS = SETTINGS.legacy_vocabulary
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 # Everything the workflow run rule reads. Facts are kept by predicate and never
 # by the type of their subject: the type can arrive in a later transaction.

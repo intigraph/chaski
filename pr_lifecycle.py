@@ -110,6 +110,9 @@ REVIEW_MODE_LIMIT = 8
 URL_RE = re.compile(r"https?://[^\s]+")
 
 
+DEFAULT_ITEM_PREFIXES = ("item",)
+
+
 class ConfigError(ValueError):
     pass
 
@@ -120,7 +123,7 @@ class Config:
     verdict_logins: frozenset[str] = frozenset()
     trusted_associations: frozenset[str] = frozenset(TRUSTED_ASSOCIATIONS)
     trusted_logins: frozenset[str] = frozenset()
-    item_prefixes: tuple[str, ...] = ("aegis",)
+    item_prefixes: tuple[str, ...] = DEFAULT_ITEM_PREFIXES
     skip_authors: frozenset[str] = frozenset()
     skip_branch_prefixes: tuple[str, ...] = ("release-please--",)
     hold_labels: frozenset[str] = frozenset({"hold"})
@@ -183,7 +186,7 @@ def load_config(path: Path | str) -> Config:
     t = doc.get("timeout_s", 60)
     if type(t) is not int or not 1 <= t <= 600:
         raise ConfigError("timeout_s must be an integer 1..600")
-    prefixes = strings("item_prefixes", ("aegis",))
+    prefixes = strings("item_prefixes", DEFAULT_ITEM_PREFIXES)
     if not prefixes or not all(re.fullmatch(r"[a-z][a-z0-9]{0,15}", p) for p in prefixes):
         raise ConfigError("item_prefixes must be lowercase seed prefixes")
     assoc = strings("trusted_associations", TRUSTED_ASSOCIATIONS)
