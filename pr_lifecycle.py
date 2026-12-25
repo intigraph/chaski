@@ -125,6 +125,7 @@ class Config:
     skip_authors: frozenset[str] = frozenset()
     skip_branch_prefixes: tuple[str, ...] = ("release-please--",)
     hold_labels: frozenset[str] = frozenset({"hold"})
+    keep_open_labels: frozenset[str] = frozenset()  # on the item, not on the PR
     max_prs_per_repo: int = 30
     gh: tuple[str, ...] = ("gh",)
     timeout_s: int = 60
@@ -284,6 +285,7 @@ def load_config(path: Path | str) -> Config:
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
                   hold_labels=frozenset(strings("hold_labels", ("hold",))),
+                  keep_open_labels=frozenset(strings("keep_open_labels")),
                   stale_drafts=drafts, draft_jobs=snapshot, max_per_tick=tick, max_per_hour=hour,
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
                   carry_verdicts_over_base_merges=carry, quipu_url=quipu, git_cache=cache, git=git,
@@ -1827,6 +1829,9 @@ def _open_reason(cfg: Config, row):
     if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
             or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
         raise ValueError("invalid target labels")
+    kept = sorted(cfg.keep_open_labels.intersection(row["labels"]))
+    if kept:
+        return f"it has the label {kept[0]}"
     if row.get("unreadable_deps"):
         raise ValueError("unreadable dependencies")
     if row.get("hold") or row.get("held") or held(cfg, row):

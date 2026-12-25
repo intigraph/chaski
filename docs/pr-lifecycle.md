@@ -877,6 +877,15 @@ proof. Each of these gets one comment per merge that says why, for example
 records the PR, head and merge commit. An item that is already closed gets
 no write.
 
+Set `keep_open_labels` to the item labels that mean work continues after the
+merge, for example `[post-merge-acceptance]`. The list is empty by default and
+names match exactly. An item with such a label gets the comment `Left open
+because it has the label post-merge-acceptance`, keeps its status and owner,
+and counts as resolved. These are labels on the tracker item. `hold_labels`
+also covers labels on the pull request. The labels are read again on every
+pass until the merge is resolved. If they cannot be read in full, the item
+stays unresolved and nothing is closed.
+
 Each linked item is handled for itself. An ID the tracker reports as absent
 is logged as `skipped merge reference` and does not stop the others. Only a
 complete `NOT_FOUND` result for that exact item and graph proves absence. A

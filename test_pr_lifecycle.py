@@ -2060,6 +2060,99 @@ def test_merge_unknown_target(monkeypatch, change):
         pl.merge_action(CFG, row["id"], H2, ("example/project", 12))
 
 
+KEPT = "Left open because it has the label needs-proof."
+
+
+@pytest.mark.parametrize("configured, labels, stays", [
+    (["needs-proof"], ["bug", "needs-proof"], True),
+    (["needs-proof"], ["bug"], False),
+    (["needs-proof"], ["Needs-Proof"], False),
+    ([], ["needs-proof"], False),
+])
+def test_keep_open_label(tmp_path, monkeypatch, capsys, configured, labels, stays):
+    keep = f"keep_open_labels: {json.dumps(configured)}\n" if configured else ""
+    loaded = pl.load_config(_write(tmp_path, f"repos: [example/project]\n{keep}"))
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    cfg = replace(loaded, item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(inbox))
+    row = merge_row("demo-aa.2", labels=labels, assignee="dev")
+    writes = []
+
+    def tracker(cfg, op, *args):
+        if op in ("show", "list", "search"):
+            return merge_reads(row)[op]
+        writes.append((op, *args))
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    evidence = f"github example/project#12 head {H1} -> merged {H2}"
+    for _ in range(2):
+        (inbox / "event.json").write_text(json.dumps(merged_event()))
+        pl.drain_merges(cfg)
+        assert not (inbox / "event.json").exists()
+    # The comment is the only write, so status and owner stay as they are.
+    assert writes == [("comments", "add", "demo-aa.2", f"{evidence}. {KEPT}") if stays
+                      else ("close", "demo-aa.2", "--reason", evidence)]
+    assert "unresolved" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("labels", [
+    dict(labels=None), dict(labels="needs-proof"), dict(labels=["bug", None]), dict(labels=[{"name": "bug"}]),
+    dict(labels=[], labels_complete=False), dict(labels=["needs-proof"], labels_complete=False), None,
+])
+def test_keep_open_label_unreadable(tmp_path, monkeypatch, labels):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path), keep_open_labels=frozenset({"needs-proof"}))
+    row = merge_row("demo-aa.2", **(labels or {}))
+    if labels is None:
+        del row["labels"]
+
+    def tracker(cfg, op, *args):
+        assert op in ("show", "list", "search"), "wrote without knowing the labels"
+        return merge_reads(row)[op]
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    delivery = tmp_path / "event.json"
+    delivery.write_text(json.dumps(merged_event()))
+    pl.drain_merges(cfg)
+    assert delivery.exists() and not list((tmp_path / "receipts").iterdir())
+
+
+@pytest.mark.parametrize("first", ["failed", "changed"])
+def test_keep_open_label_added_between_passes(tmp_path, monkeypatch, first):
+    """The first pass reads no label and stays unresolved. The second reads the label."""
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path), keep_open_labels=frozenset({"needs-proof"}))
+    before = merge_row("demo-aa.2")
+    after = merge_row("demo-aa.2", labels=["needs-proof"], revision=2)
+    second, writes = False, []
+
+    def tracker(cfg, op, *args):
+        if op not in ("show", "list", "search"):
+            writes.append((op, *args))
+            return None
+        if op == "show" and not second:
+            return merge_reads(before)[op]
+        if not second and first == "failed":
+            raise pl.TrackerReadError("tracker list failed")
+        return merge_reads(after)[op]
+
+    monkeypatch.setattr(pl, "tracker", tracker)
+    delivery = tmp_path / "event.json"
+    delivery.write_text(json.dumps(merged_event()))
+    pl.drain_merges(cfg)
+    assert delivery.exists() and not writes
+    second = True
+    pl.drain_merges(cfg)
+    assert not delivery.exists()
+    assert [w[:3] for w in writes] == [("comments", "add", "demo-aa.2")] and writes[0][3].endswith(KEPT)
+
+
+@pytest.mark.parametrize("value", ["needs-proof", "[1]", "['']", "{a: b}"])
+def test_keep_open_labels_must_be_a_list_of_names(tmp_path, value):
+    with pytest.raises(pl.ConfigError, match="keep_open_labels"):
+        pl.load_config(_write(tmp_path, f"repos: [example/project]\nkeep_open_labels: {value}\n"))
+
+
 def test_merge_missing_dependent(monkeypatch):
     reads = merge_reads(merge_row("demo-aa"))
     reads["list"]["issues"][0]["dependent_count"] = 1
