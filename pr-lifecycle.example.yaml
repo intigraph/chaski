@@ -49,6 +49,8 @@ timeout_s: 60
 sd: [sd]
 # Optional persistent directory for merge polling and tracker writes (see docs/pr-lifecycle.md).
 # merge_inbox: /var/lib/chaski/merge-events
+# Optional node_exporter textfile with the unresolved merges and the age of the oldest.
+# merge_metrics: /var/lib/node_exporter/textfile/chaski-merges.prom
 # Optional, off by default: route each PR by its signed st-code-change-v1
 # Shuttle transition (see docs/pr-lifecycle.md, "Code-change transitions").
 # code_change:

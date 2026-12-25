@@ -23,7 +23,6 @@ class GitHub:
     trusts_change_comments = True
     requires_complete_thread = False
     requires_workflow_proof = True
-    batch_reservation = False
     requires_origin = False
     action_fields = {}
     webhook_prefix = "HTTP_X_GITHUB_"
@@ -96,7 +95,6 @@ class Forgejo:
     trusts_change_comments = False
     requires_complete_thread = True
     requires_workflow_proof = False
-    batch_reservation = True
     requires_origin = True
     action_fields = {"forge": name}
     webhook_prefix = "HTTP_X_FORGEJO_"

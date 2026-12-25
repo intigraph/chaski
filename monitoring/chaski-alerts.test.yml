@@ -36,3 +36,41 @@ tests:
             exp_annotations:
               summary: 'Emitter bad is suspended: --describe failed (exit)'
               description: 'The adapter failed its startup --describe probe, so chaski runs without this emitter while every other emitter continues. Fix the adapter and restart chaski to resume it.'
+  - interval: 1m
+    input_series:
+      - series: 'chaski_merge_oldest_unresolved_age_seconds{forge="github",graph="demo"}'
+        values: '3500+60x5'
+      - series: 'chaski_merge_oldest_unresolved_age_seconds{forge="forgejo",graph="demo"}'
+        values: '0x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ChaskiMergeUnresolved
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ChaskiMergeUnresolved
+        exp_alerts:
+          - exp_labels:
+              forge: github
+              graph: demo
+              severity: warning
+            exp_annotations:
+              summary: 'A merged pull request on github has not updated its items for over an hour'
+              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines. Reads are retried every pass. An uncertain write needs a review of the item.'
+  - interval: 1m
+    input_series:
+      - series: 'chaski_merge_last_pass_timestamp_seconds{forge="github",graph="demo"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: ChaskiMergePassStale
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: ChaskiMergePassStale
+        exp_alerts:
+          - exp_labels:
+              forge: github
+              graph: demo
+              severity: warning
+            exp_annotations:
+              summary: 'Merges on github have not been processed for over an hour'
+              description: 'The PR lifecycle has not completed a merge pass, so the unresolved merge values are old. Check the lifecycle service.'

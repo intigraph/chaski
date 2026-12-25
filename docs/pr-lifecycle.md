@@ -799,6 +799,7 @@ quipu_url: https://tracker.example
 graph: https://tracker.example/project/demo
 sd: [sd]
 merge_inbox: /var/lib/chaski/merges/github/demo
+merge_metrics: /var/lib/node_exporter/textfile/chaski-merges-github.prom
 item_prefixes: [demo]
 trusted_logins: [maintainer]
 hold_labels: [hold]
@@ -830,8 +831,9 @@ edge count, and `search ITEM --full --deferred --limit 100` for implicit
 dotted descendants. Remote search requires a ready substring index. Each
 linked item uses at most two exact reads and one indexed search. Across
 five items this uses ten of the 25 allowed exact reads and all five searches.
+An uncertain earlier write needs one `show ITEM --all-comments` instead.
 A timeout, unavailable index, partial or paged response, or 100 search hits
-even with `has_more=false` leaves the delivery unresolved. The exact list
+even with `has_more=false` leaves that item unresolved until a later tick. The exact list
 must return one matching row. Writes are `close ITEM --reason TEXT`
 and `comments add ITEM TEXT`. Require a successful result for that graph
 with no stderr diagnostics. The sole exception is one successful read-stream
@@ -868,29 +870,57 @@ deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base
 repository names and a complete labels array.
 
-Held or blocked items and parents with active children stay open. Epics
-stay unresolved because the bounded reads cannot prove eligibility. An acceptance or after line, or explicit
-post-merge proof, gets a comment. The close reason or comment records the
-PR, head and merge commit.
+Epics, held, deferred or blocked items and parents with active children stay
+open. So do items with an acceptance or after line or explicit post-merge
+proof. Each of these gets one comment per merge that says why, for example
+`Left open because child demo-ab.1 is open`. The close reason or comment
+records the PR, head and merge commit. An item that is already closed gets
+no write.
 
-All linked items must finish their eligibility checks before the first
-write. An incomplete read leaves the whole delivery unresolved. Writes
-have separate receipts, so a later write failure preserves completed
-siblings and leaves the uncertain write pending for reconciliation.
+Each linked item is handled for itself. An ID the tracker reports as absent
+is logged as `skipped merge reference` and does not stop the others. Only a
+complete `NOT_FOUND` result for that exact item and graph proves absence. A
+timeout, refusal or unreadable result is unknown and is read again.
 
 Successful processing removes the delivery. Keep the receipts directory
 across restarts to suppress redelivery even if an item is reopened.
-An unresolved delivery stays in the inbox and logs to stderr while other
-items continue. A `.read` receipt reserves the merge budget before the first
-read, across duplicate deliveries, changed references and restarts. Keep it
-even after a timeout. Forgejo can resume a legacy reservation once when the
-ordered targets and merge evidence match exactly. It skips verified completed
-receipts and creates an exclusive `.started` receipt before any tracker lookup.
-Keep this receipt alongside `.read`. If processing stops after that claim,
-reconcile unresolved reads manually. A pending receipt
-means the write outcome needs review.
-Check the item's history against the receipt before marking it complete
-by removing the pending suffix. A pending receipt alone never authorizes replay.
+
+Reads reserve nothing. An unresolved delivery stays in the inbox and every
+tick tries its unfinished items again. New merges go first. The backlog then
+resumes after the last delivery attempted, whose name is in `.last-delivery`.
+A tick starts no further delivery once it has spent three times `timeout_s`,
+so a slow tracker cannot keep the tick from the open PRs. `.read` and
+`.started` files from earlier versions have no effect.
+
+An exclusive `.pending` receipt is made only around a write and becomes the
+finished receipt after a verified result. When a tick finds one, the outcome
+of that write is uncertain, so it reads the item. A closed item, or a comment
+starting with this merge's evidence, proves the write and finishes the
+receipt. Otherwise the item stays unresolved, because a crash before the write
+looks the same as a lost write. The write is never sent again. Check the
+item's history, close or comment by hand as needed, and the next tick
+finishes the receipt once the item is closed or has that comment.
+
+Log lines name the repository, PR number, item and reason:
+
+```text
+pr-lifecycle: unresolved merge example/project#12 demo-ab: TrackerReadError: tracker show failed, ...
+pr-lifecycle: skipped merge reference example/project#12 demo-exec: not in the tracker
+```
+
+Set the optional `merge_metrics` to an absolute `.prom` path in the
+node_exporter textfile directory, a different file per config. The service
+needs write access to that directory. Each tick replaces the file, with
+`forge` and `graph` labels:
+
+| Metric | Value |
+| --- | --- |
+| `chaski_merge_unresolved` | merged PRs that still need a pass |
+| `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged, 0 when there are none |
+| `chaski_merge_last_pass_timestamp_seconds` | end of the last completed pass |
+
+`monitoring/chaski-alerts.yml` alerts when the oldest is over an hour old and
+when passes stop, since the file keeps its last values then.
 
 ### Provision the optional merge webhook command
 
