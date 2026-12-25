@@ -1,7 +1,9 @@
 import datetime as dt
+import subprocess
 
 import pytest
 
+import emitter
 import stale_blocker as sb
 
 NOW = dt.datetime(2026, 1, 3, tzinfo=dt.UTC)
@@ -89,3 +91,41 @@ def test_icebox_blockers_leave_both_recruitment_slots_available():
     }
     records = sb.records({"parent": set(details)}, details, NOW)
     assert [record["action"]["item"] for record in records] == ["c", "d"]
+
+
+@pytest.fixture
+def tick(tmp_path, monkeypatch):
+    config = tmp_path / "config.yaml"
+    config.write_text("quipu: https://tracker.example\ngraph: https://tracker.example/project\nfocus_epics: []\n")
+    monkeypatch.setattr(sb, "load_config", lambda path: sb.Config("server", "graph", ()))
+    return lambda *args: sb.main(["--config", str(config), *args])
+
+
+def reply(stdout=b"{}", stderr=b"", error=None):
+    def run(cmd, **kwargs):
+        if error:
+            raise error
+        return subprocess.CompletedProcess(cmd, 0, stdout, stderr)
+    return run
+
+
+@pytest.mark.parametrize("answer", [
+    dict(stderr=b"partial"), dict(), dict(stdout=b""), dict(error=subprocess.TimeoutExpired("sd", 1)),
+])
+def test_unverified_read_is_unknown_not_a_failure_or_an_empty_queue(tick, monkeypatch, capsys, answer):
+    monkeypatch.setattr(sb.subprocess, "run", reply(**answer))
+    assert tick("--emitter") == 0
+    out, err = capsys.readouterr()
+    assert "stale-blocker: UNKNOWN" in err and "Traceback" not in err
+    records = emitter.decode_adapter_output(out)
+    assert records == [] and records.scope == frozenset()
+
+    # Action lines cannot say UNKNOWN, so an empty success would claim no work.
+    assert tick() == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_refused_tracker_read_still_fails(tick, monkeypatch, capsys):
+    monkeypatch.setattr(sb.subprocess, "run", reply(error=subprocess.CalledProcessError(1, "sd")))
+    assert tick("--emitter") == 1
+    assert capsys.readouterr().out == ""

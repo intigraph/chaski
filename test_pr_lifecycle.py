@@ -2126,7 +2126,8 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, sort, proo
 def test_close_telemetry_does_not_affect_delivery(tmp_path, monkeypatch, capsys):
     cfg = replace(CFG, merge_inbox=str(tmp_path))
     calls = []
-    monkeypatch.setattr(pl, "merge_action", lambda cfg, item, evidence, merged: ("close", item, "--reason", evidence))
+    monkeypatch.setattr(pl, "merge_action",
+                        lambda cfg, item, evidence, merged, since=None: ("close", item, "--reason", evidence))
     monkeypatch.setattr(pl, "tracker", lambda cfg, *args: calls.append(args[1]))
     monkeypatch.setattr(pl, "_publish_json", lambda *args: (_ for _ in ()).throw(OSError()))
     targets = [("demo-aa", "first", "reason"), ("demo-bb", "second", "reason")]
@@ -2571,3 +2572,124 @@ def test_retained_merge_busy_reservation(retained_merge):
         pl.drain_merges(cfg)
     assert delivery.exists()
     assert not reservation.with_suffix(".started").exists()
+
+
+@pytest.fixture(params=["github", "forgejo"])
+def failed_lookups(tmp_path, monkeypatch, request):
+    """Synthetic deliveries whose first lookup timed out before any tracker write."""
+    cfg = pl.Config(("example/project",), forge=request.param, item_prefixes=("demo",),
+                    trusted_logins={"dev"}, merge_inbox=str(tmp_path))
+    state = dict(cfg=cfg, inbox=tmp_path, receipts=tmp_path / "receipts", calls=[], fail="search",
+                 row={"updated_at": "2026-01-01T00:00:00Z"})
+
+    def track(cfg, cmd, *args):
+        item = args[1] if cmd in ("list", "comments") else args[0]
+        state["calls"].append((cmd, item))
+        if cmd == state["fail"]:
+            raise pl.subprocess.TimeoutExpired(cmd, 1)
+        if cmd in ("show", "list", "search"):
+            return merge_reads(merge_row(item, **state["row"]))[cmd]
+
+    monkeypatch.setattr(pl, "tracker", track)
+
+    def deliver(count):
+        for n in range(count):
+            event = merged_event()
+            event["pull_request"].update(number=20 + n, body="")
+            event["pull_request"]["head"].update(ref=f"fix/demo-a{n}")
+            (tmp_path / f"merge-{n:02}.json").write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        state["calls"].clear()
+
+    def age(hours):
+        for path in state["receipts"].iterdir():
+            stamp = path.stat().st_mtime - hours * 3600
+            pl.os.utime(path, (stamp, stamp))
+
+    state.update(deliver=deliver, age=age)
+    return state
+
+
+def test_failed_lookups_recover_one_per_run(failed_lookups, capsys):
+    s = failed_lookups
+    s["deliver"](11)
+    before = {p.name: p.read_bytes() for p in s["receipts"].iterdir()}
+    s["fail"] = None
+    capsys.readouterr()
+
+    # Within the hour nothing is read, and the eleven deliveries take one line.
+    pl.drain_merges(s["cfg"])
+    line, = capsys.readouterr().err.splitlines()
+    assert "11 unresolved merge deliveries" in line and "FileExistsError" not in line
+    assert not s["calls"] and {p.name: p.read_bytes() for p in s["receipts"].iterdir()} == before
+
+    s["age"](2)
+    for left in range(10, -1, -1):
+        pl.drain_merges(s["cfg"])
+        assert len(list(s["inbox"].glob("*.json"))) == left
+    closed = [item for cmd, item in s["calls"] if cmd == "close"]
+    assert closed == [f"demo-a{n}" for n in range(11)]
+    assert {name: (s["receipts"] / name).read_bytes() for name in before} == before
+    assert not list(s["receipts"].glob("*.pending"))
+
+
+def test_second_failed_lookup_stays_for_reconciliation(failed_lookups, capsys):
+    s = failed_lookups
+    s["deliver"](1)
+    s["age"](2)
+    pl.drain_merges(s["cfg"])
+    assert [cmd for cmd, _ in s["calls"]] == ["show", "list", "search"]
+    s["fail"] = None
+    s["age"](1000)
+    before = {p.name: p.read_bytes() for p in s["receipts"].iterdir()}
+    capsys.readouterr()
+    pl.drain_merges(s["cfg"])
+    assert "reconcile" in capsys.readouterr().err
+    assert len(s["calls"]) == 3 and len(list(s["inbox"].glob("*.json"))) == 1
+    assert {p.name: p.read_bytes() for p in s["receipts"].iterdir()} == before
+
+
+@pytest.mark.parametrize("change", ["pending", "mismatch", "empty", "body"])
+def test_ambiguous_lookup_is_never_retried(failed_lookups, change):
+    s = failed_lookups
+    s["deliver"](1)
+    delivery, = s["inbox"].glob("*.json")
+    event = json.loads(delivery.read_bytes())
+    (item, key, evidence), = pl.merge_targets(s["cfg"], event)
+    claim = max(s["receipts"].iterdir(), key=lambda p: p.suffix)
+    if change == "pending":
+        pl._reserve_receipt((s["receipts"] / key).with_suffix(".pending"), item, evidence)
+    elif change == "body":
+        event["pull_request"]["body"] = "demo-zz"
+        delivery.write_text(json.dumps(event))
+    else:
+        claim.write_text("" if change == "empty" else "demo-zz other\n")
+    s["age"](2)
+    s["fail"] = None
+    before = {p.name: p.read_bytes() for p in s["receipts"].iterdir()}
+    pl.drain_merges(s["cfg"])
+    assert not s["calls"] and delivery.exists()
+    assert {p.name: p.read_bytes() for p in s["receipts"].iterdir()} == before
+
+
+def test_uncertain_write_after_retry_is_not_repeated(failed_lookups):
+    s = failed_lookups
+    s["deliver"](1)
+    s["age"](2)
+    s["fail"] = "close"
+    for _ in range(2):
+        pl.drain_merges(s["cfg"])
+    assert [cmd for cmd, _ in s["calls"]] == ["show", "list", "search", "close"]
+    assert len(list(s["receipts"].glob("*.pending"))) == 1 and list(s["inbox"].glob("*.json"))
+
+
+@pytest.mark.parametrize("updated_at", ["2099-01-01T00:00:00Z", None])
+def test_retry_never_closes_an_item_changed_since(failed_lookups, updated_at):
+    s = failed_lookups
+    s["deliver"](1)
+    s["age"](2)
+    s.update(fail=None, row={"updated_at": updated_at})
+    pl.drain_merges(s["cfg"])
+    writes = [cmd for cmd, _ in s["calls"] if cmd in ("close", "comments")]
+    assert writes == (["comments"] if updated_at else [])
+    assert bool(list(s["inbox"].glob("*.json"))) == (updated_at is None)

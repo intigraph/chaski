@@ -539,9 +539,13 @@ The adapter shares its Seeds connection settings. Focus epics apply only
 to ready work. Use `--emitter` for verdicts in place of action JSONL.
 
 The adapter reads up to 512 blocked items, then reads up to 512 distinct
-blockers in batches of 32. Truncated lists or incomplete batches fail the
-run before output. Gate descriptions and external references are skipped.
-Open work must have gone more than 24 hours since both the last update
+blockers in batches of 32. A truncated list, incomplete batch, timeout or
+other unverified read logs `stale-blocker: UNKNOWN` with the reason. With
+`--emitter` it prints a partial inventory with an empty scope and exits 0, so
+the emitter keeps every verdict and counts the run as unknown. Action JSONL
+cannot express that, so it prints nothing and exits 1. A refused tracker
+command or invalid configuration exits 1 in both modes. Gate descriptions and
+external references are skipped. Open work must have gone more than 24 hours since both the last update
 and the latest comment. The adapter skips blockers with pending dependencies,
 gates, deferrals, or decision labels.
 
@@ -886,9 +890,19 @@ read, across duplicate deliveries, changed references and restarts. Keep it
 even after a timeout. Forgejo can resume a legacy reservation once when the
 ordered targets and merge evidence match exactly. It skips verified completed
 receipts and creates an exclusive `.started` receipt before any tracker lookup.
-Keep this receipt alongside `.read`. If processing stops after that claim,
-reconcile unresolved reads manually. A pending receipt
-means the write outcome needs review.
+Keep this receipt alongside `.read`.
+
+A lookup that fails before any write leaves the linked items open. On either
+forge the tick makes one more lookup when the claim is an hour old, matches the
+targets and evidence exactly and has no pending receipt. It retries one merge
+per run and first creates an exclusive `.retry` receipt. This lookup closes an
+item only when its `updated_at` is no later than the first claim. An item that
+changed since gets a comment and stays open. After a second failure, reconcile
+manually. Each run logs one line for the merges awaiting a retry and one for
+those needing reconciliation. Mismatched or unreadable receipts are never
+retried and are logged per delivery. Never delete receipts to force a retry.
+
+A pending receipt means the write outcome needs review.
 Check the item's history against the receipt before marking it complete
 by removing the pending suffix. A pending receipt alone never authorizes replay.
 
