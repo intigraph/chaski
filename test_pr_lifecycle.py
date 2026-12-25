@@ -2224,15 +2224,15 @@ def test_forgejo_conflicting_comment_id_cannot_authorize_merge():
                    statuses=[{"id": 1, "context": "ci", "status": "success"}]) == []
 
 
-@pytest.fixture
-def publication(tmp_path):
+@pytest.fixture(params=["eph-task-test-12", "raptor-3f9a1c"])
+def publication(tmp_path, request):
     cfg = pl.load_config(_write(tmp_path, f"""repos: [example/project]
 item_prefixes: [demo]
 trusted_logins: [dev]
 unbound_triage: true
 publication_dir: {tmp_path}
 """))
-    name = "eph-task-test-12"
+    name = request.param
     branch = f"wt/{name}"
     binding = dict(repo=cfg.repos[0], pr=12, head=H1, branch=branch)
     row = dict(name=name, job="task", forge="github", repo=cfg.repos[0], pr=12, item="demo-ab",
@@ -2343,12 +2343,27 @@ def sidecar(publication, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     cfg, opened, event, legacy = publication
     path = legacy.with_suffix(".binding-v1.json")
-    row = dict(version=1, forge="github", repo="example/project", pr=12, branch="wt/eph-task-test-12",
-               head=H1, owner_job="eph-task-test-12", publisher_job="eph-task-next-13",
+    row = dict(version=1, forge="github", repo="example/project", pr=12, branch=opened["head_ref"],
+               head=H1, owner_job=legacy.stem, publisher_job="eph-task-next-13",
                items=["demo-ab", "demo-cd.2"], verified=True, final=True)
     path.write_text(json.dumps(row))
     path.chmod(0o600)
     return cfg, opened, event, path, row
+
+
+@pytest.mark.parametrize("name,job", [
+    ("raptor-3f9a1c", True), ("rex-000000", True), ("eph-task-raptor", True), ("eph-task-raptor-190", True),
+    ("eph-task-16c32a", True), ("eph-review-raptor-1", False), ("raptor-190", False), ("raptor-3f9a1", False),
+    ("raptor-3F9A1C", False), ("wolf-3f9a1c", False), ("team-facade", False), ("raptor-3f9a1c\n", False)])
+def test_job_name_shapes(name, job):
+    assert bool(pl._JOB.fullmatch(name)) is job
+    assert bool(pl._JOB_BRANCH.fullmatch(f"wt/{name}")) is job
+
+
+def test_a_plain_publisher_is_accepted(sidecar):
+    cfg, opened, _, path, row = sidecar
+    path.write_text(json.dumps(dict(row, publisher_job="rex-000000")))
+    assert pl.seed_item(cfg, opened) == "demo-ab"
 
 
 @pytest.mark.parametrize("repair_item", ["demo-ab", "demo-zz"])

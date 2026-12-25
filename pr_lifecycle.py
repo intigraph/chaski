@@ -300,7 +300,12 @@ def _unique_fields(pairs):
     return fields
 
 
-_JOB = re.compile(r"eph-task-(?:[0-9a-f]{6}|[a-z][a-z0-9]{1,15}(?:-[0-9]{1,20})?)")
+# A plain name, `raptor-3f9a1c`, is one of Shantytown's fixed words and 6 hex. It
+# does not say the kind of job: the controller's own publication file does.
+_PLAIN_JOB = (r"(?:rex|raptor|trike|brachio|dilo|galli|compy|para|stego|ptera|spino|pachy"
+              r"|ankylo|cory|cerato|mamen|edmo|apato)-[0-9a-f]{6}")
+_JOB = re.compile(rf"{_PLAIN_JOB}|eph-task-(?:[0-9a-f]{{6}}|[a-z][a-z0-9]{{1,15}}(?:-[0-9]{{1,20}})?)")
+_JOB_BRANCH = re.compile(rf"wt/(?:eph-task-.*|{_PLAIN_JOB})", re.S)
 _MAX_TARGETS = 5
 
 
@@ -1253,7 +1258,7 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
             node = ((data.get(f"p{i}") or {}).get("pullRequest")) or None
             if not node:
                 continue  # unreadable PR: unknown, no record
-            if (cfg.publication_dir and p.get("head_ref", "").startswith("wt/eph-task-")
+            if (cfg.publication_dir and _JOB_BRANCH.fullmatch(p.get("head_ref", ""))
                     and not explicit_item(cfg, p) and (node.get("headRefName") != p["head_ref"]
                     or node.get("headRefOid") != p.get("head_ref_oid")
                     or node.get("isCrossRepository") is not p.get("cross_repository"))):
