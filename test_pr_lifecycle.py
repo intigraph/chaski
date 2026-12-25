@@ -2036,6 +2036,31 @@ def test_merge_says_why_an_item_stays_open(monkeypatch, change, why):
     assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12)) == expected
 
 
+def edge(kind, status="open", item="demo-zz"):
+    return dict(id=item, status=status, dependency_type=kind)
+
+
+@pytest.mark.parametrize("status", ["open", "closed"])
+@pytest.mark.parametrize("kind, down, up", [
+    ("in-haul", None, None),
+    ("related", None, None),
+    ("discovered-from", None, None),
+    ("blocks", "blocker demo-zz is open", None),
+    ("parent-child", None, "child demo-zz is open"),
+])
+def test_merge_dependency_types(monkeypatch, kind, down, up, status):
+    """Each type the tracker writes, alone and beside a haul, at both ends."""
+    haul = edge("in-haul", item="demo-haul")
+    for deps, dependents, why in (([edge(kind, status)], [], down), ([], [edge(kind, status)], up),
+                                  ([haul, edge(kind, status)], [], down), ([haul], [edge(kind, status)], up)):
+        row = merge_row("demo-aa", dependencies=deps, dependency_count=len(deps), dependents=dependents)
+        monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
+        why = why if status == "open" else None
+        assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12)) == (
+            ("comments", "add", "demo-aa", f"{H2}. Left open because {why}.") if why
+            else ("close", "demo-aa", "--reason", H2))
+
+
 @pytest.mark.parametrize("change", [
     dict(has_more=True), dict(total=1), dict(offset=1), dict(limit=0), dict(total=False),
     dict(truncated=True), dict(issues=[{}], total=1), dict(issues=None),
@@ -2050,7 +2075,8 @@ def test_merge_partial_page(monkeypatch, change):
 
 @pytest.mark.parametrize("change", [
     dict(labels_complete=False), dict(dependents=None), dict(dependency_count=1),
-    dict(dependents=[dict(id="demo-zz", dependency_type="unknown", status="open")]),
+    dict(dependents=[dict(id="demo-zz", dependency_type=None, status="open")]),
+    dict(dependents=[dict(id="demo-zz", dependency_type="in-haul", status="open")] * 2),
     dict(gates=dict(status="unknown")), dict(status="unknown"), dict(unreadable_deps=1),
 ])
 def test_merge_unknown_target(monkeypatch, change):
@@ -2093,6 +2119,14 @@ def test_keep_open_label(tmp_path, monkeypatch, capsys, configured, labels, stay
     assert writes == [("comments", "add", "demo-aa.2", f"{evidence}. {KEPT}") if stays
                       else ("close", "demo-aa.2", "--reason", evidence)]
     assert "unresolved" not in capsys.readouterr().err
+
+
+def test_keep_open_label_in_a_haul(monkeypatch):
+    cfg = replace(CFG, keep_open_labels=frozenset({"needs-proof"}))
+    row = merge_row("demo-aa", labels=["needs-proof"], dependencies=[edge("in-haul")], dependency_count=1)
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
+    assert pl.merge_action(cfg, "demo-aa", H2, ("example/project", 12)) == (
+        "comments", "add", "demo-aa", f"{H2}. {KEPT}")
 
 
 @pytest.mark.parametrize("labels", [
@@ -2636,6 +2670,20 @@ def test_failed_merge_read_then_success(merge_drain, capsys):
     drain(tracker, passes=2)
     assert tracker.writes == [("close", "demo-aa")] and not delivery.exists()
     assert metric(cfg, "unresolved") == metric(cfg, "oldest_unresolved_age_seconds") == 0
+
+
+def test_unknown_dependency_type_is_named_once_per_item(merge_drain, capsys):
+    cfg, delivery, drain = merge_drain
+    tracker = Tracker(merge_row(
+        "demo-aa", dependency_count=4, dependents=[edge("mirrors")],
+        dependencies=[edge("blocks"), edge("mirrors", "closed"), edge("mirrors", item="demo-yy"), edge("echoes")]),
+        merge_row("demo-bb", dependency_count=1, dependencies=[edge("in-haul")]))
+    drain(tracker, body="demo-bb")
+    err = capsys.readouterr().err
+    assert err.count("demo-aa") == 1
+    assert "unresolved merge example/project#12 demo-aa: ValueError: unknown dependency type echoes, mirrors\n" in err
+    assert tracker.writes == [("close", "demo-bb")] and delivery.exists()
+    assert metric(cfg, "unresolved") == 1
 
 
 def test_legacy_read_reservation_is_retried(merge_drain):

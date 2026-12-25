@@ -877,6 +877,12 @@ proof. Each of these gets one comment per merge that says why, for example
 records the PR, head and merge commit. An item that is already closed gets
 no write.
 
+An open `blocks` dependency holds the item that waits, and an open
+`parent-child` dependency holds the parent. `related`, `discovered-from` and
+`in-haul`, the membership of a haul, hold nothing. An item with any other
+dependency type stays unresolved, and each pass logs the item once with
+`unknown dependency type` and the names.
+
 Set `keep_open_labels` to the item labels that mean work continues after the
 merge, for example `[post-merge-acceptance]`. The list is empty by default and
 names match exactly. An item with such a label gets the comment `Left open
