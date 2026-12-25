@@ -1063,13 +1063,34 @@ def add_review_modes(cfg: Config, prs: list[dict], ask=_ask) -> list[dict]:
 
 # ---------------------------------------------------------------- GitHub read
 
-def _graphql(cfg: Config, query: str) -> dict:
+_CONNECTION_FAULT = re.compile(r"TLS handshake timeout|connection reset", re.IGNORECASE)
+_GRAPHQL_PAUSE_S = 1
+
+
+def _graphql_once(cfg: Config, query: str, timeout: float):
     proc = subprocess.run([*cfg.gh, "api", "graphql", "-f", f"query={query}"], capture_output=True,
-                          text=True, timeout=cfg.timeout_s, check=False)
+                          text=True, timeout=timeout, check=False)
     try:
-        doc = json.loads(proc.stdout or "null")
+        return proc, json.loads(proc.stdout or "null")
     except ValueError:
-        doc = None
+        return proc, None
+
+
+def _graphql(cfg: Config, query: str) -> dict:
+    """Read from GitHub. Repeat a query once after a connection fault, never a mutation.
+
+    Both tries share one timeout_s.
+    """
+    deadline = time.monotonic() + cfg.timeout_s
+    proc, doc = _graphql_once(cfg, query, cfg.timeout_s)
+    if (doc is None and proc.returncode and _CONNECTION_FAULT.search(proc.stderr or "")
+            and re.match(r"\s*query\b", query) and deadline - time.monotonic() > _GRAPHQL_PAUSE_S):
+        time.sleep(_GRAPHQL_PAUSE_S)
+        timeout = deadline - time.monotonic()
+        if timeout > 0:
+            proc, doc = _graphql_once(cfg, query, timeout)
+            if isinstance(doc, dict) and isinstance(doc.get("data"), dict):
+                print("github-query: succeeded after 2 tries, connection fault", file=sys.stderr)
     if not isinstance(doc, dict) or not isinstance(doc.get("data"), dict):
         raise RuntimeError(f"github graphql failed ({proc.returncode}): {(proc.stderr or proc.stdout)[:300]}")
     return doc["data"]
