@@ -146,10 +146,13 @@ its own id and result, and does not merge them. The `attempt_id` in
 `command_attempts` equals `callerAttempt` on the Camayoc receipt of that call.
 
 An existing ledger is upgraded when it is opened. Attempts from before that have
-no UUID. A row whose event id is now invalid is kept under a shortened id, and
-the raw id is overwritten in the file. Keep the file when rolling
-back: an older Chaski still skips the events settled in it, but it cannot record
-new ones, so those stay pending until the newer version returns.
+no UUID. A row whose event id is now invalid keeps its state and times under a
+shortened id. Its outcome text is dropped, because that can quote the id, and
+the raw id is overwritten in the file.
+
+Keep the file when rolling back. An older Chaski still skips the events settled
+in it, but it cannot record new ones, so those stay pending until the newer
+version returns.
 
 Distinct event ids run independently even with identical arguments. Set
 `dedup: args` on a command declaration to suppress a later call when the

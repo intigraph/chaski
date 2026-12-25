@@ -848,8 +848,9 @@ def released_ledger(tmp_path, *rows_):
 def test_an_upgrade_leaves_no_raw_invalid_id_in_the_ledger_file(tmp_path, caplog):
     calls = fake_cy(tmp_path, [[0, "{}"]])
     bad = "y" * 300 + TAIL
+    queued = bad + "z" * 100  # its old outcome was cut inside the id
     released_ledger(tmp_path, (bad + "1", "done", "ok"), (bad + "2", "claimed", None),
-                    (bad + "3", "pending", f"no luck with {bad}3"), ("copy", "done", f"duplicate of {bad}1"),
+                    (queued, "pending", f"no luck with {queued}"[:350]), ("copy", "done", f"duplicate of {bad}1"),
                     ("fine", "done", "duplicate of older"))
     sink = sink_for(tmp_path)
     assert leaked(tmp_path, TAIL) == []
@@ -859,8 +860,27 @@ def test_an_upgrade_leaves_no_raw_invalid_id_in_the_ledger_file(tmp_path, caplog
     assert len({e for e, _ in kept}) == 5 and not any(ccs.CALLER_TOKEN.fullmatch(e) for e, _ in kept[:3])
     assert sink.deliver(event("fine")).outcome == "duplicate of older"
     # The pending one is still queued at the source: it is refused now, not run.
-    assert sink.deliver(event(bad + "3")).reason == "invalid-event-id"
+    assert sink.deliver(event(queued)).reason == "invalid-event-id"
     assert recorded(calls) == [] and TAIL not in caplog.text
+
+
+def test_an_interrupted_upgrade_leaves_the_old_ledger_as_it_was(tmp_path, monkeypatch):
+    calls = fake_cy(tmp_path, [[0, "{}"]])
+    released_ledger(tmp_path, ("e1", "done", "ok"), ("e2", "done", "ok"))
+    before = rows(tmp_path, "SELECT * FROM command_calls")
+    real = ccs.receipt_id
+
+    def interrupted(reaction, event_id, command):
+        if event_id == "e2":
+            raise KeyboardInterrupt
+        return real(reaction, event_id, command)
+
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr(ccs, "receipt_id", interrupted)
+        sink_for(tmp_path)
+    assert rows(tmp_path, "SELECT name FROM sqlite_master WHERE type='table'") == [("command_calls",)]
+    assert rows(tmp_path, "SELECT * FROM command_calls") == before
+    assert sink_for(tmp_path).deliver(event("e1")).state == "done" and recorded(calls) == []
 
 
 def test_a_ledger_with_attempts_from_before_attempt_ids_is_upgraded(tmp_path):
@@ -876,11 +896,14 @@ def test_a_ledger_with_attempts_from_before_attempt_ids_is_upgraded(tmp_path):
         db.executemany("INSERT INTO command_calls VALUES (?,'r',?,'brief.rikuy-pin','',?,1,1,2,NULL,NULL,NULL)",
                        [(keys["done"], "done", "done"), (keys["lost"], "lost", "claimed"),
                         (keys["bad id"], "bad id", "claimed")])
-        db.executemany("INSERT INTO command_attempts VALUES (?,1,1,2,?,?,NULL,'passed')",
-                       [(keys["done"], 2, "done"), (keys["lost"], None, None), (keys["bad id"], None, None)])
+        db.executemany("INSERT INTO command_attempts VALUES (?,1,1,2,?,?,?,'passed')",
+                       [(keys["done"], 2, "done", "fine"), (keys["lost"], None, None, None),
+                        (keys["bad id"], None, None, TAIL)])
     sink = sink_for(tmp_path)
     assert sink.deliver(event("done")).receipt_id == keys["done"]
-    assert [(a.number, a.result, a.attempt_id) for a in attempts_of(sink, "done")] == [(1, "done", None)]
+    kept, = attempts_of(sink, "done")
+    assert (kept.number, kept.result, kept.outcome, kept.attempt_id) == (1, "done", "fine", None)
+    assert leaked(tmp_path, TAIL) == []
     assert sink.deliver(event("lost")).receipt_id == keys["lost"]
     first, second = attempts_of(sink, "lost")
     assert (first.result, first.attempt_id, second.result) == ("unknown", None, "done") and second.attempt_id

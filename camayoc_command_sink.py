@@ -409,7 +409,8 @@ class CallLedger:
         """Rebuild: SQLite cannot widen a primary key or a CHECK in place.
 
         Rows of an id that is now refused stay as evidence under a shortened
-        name. No delivery can reach them, so a call without an end is unknown."""
+        name, without free text, which can quote the id. No delivery can reach
+        them, so a call without an end is unknown."""
         receipts = "receipt_id" in tables["command_calls"]
         attempts = "command_attempts" in tables
         self.db.execute("ALTER TABLE command_calls RENAME TO command_calls_old")
@@ -426,16 +427,16 @@ class CallLedger:
             if outcome and outcome.startswith("duplicate of "):
                 outcome = "duplicate of " + shown_id(outcome.removeprefix("duplicate of "))
             if not usable:
-                outcome = outcome and outcome.replace(event_id, shown_id(event_id))
-                event_id = f"{shown_id(event_id)} #{rowid}"
+                event_id, outcome = f"{shown_id(event_id)} #{rowid}", None
                 state = "unknown" if state == "claimed" else state
             key = receipt_id(reaction, event_id, command)
             self.db.execute(f"INSERT INTO command_calls ({self.COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                             (key, reaction, event_id, command, digest, state, *times, outcome, reason, argument))
             if attempts:
                 self.db.execute("INSERT INTO command_attempts SELECT ?, attempt, NULL, started_at, deadline_at,"
-                                " ended_at, CASE WHEN ? THEN result ELSE COALESCE(result, 'unknown') END, outcome"
-                                " FROM command_attempts_old WHERE receipt_id=?", (key, usable, old_key))
+                                " ended_at, CASE WHEN ? THEN result ELSE COALESCE(result, 'unknown') END,"
+                                " CASE WHEN ? THEN outcome END FROM command_attempts_old WHERE receipt_id=?",
+                                (key, usable, usable, old_key))
         if attempts:
             self.db.execute("DROP TABLE command_attempts_old")
         self.db.execute("DROP TABLE command_calls_old")
