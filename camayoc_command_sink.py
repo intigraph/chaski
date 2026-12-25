@@ -50,10 +50,16 @@ is a separate attempt under it, with a start, an end and a result. States:
   again; otherwise the sink keeps raising until an operator settles it.
 - `skipped`: `match` did not hold. No call was made.
 
-A cy that offers both caller options is told the reaction and event id, so that
-Camayoc's receipt names the firing. That is checked before every call, because
-cy can be replaced while Chaski runs and two builds can carry one version. A
-call without attribution is logged and marked on its attempt.
+Every call tells cy the reaction, the event id and a new UUIDv4 for the attempt,
+so that Camayoc's own receipt of that call links to the one kept here. The UUID
+is on disk before cy starts. Nothing runs unattributed: a cy that does not offer
+all three options leaves the event pending and unclaimed. That is checked before
+every call, because cy can be replaced while Chaski runs and two builds can
+carry one version.
+
+An event id that Camayoc cannot name is refused before any of this. It gets no
+receipt, since it is no usable key, but a rejection with its reason, source and
+time, and only a shortened and escaped copy of the id.
 """
 from __future__ import annotations
 
@@ -65,9 +71,12 @@ import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+
+from emitter import CALLER_TOKEN, shown_id
 
 LOG = logging.getLogger(__name__)
 NAME = re.compile(r"[a-z][a-z0-9-]{0,47}\.[a-z][a-z0-9-]{0,47}")
@@ -75,9 +84,7 @@ PARAM = re.compile(r"[a-z][a-z0-9_]{0,47}")
 SEGMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 MAX_VALUE = 1024
 MAX_OUTCOME = 512
-CALLER_OPTIONS = ("--caller-reaction", "--caller-event")
-# The grammar Camayoc accepts for both values; it refuses the call otherwise.
-CALLER_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#@?&=+,~%-]{0,255}")
+CALLER_OPTIONS = ("--caller-reaction", "--caller-event", "--caller-attempt")
 PROBE_TIMEOUT_S = 15.0
 # How long after its timeout a call may still be recording its outcome.
 CLAIM_GRACE_S = 10.0
@@ -85,7 +92,7 @@ SETTLED = ("done", "skipped", "rejected")
 
 
 class ExecutionUnknown(RuntimeError):
-    """A call started without an observed outcome; it is never run again."""
+    """A call started without an observed outcome. Only a repeatable command is called again."""
 
 
 class Pending(ConnectionError):
@@ -278,12 +285,12 @@ def bound_arguments(binding: Binding, event: dict) -> dict:
     return out
 
 
-def command_argv(binding: Binding, arguments: dict, caller: tuple[str, str] | None = None) -> list[str]:
-    """`cy <interface> [caller options] <verb>`, positionals in declared order, then options."""
+def command_argv(binding: Binding, arguments: dict, caller: tuple[str, str, str]) -> list[str]:
+    """`cy <interface> <caller options> <verb>`, positionals in declared order, then options."""
     if binding.declaration.cy is None:
         raise FileNotFoundError("cy missing on PATH at config load")
     interface, verb = binding.declaration.verb
-    attribution = [text for pair in zip(CALLER_OPTIONS, caller) for text in pair] if caller else []
+    attribution = [text for pair in zip(CALLER_OPTIONS, caller) for text in pair]
     argv = [binding.declaration.cy, interface, *attribution, verb]
     for p in binding.declaration.parameters:
         if p.name not in arguments:
@@ -299,9 +306,18 @@ def command_argv(binding: Binding, arguments: dict, caller: tuple[str, str] | No
     return argv
 
 
+def check_reaction(label) -> None:
+    """Camayoc must be able to name the reaction, or none of its events could ever run."""
+    if not isinstance(label, str) or not CALLER_TOKEN.fullmatch(label):
+        raise ValueError("camayoc-command needs a reaction label of 1 to 256 characters: an ASCII letter or"
+                         " digit, then letters, digits or ._:/#@?&=+,~%-")
+
+
 def _bounded(text: str) -> str:
+    """The last line, short and without control characters."""
     lines = [line for line in (text or "").splitlines() if line.strip()]
-    return (lines[-1] if lines else "")[:MAX_OUTCOME]
+    return "".join(c if c.isprintable() or c == "\t" else c.encode("unicode_escape").decode()
+                   for c in (lines[-1] if lines else "")[:MAX_OUTCOME])[:MAX_OUTCOME]
 
 
 @dataclass(frozen=True)
@@ -323,13 +339,28 @@ class Receipt:
 
 @dataclass(frozen=True)
 class Attempt:
-    """One call. `ended_at` is None while it runs, and if its end was never observed."""
+    """One call. `ended_at` is None while it runs, and if its end was never observed.
+
+    `attempt_id` is the UUID that Camayoc's receipt of this call carries. It is
+    None only for a call made before attempts had one."""
     number: int
+    attempt_id: str | None
     started_at: float
     ended_at: float | None
     result: str | None
     outcome: str | None
-    attribution: str
+
+
+@dataclass(frozen=True)
+class Rejection:
+    """An event refused because its id cannot name a firing. Nothing ran."""
+    number: int
+    source: str  # the reaction that delivered it
+    command: str
+    reason: str
+    at: float
+    value: str   # shortened and escaped, never the raw id
+    state = "rejected"
 
 
 def receipt_id(reaction: str, event_id: str, command: str) -> str:
@@ -346,22 +377,15 @@ class CallLedger:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         # One sink owns this connection; its runner may deliver from another thread.
         self.db = sqlite3.connect(str(path), check_same_thread=False)
+        # An upgrade can remove raw ids. Overwrite them, do not only unlink them.
+        self.db.execute("PRAGMA secure_delete=ON")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            schema = self.db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='command_calls'").fetchone()
-            if schema and "receipt_id" not in schema[0]:
-                # Rebuild: SQLite cannot widen a primary key or a CHECK in place.
-                self.db.execute("ALTER TABLE command_calls RENAME TO command_calls_old")
+            tables = dict(self.db.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"))
+            if "command_calls" not in tables:
                 self._create_tables()
-                for row in self.db.execute(
-                        "SELECT reaction, event_id, command, args_sha256, state, attempts, first_at, last_at,"
-                        " outcome FROM command_calls_old").fetchall():
-                    self.db.execute(f"INSERT INTO command_calls ({self.COLUMNS})"
-                                    " VALUES (?,?,?,?,?,?,?,?,?,?,NULL,NULL)", (receipt_id(*row[:3]), *row))
-                self.db.execute("DROP TABLE command_calls_old")
-            elif not schema:
-                self._create_tables()
+            elif "command_rejections" not in tables:
+                self._upgrade(tables)
 
     def _create_tables(self):
         self.db.execute(
@@ -373,10 +397,59 @@ class CallLedger:
             " outcome TEXT, reason TEXT, argument TEXT, PRIMARY KEY (reaction, event_id, command))")
         self.db.execute(
             "CREATE TABLE command_attempts (receipt_id TEXT NOT NULL REFERENCES command_calls(receipt_id),"
-            " attempt INTEGER NOT NULL, started_at REAL NOT NULL, deadline_at REAL NOT NULL, ended_at REAL,"
+            " attempt INTEGER NOT NULL, attempt_id TEXT UNIQUE,"
+            " started_at REAL NOT NULL, deadline_at REAL NOT NULL, ended_at REAL,"
             " result TEXT CHECK(result IN ('done','pending','rejected','unknown')), outcome TEXT,"
-            " attribution TEXT NOT NULL CHECK(attribution IN ('passed','unsupported','invalid-id')),"
             " PRIMARY KEY (receipt_id, attempt))")
+        self.db.execute(
+            "CREATE TABLE command_rejections (number INTEGER PRIMARY KEY, source TEXT NOT NULL,"
+            " command TEXT NOT NULL, reason TEXT NOT NULL, at REAL NOT NULL, value TEXT NOT NULL)")
+
+    def _upgrade(self, tables):
+        """Rebuild: SQLite cannot widen a primary key or a CHECK in place.
+
+        Rows of an id that is now refused stay as evidence under a shortened
+        name. No delivery can reach them, so a call without an end is unknown."""
+        receipts = "receipt_id" in tables["command_calls"]
+        attempts = "command_attempts" in tables
+        self.db.execute("ALTER TABLE command_calls RENAME TO command_calls_old")
+        if attempts:
+            self.db.execute("ALTER TABLE command_attempts RENAME TO command_attempts_old")
+        self._create_tables()
+        for rowid, old_key, reaction, event_id, command, digest, state, *times, outcome, reason, argument in (
+                self.db.execute(
+                    f"SELECT rowid, {'receipt_id' if receipts else 'NULL'}, reaction, event_id, command, args_sha256,"
+                    " state, attempts, first_at, last_at, outcome,"
+                    f" {'reason, argument' if receipts else 'NULL, NULL'}"
+                    " FROM command_calls_old ORDER BY rowid").fetchall()):
+            usable = CALLER_TOKEN.fullmatch(event_id) is not None
+            if outcome and outcome.startswith("duplicate of "):
+                outcome = "duplicate of " + shown_id(outcome.removeprefix("duplicate of "))
+            if not usable:
+                outcome = outcome and outcome.replace(event_id, shown_id(event_id))
+                event_id = f"{shown_id(event_id)} #{rowid}"
+                state = "unknown" if state == "claimed" else state
+            key = receipt_id(reaction, event_id, command)
+            self.db.execute(f"INSERT INTO command_calls ({self.COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (key, reaction, event_id, command, digest, state, *times, outcome, reason, argument))
+            if attempts:
+                self.db.execute("INSERT INTO command_attempts SELECT ?, attempt, NULL, started_at, deadline_at,"
+                                " ended_at, CASE WHEN ? THEN result ELSE COALESCE(result, 'unknown') END, outcome"
+                                " FROM command_attempts_old WHERE receipt_id=?", (key, usable, old_key))
+        if attempts:
+            self.db.execute("DROP TABLE command_attempts_old")
+        self.db.execute("DROP TABLE command_calls_old")
+
+    def reject(self, source: str, command: str, reason: str, at: float, value: str) -> Rejection:
+        with self.db:
+            number = self.db.execute(
+                "INSERT INTO command_rejections (source, command, reason, at, value) VALUES (?,?,?,?,?)",
+                (source, command, reason, at, value)).lastrowid
+        return Rejection(number, source, command, reason, at, value)
+
+    def rejections(self) -> list[Rejection]:
+        return [Rejection(*row) for row in self.db.execute(
+            "SELECT number, source, command, reason, at, value FROM command_rejections ORDER BY number")]
 
     def _receipts(self, reaction: str, event_id: str) -> list[Receipt]:
         return [Receipt(*row) for row in self.db.execute(
@@ -388,7 +461,7 @@ class CallLedger:
 
     def attempts(self, receipt: str) -> list[Attempt]:
         return [Attempt(*row) for row in self.db.execute(
-            "SELECT attempt, started_at, ended_at, result, outcome, attribution FROM command_attempts"
+            "SELECT attempt, attempt_id, started_at, ended_at, result, outcome FROM command_attempts"
             " WHERE receipt_id=? ORDER BY attempt", (receipt,))]
 
     def get(self, reaction: str, event_id: str):
@@ -446,7 +519,7 @@ class CallLedger:
             return self.receipt(reaction, event_id, command)
 
     def claim(self, reaction, event_id, command, digest, repeatable, now, deadline,
-              attribution) -> tuple[str, Receipt | None]:
+              attempt_id) -> tuple[str, Receipt | None]:
         """Open the next attempt, unless another delivery got here first."""
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -457,8 +530,8 @@ class CallLedger:
             self.db.execute("UPDATE command_calls SET state='claimed', args_sha256=?, attempts=attempts+1,"
                             " last_at=? WHERE receipt_id=?", (digest, now, key))
             receipt = self.receipt(reaction, event_id, command)
-            self.db.execute("INSERT INTO command_attempts VALUES (?,?,?,?,NULL,NULL,NULL,?)",
-                            (key, receipt.attempts, now, deadline, attribution))
+            self.db.execute("INSERT INTO command_attempts VALUES (?,?,?,?,?,NULL,NULL,NULL)",
+                            (key, receipt.attempts, attempt_id, now, deadline))
             return "claimed", receipt
 
     def finish(self, claimed: Receipt, result: str, now: float, outcome: str, reason=None) -> Receipt:
@@ -479,6 +552,7 @@ class CallLedger:
 
 class CamayocCommandSink:
     def __init__(self, reaction: str, binding: Binding, run=subprocess.run, clock=time.time):
+        check_reaction(reaction)
         self.reaction, self.binding = reaction, binding
         self.ledger = CallLedger(binding.ledger)
         self._run, self._clock = run, clock
@@ -487,7 +561,7 @@ class CamayocCommandSink:
     def close(self) -> None:
         self.ledger.close()
 
-    def deliver(self, event: dict) -> Receipt:
+    def deliver(self, event: dict) -> Receipt | Rejection:
         with self._lock:
             return self._deliver(event)
 
@@ -505,40 +579,29 @@ class CamayocCommandSink:
                                    " outcome; it is not run again")
         return receipt
 
-    def _offers_caller_options(self) -> bool:
-        """Whether the cy installed right now lists BOTH options. Its version cannot tell."""
+    def _capability_gap(self) -> str | None:
+        """Why the cy installed right now cannot be told the caller, or None. Its version cannot tell."""
         declaration = self.binding.declaration
         if declaration.cy is None:
-            raise Pending(f"{declaration.name}: cy missing on PATH at config load")
+            return "cy missing on PATH at config load"
         try:
             done = subprocess.run([declaration.cy, declaration.verb[0], "--help"], capture_output=True, text=True,
                                   errors="replace", timeout=min(PROBE_TIMEOUT_S, self.binding.timeout_s), check=False)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise Pending(f"{declaration.name}: cy capability check failed ({type(exc).__name__}); not called") from exc
-        if done.returncode not in (0, 2):  # 2: no such interface, which the call itself will report
-            raise Pending(f"{declaration.name}: cy capability check exited {done.returncode}; not called")
-        words = set(re.findall(r"--[a-z][a-z-]*", done.stdout))
-        return words.issuperset(CALLER_OPTIONS)
+            return f"cy capability check failed ({type(exc).__name__})"
+        if done.returncode != 0:
+            return f"cy capability check exited {done.returncode}"
+        missing = set(CALLER_OPTIONS) - set(re.findall(r"--[a-z][a-z-]*", done.stdout))
+        return f"the installed cy does not offer {', '.join(sorted(missing))}" if missing else None
 
-    def _attribution(self, event_id: str) -> tuple[str, tuple[str, str] | None]:
-        caller = (self.reaction, event_id)
-        # PROVISIONAL: whether a firing Camayoc cannot name should run at all is
-        # not decided. It runs as it did before attribution, but never silently.
-        if not all(CALLER_TOKEN.fullmatch(value) for value in caller):
-            kind, why = "invalid-id", "Camayoc does not accept this reaction label or event id"
-        elif not self._offers_caller_options():
-            kind, why = "unsupported", "the installed cy does not offer both caller options"
-        else:
-            return "passed", caller
-        LOG.warning("reaction %r event %r command %s runs without caller attribution: %s",
-                    self.reaction, event_id, self.binding.declaration.name, why)
-        return kind, None
-
-    def _deliver(self, event: dict) -> Receipt:
+    def _deliver(self, event: dict) -> Receipt | Rejection:
         event_id = event.get("event_id")
-        if not isinstance(event_id, str) or not event_id:
-            raise ValueError("camayoc-command needs the event id")
         name, repeatable = self.binding.declaration.name, self.binding.declaration.idempotent
+        if not isinstance(event_id, str) or not CALLER_TOKEN.fullmatch(event_id):
+            rejection = self.ledger.reject(self.reaction, name, "invalid-event-id", self._clock(), shown_id(event_id))
+            LOG.error("reaction %s command %s rejected an event: %s %s (rejection %d)", self.reaction, name,
+                      rejection.reason, rejection.value, rejection.number)
+            return rejection
         key = (self.reaction, event_id, name)
         settled = self._earlier(*self.ledger.standing(*key, repeatable, self._clock()))
         if settled is not None:
@@ -554,14 +617,18 @@ class CamayocCommandSink:
                    if self.binding.declaration.dedup_args else None)
         if earlier is not None:
             return self._settle(key, digest, "done", f"duplicate of {earlier}")
-        # Before the claim: a cy that cannot answer leaves nothing uncertain behind.
-        attribution, caller = self._attribution(event_id)
-        now = self._clock()
+        # Before the claim: a cy that cannot be told the caller leaves nothing behind.
+        gap = self._capability_gap()
+        if gap:
+            LOG.warning("reaction %s event %s command %s is not called: %s", self.reaction, event_id, name, gap)
+            raise Pending(f"{name}: {gap}; not called")
+        now, attempt_id = self._clock(), str(uuid.uuid4())
+        # Committed with the attempt, so a crash from here on leaves a call that can be looked up.
         verdict, receipt = self.ledger.claim(*key, digest, repeatable, now,
-                                             now + self.binding.timeout_s + CLAIM_GRACE_S, attribution)
+                                             now + self.binding.timeout_s + CLAIM_GRACE_S, attempt_id)
         if verdict != "claimed":
             return self._earlier(verdict, receipt)
-        return self._call(receipt, arguments, caller)
+        return self._call(receipt, arguments, attempt_id)
 
     def _settle(self, key, digest, state, outcome, reason=None, argument=None) -> Receipt:
         receipt = self.ledger.settle(*key, digest, state, self._clock(), outcome, reason, argument)
@@ -572,8 +639,9 @@ class CamayocCommandSink:
             self._log_rejection(receipt)
         return receipt
 
-    def _call(self, claimed: Receipt, arguments: dict, caller: tuple[str, str] | None) -> Receipt:
+    def _call(self, claimed: Receipt, arguments: dict, attempt_id: str) -> Receipt:
         name = claimed.command
+        caller = (self.reaction, claimed.event_id, attempt_id)
         try:
             done = self._run(command_argv(self.binding, arguments, caller), capture_output=True, text=True,
                              errors="replace", timeout=self.binding.timeout_s, check=False)
@@ -589,8 +657,8 @@ class CamayocCommandSink:
         outcome = _bounded(answer)
         failed = f"{name} exited {done.returncode}: {outcome[:300]}"
         if done.returncode == 2 and "external outcome may be uncertain" not in answer:
-            if caller and "REFUSED" not in answer and answer.startswith("usage:") and not self._still_offers():
-                return self._end(claimed, "pending", "cy was replaced; its usage error ran nothing", Pending(failed))
+            if "REFUSED" not in answer and answer.startswith("usage:") and self._capability_gap():
+                return self._end(claimed, "pending", "usage error, nothing ran; cy was replaced", Pending(failed))
             # Camayoc also reports an external recipe precondition failure as exit 2.
             if self.binding.declaration.idempotent and answer == "REFUSED: external command failed":
                 return self._end(claimed, "pending", outcome, Pending(failed))
@@ -600,15 +668,7 @@ class CamayocCommandSink:
                 self._log_rejection(receipt)
             return receipt
         # A crash of cy, or a receipt it could not write, says nothing about the command.
-        if self.binding.declaration.idempotent and done.returncode > 0 and done.returncode != 2:
-            return self._end(claimed, "pending", outcome, Pending(failed))
         return self._end(claimed, "unknown", outcome, ExecutionUnknown(f"no certain outcome: {failed}"))
-
-    def _still_offers(self) -> bool:
-        try:
-            return self._offers_caller_options()
-        except Pending:
-            return True  # not shown to be replaced: the refusal stands
 
     def _end(self, claimed: Receipt, result: str, outcome: str, error: Exception, cause=None) -> Receipt:
         receipt = self.ledger.finish(claimed, result, self._clock(), outcome)

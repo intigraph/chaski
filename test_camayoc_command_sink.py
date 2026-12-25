@@ -783,6 +783,17 @@ def test_an_uncertain_answer_is_unknown_and_retried_only_if_repeatable(tmp_path,
     assert sink_for(tmp_path).deliver(event("e1")).state == "done"
 
 
+@pytest.mark.parametrize("answer", [[1, "Traceback"], [-signal.SIGKILL, ""]])
+def test_a_repeatable_command_without_a_result_is_unknown_until_its_next_attempt(tmp_path, answer):
+    fake_cy(tmp_path, [answer, [0, "{}"]])
+    sink = sink_for(tmp_path)
+    with pytest.raises(ccs.ExecutionUnknown):
+        sink.deliver(event("e1"))
+    assert sink.ledger.receipt("r", "e1", "brief.rikuy-pin").state == "unknown"
+    assert sink.deliver(event("e1")).state == "done"
+    assert [a.result for a in attempts_of(sink)] == ["unknown", "done"]
+
+
 def other_command(tmp_path):
     declared = ccs.parse_declarations({"brief.other": {"idempotent": True, "parameters": {}}})
     return ccs.CamayocCommandSink("r", ccs.parse_binding(

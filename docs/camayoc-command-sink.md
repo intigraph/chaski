@@ -67,34 +67,52 @@ the argument. It is not retried, because a retry cannot mend it.
 
 ## Caller attribution
 
-Chaski tells `cy` which reaction and which event caused the call, so that
-Camayoc's own receipt can name the firing:
+Every call tells `cy` which reaction and event caused it, and which attempt it
+is, so that Camayoc's own receipt links back to Chaski's:
 
 ```bash
-cy brief --caller-reaction rikuy-release-pin --caller-event EVENT_ID rikuy-pin TAG
+cy brief --caller-reaction rikuy-release-pin --caller-event EVENT_ID \
+  --caller-attempt 3f2b8c1e-5d47-4a90-8e6b-0c9d1f2a3b4c rikuy-pin TAG
 ```
 
-Before every call, and before the event is claimed, Chaski reads
-`cy <interface> --help` and passes the pair only when both options are listed.
-The version number is not used: builds with and without the options can carry
-the same one, and `cy` can be replaced while Chaski runs.
+The attempt is a new UUIDv4 for every call. Chaski commits it to the call ledger
+before `cy` starts, so the receipt of a call whose result was never seen can
+still be looked up. These values are attribution only and authorise nothing.
 
-| what Chaski finds | what happens | `attribution` of the attempt |
-|---|---|---|
-| both options | the pair is passed | `passed` |
-| neither or only one | called as before, with a warning | `unsupported` |
-| a label or event id that Camayoc does not accept | called as before, with a warning | `invalid-id` |
-| no answer in time, or a failed check | not called and not claimed; the event stays pending | no attempt |
+No command runs without all three. Before every call, and before the event is
+claimed, Chaski reads `cy <interface> --help`:
+
+| what Chaski finds | what happens |
+|---|---|
+| all three options | the call is made |
+| one or more missing | not called and not claimed; a warning names them and the event stays pending |
+| no answer in time, or a failed check | the same |
+
+The version number is not used: builds with and without the options can carry
+the same one, and `cy` can be replaced while Chaski runs. Pending events run
+once a `cy` with all three options is installed.
+
+### Invalid event ids
 
 Camayoc accepts 1 to 256 characters: an ASCII letter or digit, then letters,
-digits or `._:/#@?&=+,~%-`. Running an event with an unacceptable id is
-provisional. Whether it should be refused instead is an open policy question.
+digits or `._:/#@?&=+,~%-`. An event with any other id is refused before
+anything else happens, even the check above. It settles, because a retry cannot
+mend it. The call ledger adds one row to `command_rejections` for each refusal,
+with a number, the reason `invalid-event-id`, the source reaction, the command
+and the time. An error with the same facts is logged.
+
+The ledger and the logs hold only the first 32 characters of such an id,
+escaped and in quotes. The emitter's outbox is the source queue and keeps the
+event as the adapter sent it.
+
+A reaction label must fit the same grammar. The rules refuse to load otherwise.
 
 ## Delivery
 
 The call ledger holds one receipt for each (reaction, event id, command). Its
 key is created once and does not change over retry, crash or overlap. Each call
-is a separate attempt under that receipt with its own start, end and result.
+is a separate attempt under that receipt with its own UUID, start, end and
+result. An attempt without a result is unknown and never counts as a success.
 
 | state | meaning | next delivery of the same event |
 |---|---|---|
@@ -107,8 +125,8 @@ is a separate attempt under that receipt with its own start, end and result.
 
 `idempotent: true` declares a command repeatable. Only such a command is called
 again by itself after an unknown outcome. Unknown covers a crash of Chaski or
-`cy`, a timeout, a receipt that `cy` could not write and, for a non-idempotent
-command, any exit code other than 0 and 2.
+`cy`, a timeout, a receipt that `cy` could not write and any exit code other
+than 0 and 2.
 
 After a crash the receipt stays `claimed` until the call's `timeout_s` and a
 short grace period have passed. The next delivery then marks it `unknown`. That
@@ -123,10 +141,13 @@ also uses exit 2 with the exact response `REFUSED: external command failed`
 when an external recipe fails a precondition. For an idempotent command this
 response stays pending because it can mean the pin has yet to land.
 
-This is Chaski's receipt. Camayoc writes its own for each `cy` call, so a
-repeated attempt can leave more than one there with the same reaction and event.
+This is the one logical receipt. Camayoc writes its own for each `cy` call, with
+its own id and result, and does not merge them. The `attempt_id` in
+`command_attempts` equals `callerAttempt` on the Camayoc receipt of that call.
 
-An existing ledger is upgraded when it is opened. Keep the file when rolling
+An existing ledger is upgraded when it is opened. Attempts from before that have
+no UUID. A row whose event id is now invalid is kept under a shortened id, and
+the raw id is overwritten in the file. Keep the file when rolling
 back: an older Chaski still skips the events settled in it, but it cannot record
 new ones, so those stay pending until the newer version returns.
 
