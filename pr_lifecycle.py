@@ -1763,18 +1763,28 @@ def _active(row):
     return row["status"] != "closed"
 
 
+# Every dependency type the tracker can write. `blocks` holds the dependent and
+# `parent-child` holds the parent. The others only link or group, at both ends.
+_DEP_TYPES = frozenset({"blocks", "parent-child", "related", "discovered-from", "in-haul"})
+
+
 def _open_relation(cfg, row):
     """Name the open child or blocker that keeps an item open, or None."""
     item = row["id"]
     deps, dependents = row["dependencies"], row["dependents"]
     if not isinstance(deps, list) or not isinstance(dependents, list) or _count(row["dependency_count"]) != len(deps):
         raise ValueError("incomplete dependencies")
+    kinds = {edge["dependency_type"] for edge in (*deps, *dependents)}
+    if not all(isinstance(kind, str) for kind in kinds):
+        raise ValueError("invalid dependency")
+    if kinds - _DEP_TYPES:  # It may block, so it settles nothing.
+        raise ValueError("unknown dependency type " + ", ".join(sorted(kinds - _DEP_TYPES)))
     for edges, blocking_type, relation in ((deps, "blocks", "blocker"), (dependents, "parent-child", "child")):
         seen = set()
         for edge in edges:
             kind = edge["dependency_type"]
             identity = (edge["id"], kind)
-            if kind not in ("blocks", "parent-child", "related", "discovered-from") or identity in seen:
+            if identity in seen:
                 raise ValueError("invalid dependency")
             seen.add(identity)
             if _active(edge) and kind == blocking_type:
