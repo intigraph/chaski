@@ -915,8 +915,8 @@ run. Deleting a cursor would discard coverage of the gap.
 
 One bad PR never stops the scan. When its detail cannot be read or verified, the
 tick logs `unresolved merge OWNER/REPO#NUMBER` with the reason, keeps the number
-under `unresolved` in the cursor file and goes on. Every tick tries up to three
-of them again per repository until they verify.
+under `unresolved` and the time under `first_seen` in the cursor file and goes
+on. Every tick tries up to three of them again per repository until they verify.
 
 A forge writes the merge time and the update time one after the other, so a merge
 up to 60 seconds later than the last update is normal. A larger difference
@@ -951,6 +951,8 @@ log line gives the reason:
 | Reason | What settles it |
 | --- | --- |
 | `the job has no publication record`, `... is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the publication folder does not exist` | a correct `publication_dir`. No record can be read until then |
+| `the branch does not name a job` | a person. The branch starts with `wt/eph-task-`, but the rest is not a valid job name |
 | `cannot compare the merged head with the published head ...` | the next readable comparison |
 | `the merged head does not contain the published head ...` | the branch was rewritten: a record of the new head, or a person |
 | `only the title names an item` | a person |
@@ -959,7 +961,9 @@ log line gives the reason:
 To settle one by hand, finish the item in the tracker and then remove the
 `*-<number>.json` delivery of that pull request from the inbox, and its
 `webhook-*.json` if the webhook command is in use. Merges from other branches
-without an item are ignored, as are held ones.
+without an item are ignored, as are held ones. A job branch is `wt/eph-task-...` or
+`wt/<word>-<6 hex>` with one of the known job words. Any other `wt/` branch without
+an item is ignored without a log line.
 
 The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
@@ -1030,11 +1034,20 @@ needs write access to that directory. Each tick replaces the file, with
 | Metric | Value |
 | --- | --- |
 | `chaski_merge_unresolved` | merged PRs that still need a pass, and scans that are not finished |
+| `chaski_merge_unresolved_new` | those merged over an hour ago and first seen in the last 24 hours, and scans over an hour behind |
 | `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged or the cursor moved, 0 when there are none |
 | `chaski_merge_last_pass_timestamp_seconds` | end of the last completed pass |
 
-`monitoring/chaski-alerts.yml` alerts when the oldest is over an hour old and
-when passes stop, since the file keeps its last values then.
+`monitoring/chaski-alerts.yml` alerts when `chaski_merge_unresolved_new` is not 0
+and when passes stop, since the file keeps its last values then. The total and
+the oldest age are for display. So an old merge that waits for a person does not
+keep the alert on and hide a new one. A scan that is behind counts as new for as
+long as it lasts, because it hides merges that nobody has seen.
+
+The scan writes the time it first saw a merge into the delivery as `first_seen`,
+and later passes keep it. A delivery without that field, from the webhook or an
+earlier version, uses the time its file was written. Install the program before
+this alert rule, because an earlier version does not write the new metric.
 
 ### Alert when runs keep failing
 

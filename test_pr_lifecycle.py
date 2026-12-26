@@ -2294,12 +2294,27 @@ def test_unverified_merge_is_kept_apart_and_delivered_later(tmp_path, monkeypatc
         fresh, behind = pl.observe_merges(cfg, now)
         state = json.loads(cursor.read_bytes())
         assert state["through"] == now.isoformat() and state["unresolved"] == {"12": at}
-        assert not fresh and behind == {"example/project#12": pl.timestamp(at).timestamp()}
+        first = NOW + dt.timedelta(minutes=1)
+        assert state["first_seen"] == {"12": first.isoformat()}
+        assert not fresh and behind == {"example/project#12": (pl.timestamp(at).timestamp(), first.timestamp())}
         assert not list(tmp_path.glob("*.json"))
         assert "unresolved merge example/project#12: ValueError: in" in capsys.readouterr().err
     answer = pr
     assert pl.observe_merges(cfg, now + dt.timedelta(minutes=1))[1] == {}
-    assert len(list(tmp_path.glob("*.json"))) == 1 and "unresolved" not in json.loads(cursor.read_bytes())
+    delivery, = tmp_path.glob("*.json")
+    assert json.loads(delivery.read_bytes())["first_seen"] == first.isoformat()
+    assert not {"unresolved", "first_seen"} & set(json.loads(cursor.read_bytes()))
+
+
+def test_a_cursor_without_first_seen_uses_the_merge_time(tmp_path, monkeypatch):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+    cursor, = tmp_path.glob("*.cursor")
+    at = NOW - dt.timedelta(days=3)
+    cursor.write_text(json.dumps(dict(json.loads(cursor.read_bytes()), unresolved={"12": at.isoformat()})))
+    monkeypatch.setattr(pl, "_merge_get", lambda cfg, path: {} if path.endswith("/12") else [])
+    _, behind = pl.observe_merges(cfg, NOW + dt.timedelta(minutes=1))
+    assert behind == {"example/project#12": (at.timestamp(), at.timestamp())}
 
 
 def test_forgejo_full_inventory_with_overlapping_and_repeated_pages():
@@ -2788,13 +2803,77 @@ def test_no_comparison_without_read_time(late_merge):
     assert not m.compares and metric(m.cfg, "unresolved") == 1
 
 
-@pytest.mark.parametrize("labels, branch", [([{"name": "hold"}], None), ([], "fix/something")])
+@pytest.mark.parametrize("labels, branch", [([{"name": "hold"}], None), ([], "fix/something"), ([], "wt/something")])
 def test_held_or_ordinary_merges_are_still_ignored(late_merge, labels, branch):
     m = late_merge
     m.merged["labels"] = labels
     m.merged["head"]["ref"] = branch or m.merged["head"]["ref"]
     assert m.tick() == 0
     assert metric(m.cfg, "unresolved") == 0 and not m.compares
+
+
+def test_a_wrong_publication_folder_or_branch_has_its_own_reason(late_merge, capsys):
+    m = late_merge
+    pl.observe_merges(m.cfg, dt.datetime.now(dt.timezone.utc))
+    for folder in ("absent", "absent/jobs"):
+        pl.drain_merges(replace(m.cfg, publication_dir=str(m.path.parent / folder)))
+        assert "UnmatchedMerge: the publication folder does not exist" in capsys.readouterr().err
+    delivery, = pl.Path(m.cfg.merge_inbox).glob("*.json")
+    event = json.loads(delivery.read_bytes())
+    event["pull_request"]["head"]["ref"] = "wt/eph-task-Not_A_Job"
+    delivery.write_text(json.dumps(event))
+    pl.drain_merges(m.cfg)
+    assert "UnmatchedMerge: the branch does not name a job" in capsys.readouterr().err
+    assert metric(m.cfg, "unresolved") == 1 and not m.tracker.calls
+
+
+@pytest.mark.parametrize("merged, seen, new", [
+    (0.9, 0.9, 0), (1.1, 1.1, 1), (23.9, 23.9, 1), (24.1, 24.1, 0),
+    (200, 0.1, 1),  # an old merge that the scan found only now
+    (200, 200, 0),
+])
+def test_only_new_unresolved_merges_count_as_new(merge_drain, merged, seen, new):
+    cfg, delivery, _ = merge_drain
+    now = dt.datetime.now(dt.timezone.utc)
+    ago = [(now - dt.timedelta(hours=h)) for h in (merged, seen)]
+    event = merged_event()
+    event["pull_request"].update(title="Fix", body="", merged_at=ago[0].isoformat())
+    event["pull_request"]["head"]["ref"] = "wt/eph-task-test-12"
+    for stored in (True, False):  # in the delivery, else the time of its file
+        if stored:
+            event["first_seen"] = ago[1].isoformat()
+        else:
+            del event["first_seen"]
+        delivery.write_text(json.dumps(event))
+        if not stored:
+            pl.os.utime(delivery, (ago[1].timestamp(),) * 2)
+        for _ in range(2):  # a pass does not make it new again
+            pl.drain_merges(cfg)
+            assert metric(cfg, "unresolved") == 1 and metric(cfg, "unresolved_new") == new
+            assert metric(cfg, "oldest_unresolved_age_seconds") == pytest.approx(merged * 3600, abs=60)
+
+
+def test_two_deliveries_of_a_merge_keep_the_earlier_first_seen(merge_drain):
+    cfg, delivery, _ = merge_drain
+    now = dt.datetime.now(dt.timezone.utc)
+    event = merged_event()
+    event["pull_request"].update(title="Fix", body="", merged_at=(now - dt.timedelta(days=3)).isoformat())
+    event["pull_request"]["head"]["ref"] = "wt/eph-task-test-12"
+    for name, hours in (("a", 1), ("b", 72), ("c", 1)):
+        event["first_seen"] = (now - dt.timedelta(hours=hours)).isoformat()
+        delivery.with_name(f"{name}.json").write_text(json.dumps(event))
+    pl.drain_merges(cfg)
+    assert metric(cfg, "unresolved") == 1 and metric(cfg, "unresolved_new") == 0
+
+
+def test_a_scan_that_stays_behind_never_becomes_known(merge_drain, monkeypatch):
+    cfg, _, _ = merge_drain
+    now = dt.datetime.now(dt.timezone.utc)
+    pl.observe_merges(cfg, now - dt.timedelta(days=3))
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: {})
+    fresh, behind = pl.observe_merges(cfg, now)
+    pl.drain_merges(cfg, fresh=fresh, behind=behind)
+    assert metric(cfg, "unresolved") == metric(cfg, "unresolved_new") == 1
 
 
 def test_job_branch_without_an_item_is_not_silent(merge_drain, monkeypatch, capsys):

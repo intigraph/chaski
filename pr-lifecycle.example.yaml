@@ -57,7 +57,7 @@ sd: [sd]
 # Forgejo with merge_inbox only: seconds until a run stops reading and leaves the
 # rest to the next one. Keep it below the timeout of the caller.
 # tick_budget_s: 75
-# Optional node_exporter textfile with the unresolved merges and the age of the oldest.
+# Optional node_exporter textfile with the unresolved merges, the new ones and the age of the oldest.
 # merge_metrics: /var/lib/node_exporter/textfile/chaski-merges.prom
 # Optional, off by default: route each PR by its signed st-code-change-v1
 # Shuttle transition (see docs/pr-lifecycle.md, "Code-change transitions").

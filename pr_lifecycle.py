@@ -339,7 +339,10 @@ def _read_publication(directory, name):
     parent = os.open(root, flags | os.O_DIRECTORY)
     try:
         for part in parts:
-            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            try:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            except FileNotFoundError:
+                raise UnmatchedMerge("the publication folder does not exist") from None
             os.close(parent)
             parent = child
         info = os.fstat(parent)
@@ -1893,8 +1896,10 @@ def observe_merges(cfg: Config, now: dt.datetime):
     `unresolved` names the merges that could not be verified. They do not hold the
     watermark, and every run tries a few of them again.
 
-    Returns the new deliveries, and since when each unresolved merge or unfinished
-    scan waits.
+    `first_seen` says when each of those failed first. Its delivery keeps that time.
+
+    Returns the new deliveries, and for each unresolved merge or unfinished scan
+    since when it waits and when it was first seen.
     """
     inbox = Path(cfg.merge_inbox)
     # Never publish into an inbox bound to a different forge or graph.
@@ -1904,7 +1909,7 @@ def observe_merges(cfg: Config, now: dt.datetime):
         source = [cfg.forge, cfg.provider.cursor_host(cfg), cfg.graph, repo]
         key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
         cursor = inbox / f".{key}.cursor"
-        unresolved, position, complete = {}, None, False
+        unresolved, first_seen, position, complete = {}, {}, None, False
         try:
             if not cursor.exists():
                 _publish_json(cursor, {"start": now.isoformat(), "through": now.isoformat()})
@@ -1917,6 +1922,8 @@ def observe_merges(cfg: Config, now: dt.datetime):
             since = max(start + dt.timedelta(microseconds=1), through - dt.timedelta(minutes=2))
             delivered = set(state.get("delivered", ()))
             unresolved = {str(int(n)): timestamp(at).isoformat() for n, at in state.get("unresolved", {}).items()}
+            # A cursor from an earlier version has only the time of the merge.
+            first_seen = {**unresolved, **state.get("first_seen", {})}
             again = [(int(n), None) for n in list(unresolved)[:MAX_FAILED_READS]]
             known = delivered | {int(n) for n in unresolved}
             listed = ((row["number"], row) for row in _merged_rows(cfg, repo, since, now, known))
@@ -1925,6 +1932,7 @@ def observe_merges(cfg: Config, now: dt.datetime):
                 try:
                     for number, event in _verified_merges(cfg, repo, rows, unresolved, now):
                         if event:
+                            event["first_seen"] = first_seen.get(str(number), now.isoformat())
                             deliveries.append((inbox / f"{key}-{number}.json", event))
                         delivered.add(number)
                 except (ScanPaused, ReadDeadline) as exc:
@@ -1940,15 +1948,18 @@ def observe_merges(cfg: Config, now: dt.datetime):
             if paused:
                 place.update(through=through.isoformat(), delivered=sorted(delivered))
                 print(f"pr-lifecycle: merge scan {repo} continues in the next run: {paused[0]}", file=sys.stderr)
+            first_seen = {n: first_seen.get(n, now.isoformat()) for n in unresolved}
             if unresolved:
-                place["unresolved"] = unresolved
+                place.update(unresolved=unresolved, first_seen=first_seen)
             _publish_json(cursor, place)
             complete = not paused
         except _MERGE_ERRORS as exc:
             print(f"pr-lifecycle: unresolved merge scan {repo}: {_failure(exc)}", file=sys.stderr)
         if not complete:
-            behind[f"merge scan {repo}"] = _merged_time(cursor, position)
-        behind.update({f"{repo}#{n}": _merged_time(cursor, at) for n, at in unresolved.items()})
+            # It hides merges that nobody has seen, so it is new for as long as it lasts.
+            behind[f"merge scan {repo}"] = _merged_time(cursor, position), now.timestamp()
+        behind.update({f"{repo}#{n}": (_merged_time(cursor, at), _merged_time(cursor, first_seen.get(n, at)))
+                       for n, at in unresolved.items()})
     return fresh, behind
 
 
@@ -2381,12 +2392,23 @@ def _drain_order(deliveries, fresh, last):
     return sorted(deliveries, key=lambda path: (path not in fresh, path.name <= last, path.name))
 
 
-def _publish_merge_metrics(cfg: Config, oldest_age, count, now):
+# An unresolved merge gets an hour to settle. It counts as new for a day after it was first
+# seen. After that it is known, and only the total shows it.
+MERGE_SETTLE_S, MERGE_NEW_S = 3600, 24 * 3600
+
+
+def _new_unresolved(waiting, now):
+    return sum(now - merged > MERGE_SETTLE_S and now - seen <= MERGE_NEW_S for merged, seen in waiting.values())
+
+
+def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now):
     graph = (cfg.graph or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
     lines = []
     for name, text, value in (
             ("chaski_merge_unresolved", "Merged pull requests and merge scans that still need a pass.", count),
+            ("chaski_merge_unresolved_new",
+             "Those over an hour old and first seen in the last 24 hours, and scans over an hour behind.", new),
             ("chaski_merge_oldest_unresolved_age_seconds",
              "Time since the oldest of them merged or advanced.", oldest_age),
             ("chaski_merge_last_pass_timestamp_seconds", "End of the last completed pass.", now)):
@@ -2405,6 +2427,10 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write.
 
     `behind` holds what the scan could not deliver. It is unresolved as well."""
+    def wait(name, merged, seen):
+        # The scan and the webhook can both hold the same merge.
+        waiting[name] = tuple(map(min, waiting.get(name, (merged, seen)), (merged, seen)))
+
     inbox = Path(cfg.merge_inbox)
     fresh = fresh or {}
     deliveries = list(inbox.glob("*.json"))
@@ -2422,10 +2448,11 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
         cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
     waiting, postponed = dict(behind or {}), 0
     for path in _drain_order(deliveries, fresh, last):
-        name, merged_at = path.name, None
+        name, merged_at, first_seen = path.name, None, None
         try:
             payload = path.read_bytes()
             event = json.loads(payload)
+            first_seen = event.get("first_seen")
             if merge_references(cfg, event) is not None:
                 pr = event["pull_request"]
                 repo, number = event["repository"]["full_name"], pr["number"]
@@ -2445,26 +2472,26 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
                         cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
                         targets, merged=(repo, number), observed=merged_at if is_new else None)
                 if not complete:
-                    waiting[name] = _merged_time(path, merged_at)
+                    wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
                     continue
             path.unlink()
         except _MERGE_ERRORS as exc:
-            waiting[name] = _merged_time(path, merged_at)
+            wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
             print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
     now = time.time()
-    oldest = max(0, now - min(waiting.values(), default=now))
+    oldest = max(0, now - min((merged for merged, _ in waiting.values()), default=now))
     if waiting:
         print(f"pr-lifecycle: {len(waiting)} unresolved merges, oldest {oldest:.0f}s, "
               f"{postponed} deliveries left for the next pass", file=sys.stderr)
     if cfg.merge_metrics:
         try:
-            _publish_merge_metrics(cfg, oldest, len(waiting), now)
+            _publish_merge_metrics(cfg, oldest, len(waiting), _new_unresolved(waiting, now), now)
         except OSError as exc:
             print(f"pr-lifecycle: merge metrics unavailable: {_failure(exc)}", file=sys.stderr)
 
 
 def _merged_time(path: Path, merged_at):
-    """When the merge happened, else when its delivery arrived."""
+    """The given time, else when the delivery arrived."""
     try:
         return timestamp(merged_at).timestamp()
     except (ValueError, TypeError, AttributeError):
