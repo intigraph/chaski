@@ -118,6 +118,17 @@ The existing idempotent receiver and global write budget still govern delivery.
 `changes_pending`, `deadlines`, `next_due_timestamp_seconds` expose feed and queue
 health. The existing event lag/error signals also include the change feed. Idle
 adapters make no queries until a matching change, deadline or reconciliation.
+
+The change lag is the newest observed Quipu watermark minus the durable cursor. A
+stream that delivers no page observes no watermark, so Chaski then reads the head
+once a minute, failed reads included, as one request from the global budget when
+that is enabled. A scrape never reads Quipu. When the last observation is older
+than five minutes (three poll intervals, if longer, when polling), the lag is
+UNKNOWN: `chaski_changes_lag_known` is 0, `chaski_changes_lag_transactions` is
+absent, and `chaski_events_lag` is -1 unless events alone are behind.
+`chaski_changes_head_unknown_total` counts head samples without a usable watermark.
+Alert on `chaski_changes_lag_known == 0` as well as on the lag.
+
 Catch-up is bounded to ten pages of 100 transactions per poll; sustained overload
 is visible as lag rather than silently dropping work. Latency includes queueing
 and adapter runtime; a large dependency fan-out can take multiple ticks.
