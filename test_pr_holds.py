@@ -117,6 +117,7 @@ def test_bounded_reads_and_exact_target(monkeypatch, forge):
             return []
         return [{"type": "label", "event": "labeled", "label": {"name": "hold"}, "id": 1, "created_at": LABEL}]
 
+    monkeypatch.setenv(CFG.forgejo_token_env, "fixture")
     monkeypatch.setattr(pl, "_github_merge_get", get)
     monkeypatch.setattr(pl, "_forgejo_get", get)
     cfg = replace(CFG, forge=forge)
