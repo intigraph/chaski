@@ -127,6 +127,7 @@ class Config:
     skip_authors: frozenset[str] = frozenset()
     skip_branch_prefixes: tuple[str, ...] = ("release-please--",)
     hold_labels: frozenset[str] = frozenset({"hold"})
+    no_touch_labels: frozenset[str] = frozenset()
     keep_open_labels: frozenset[str] = frozenset()  # on the item, not on the PR
     max_prs_per_repo: int = 30
     gh: tuple[str, ...] = ("gh",)
@@ -295,6 +296,7 @@ def load_config(path: Path | str) -> Config:
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
                   hold_labels=frozenset(strings("hold_labels", ("hold",))),
+                  no_touch_labels=frozenset(strings("no_touch_labels")),
                   keep_open_labels=frozenset(strings("keep_open_labels")),
                   stale_drafts=drafts, draft_jobs=snapshot, max_per_tick=tick, max_per_hour=hour,
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
@@ -339,6 +341,8 @@ _TOO_LONG = "text too long"
 def _references(cfg, branch, body):
     refs = "\n".join((branch, body[:_BODY_LIMIT]))
     items = tuple(dict.fromkeys(cfg.item_re.findall(refs)))
+    if not items and not _JOB_BRANCH.fullmatch(branch):
+        return None
     if len(body) >= _BODY_LIMIT:
         return items, _TOO_LONG
     return items, _TOO_MANY if len(items) > _MAX_TARGETS else None
@@ -1559,6 +1563,7 @@ def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> 
     labels = _rest_labels(p)
     normalized = {"forge": cfg.forge, "repo": repo, "number": number, "head": head,
                   "head_ref_oid": head, "head_ref": p["head"]["ref"],
+                  "cross_repository": (p["head"].get("repo") or {}).get("full_name") != repo,
                   "draft": p.get("draft", False), "title": p.get("title") or "",
                   "body": p.get("body") or "", "author": p["user"]["login"],
                   "author_is_bot": p["user"].get("type") == "bot",
@@ -2017,7 +2022,7 @@ POST_MERGE = re.compile(
 def merge_references(cfg: Config, event: dict):
     """Return the items a merge names in its branch and body, or None if it owes no work.
 
-    Empty means a job branch without references or a body at the cutoff.
+    Empty means a job branch without references.
     This makes no external read.
     """
     result = _merge_references(cfg, event)
@@ -2044,8 +2049,7 @@ def _merge_references(cfg, event):
     if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
         return None
-    items, reason = _references(cfg, branch, pr.get("body") or "")
-    return (items, reason) if items or reason or _JOB_BRANCH.fullmatch(branch) else None
+    return _references(cfg, branch, pr.get("body") or "")
 
 
 _RECORD_LIMIT = 20
@@ -2377,9 +2381,6 @@ def _open_reason(cfg: Config, row):
         return "it is an epic"
     if row["status"] not in ("open", "in_progress", "in_review"):
         return f"its status is {row['status']}"
-    if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
-            or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
-        raise ValueError("invalid target labels")
     kept = sorted(cfg.keep_open_labels.intersection(row["labels"]))
     if kept:
         return f"it has the label {kept[0]}"
@@ -2404,11 +2405,23 @@ def _open_reason(cfg: Config, row):
     return _open_relation(cfg, row)
 
 
+_NO_TOUCH = object()
+
+
 def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
-    """The one write this merge owes the item. None means it is already closed."""
+    """Return a tracker command, None for closed items, or _NO_TOUCH for protected items."""
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row):
         return None
+    if not isinstance(row["issue_type"], str) or not row["issue_type"].strip():
+        raise ValueError("invalid target type")  # it could be an ask
+    if row["issue_type"] == "ask":
+        return _NO_TOUCH
+    if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
+            or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
+        raise ValueError("invalid target labels")
+    if cfg.no_touch_labels.intersection(row["labels"]):
+        return _NO_TOUCH
     why = _open_reason(cfg, row)
     if why:
         return ("comments", "add", item, f"{evidence}. Left open because {why}.")
@@ -2507,6 +2520,10 @@ def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, ob
         return
     # Reads reserve nothing, so any failure up to here is simply retried.
     action = merge_action(cfg, item, evidence, merged)
+    if action is _NO_TOUCH:
+        # No tracker write can be in flight, so record completion directly.
+        _reserve_receipt(done, item, evidence)
+        return _NO_TOUCH
     _reserve_receipt(pending, item, evidence)
     ran = action and not done.exists()
     if ran:
@@ -2527,18 +2544,22 @@ def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, ob
 
 
 def apply_merge(cfg: Config, receipts: Path, event: str, targets, *, merged: tuple[str, int], observed=None):
-    """Handle each item for itself. True when no item needs another pass."""
+    """Handle each item for itself. Return completion and the number of newly protected targets."""
     complete = True
+    protected = 0
     for target in targets:
         name = f"{merged[0]}#{merged[1]} {target[0]}"
         try:
-            _apply_target(cfg, receipts, event, target, merged=merged, observed=observed)
+            result = _apply_target(cfg, receipts, event, target, merged=merged, observed=observed)
+            if result is _NO_TOUCH:
+                protected += 1
+                print(f"pr-lifecycle: left protected merge target untouched: {name}", file=sys.stderr)
         except TrackerNotFound as exc:
             print(f"pr-lifecycle: skipped merge reference {name}: {exc}", file=sys.stderr)
         except _MERGE_ERRORS as exc:
             complete = False
             print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
-    return complete
+    return complete, protected
 
 
 def _drain_order(deliveries, fresh, last):
@@ -2578,9 +2599,8 @@ def _send_once(path, record, send):
 
 
 def _notify_lead(cfg, repo, number, count, key):
-    origin = (cfg.forgejo_url or "").rstrip("/") if cfg.forge == "forgejo" else "https://github.com"
-    segment = "pulls" if cfg.forge == "forgejo" else "pull"
-    line = (f"{repo}#{number} {origin}/{repo}/{segment}/{number} names {count} items, "
+    link = cfg.provider.pull_url(cfg, repo, number)
+    line = (f"{repo}#{number} {link} names {count} items, "
             "close the finished items by hand")
     lead = cfg.lane_leads.get(cfg.repo_lanes.get(repo))
     if not lead:
@@ -2591,21 +2611,22 @@ def _notify_lead(cfg, repo, number, count, key):
     return "sent"
 
 
-def _post_warning(cfg, repo, number, message, timeout):
-    path = f"repos/{repo}/issues/{number}/comments"
-    if cfg.forge == "github":
-        subprocess.run([*cfg.gh, "api", "--hostname", "github.com", "--method", "POST", path,
-                        "-f", f"body={message}"], capture_output=True, check=True, timeout=timeout)
-    else:
-        headers = {"Authorization": f"token {os.environ[cfg.forgejo_token_env]}", "Content-Type": "application/json"}
-        req = urllib.request.Request(cfg.forgejo_url.rstrip("/") + "/api/v1/" + path,
-                                     data=json.dumps({"body": message}).encode(), headers=headers)
+def _github_comment(cfg, path, message, timeout):
+    subprocess.run([*cfg.gh, "api", "--hostname", "github.com", "--method", "POST", path,
+                    "-f", f"body={message}"], capture_output=True, check=True, timeout=timeout)
+    return "sent"
 
-        def post():
-            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout):
-                pass
 
-        _within(timeout, post)
+def _forgejo_comment(cfg, path, message, timeout):
+    headers = {"Authorization": f"token {os.environ[cfg.forgejo_token_env]}", "Content-Type": "application/json"}
+    req = urllib.request.Request(cfg.forgejo_url.rstrip("/") + "/api/v1/" + path,
+                                 data=json.dumps({"body": message}).encode(), headers=headers)
+
+    def post():
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout):
+            pass
+
+    _within(timeout, post)
     return "sent"
 
 
@@ -2616,9 +2637,13 @@ def warn_open(cfg, prs):
     for pr in prs:
         try:
             repo, number = pr["repo"], pr["number"]
-            if repo not in cfg.repos or type(number) is not int or number <= 0 or skipped(cfg, pr):
+            if (repo not in cfg.repos or type(number) is not int or number <= 0
+                    or skipped(cfg, pr) or held(cfg, pr) or pr.get("cross_repository")):
                 continue
-            items, reason = _references(cfg, pr["head_ref"], pr.get("body") or "")
+            references = _references(cfg, pr["head_ref"], pr.get("body") or "")
+            if references is None:
+                continue
+            items, reason = references
             if not reason:
                 continue
             key = event_id(repo, number, "", f"{cfg.forge}:warning")
@@ -2630,16 +2655,18 @@ def warn_open(cfg, prs):
                        f"At most {_MAX_TARGETS} are allowed. The description must be under {_BODY_LIMIT:,} characters. "
                        "Otherwise nothing will be closed automatically. Keep only the items this change finishes.")
             record = dict(repo=repo, number=number, reason=reason, count=len(items), time=time.time())
-            _send_once(path, record, lambda: _post_warning(cfg, repo, number, message, timeout))
+            _send_once(path, record, lambda: cfg.provider.post_comment(
+                cfg, repo, number, message, timeout, _github_comment, _forgejo_comment))
         except _MERGE_ERRORS as exc:
             print(f"pr-lifecycle: warning unavailable ({type(exc).__name__})", file=sys.stderr)
 
 
-def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now):
+def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now, protected):
     graph = (cfg.graph or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
     lines = []
     for name, text, value in (
+            ("chaski_merge_protected", "Items left untouched by merge policy in the last pass.", protected),
             ("chaski_merge_unresolved", "Merged pull requests and merge scans that still need a pass.", count),
             ("chaski_merge_unresolved_new",
              "Those over an hour old and first seen in the last 24 hours, and scans over an hour behind.", new),
@@ -2698,7 +2725,7 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
     # Failed reads repeat every pass. Leave time for the open pull requests.
     if cfg.read_deadline is None:
         cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
-    waiting, postponed = dict(behind or {}), 0
+    waiting, postponed, protected = dict(behind or {}), 0, 0
     for path in _drain_order(deliveries, fresh, last):
         name, merged_at, first_seen = path.name, None, None
         try:
@@ -2734,9 +2761,10 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
                         if event.get("record_search") != searched:
                             _keep_search(path, event)
                     is_new = fresh.get(path) == hashlib.sha256(payload).digest()
-                    complete = apply_merge(
+                    complete, skipped = apply_merge(
                         cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
                         targets, merged=(repo, number), observed=merged_at if is_new else None)
+                    protected += skipped
                 if not complete:
                     wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
                     continue
@@ -2751,7 +2779,7 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
               f"{postponed} deliveries left for the next pass", file=sys.stderr)
     if cfg.merge_metrics:
         try:
-            _publish_merge_metrics(cfg, oldest, len(waiting), _new_unresolved(waiting, now), now)
+            _publish_merge_metrics(cfg, oldest, len(waiting), _new_unresolved(waiting, now), now, protected)
         except OSError as exc:
             print(f"pr-lifecycle: merge metrics unavailable: {_failure(exc)}", file=sys.stderr)
 

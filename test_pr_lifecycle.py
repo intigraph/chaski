@@ -2699,6 +2699,49 @@ def metric(cfg, name):
     return float(row.split()[-1])
 
 
+@pytest.mark.parametrize("changes", [
+    dict(issue_type="ask", labels_complete=False),
+    dict(labels=["private"]),
+    dict(labels=["private"], status="blocked"),
+    dict(labels=["private"], issue_type="epic"),
+])
+def test_merge_leaves_protected_items_untouched(merge_drain, tmp_path, monkeypatch, capsys, changes):
+    cfg, delivery, _ = merge_drain
+    loaded = pl.load_config(_write(tmp_path, "repos: [example/project]\nno_touch_labels: [private]\n"))
+    assert not cfg.no_touch_labels
+    if changes.get("labels"):
+        cfg = replace(cfg, no_touch_labels=loaded.no_touch_labels, keep_open_labels=loaded.no_touch_labels)
+    tracker = Tracker(merge_row("demo-aa", **changes), merge_row("demo-bb"))
+    monkeypatch.setattr(pl, "tracker", tracker)
+    event = merged_event()
+    event["pull_request"].update(title="Update", body="demo-bb")
+    event["pull_request"]["head"]["ref"] = "fix/demo-aa"
+    for expected in (1, 0):
+        delivery.write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        assert not delivery.exists()
+        assert tracker.writes == [("close", "demo-bb")]
+        assert tracker.calls.count(("show", "demo-aa")) == 1
+        assert metric(cfg, "protected") == expected
+        assert metric(cfg, "unresolved") == 0
+        assert capsys.readouterr().err.count("left protected merge target untouched") == expected
+
+
+@pytest.mark.parametrize("kind", [None, "", " ", 7])
+def test_merge_never_writes_to_an_item_without_a_readable_type(merge_drain, capsys, kind):
+    # It could be a question that waits for a person. A blocked one would get a comment.
+    cfg, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa", issue_type=kind, status="blocked"))
+    target, = drain(tracker, passes=2)
+    assert not tracker.writes and delivery.exists()
+    assert metric(cfg, "unresolved") == 1 and "invalid target type" in capsys.readouterr().err
+    assert not list((delivery.parent / "receipts").glob(target[1] + "*"))
+    tracker.rows["demo-aa"].update(issue_type="ask", status="open")
+    drain(tracker)
+    assert not tracker.writes and not delivery.exists() and metric(cfg, "protected") == 1
+
+
+
 @pytest.fixture(params=["sidecar", "legacy"])
 def late_merge(sidecar, monkeypatch, tmp_path, request):
     """A job branch merged at H2 after its job published H1, seen by the tick's own scan."""
