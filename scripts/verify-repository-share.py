@@ -77,6 +77,9 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run, clock
     for number in range(attempts):
         with tempfile.TemporaryDirectory(prefix="repository-pendant-readback-") as temp:
             folder = Path(temp)
+            remaining = deadline - clock()
+            if remaining <= 0:
+                break
             try:
                 result = run(
                     [
@@ -92,7 +95,7 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run, clock
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=READ_SECONDS,
+                    timeout=min(READ_SECONDS, remaining),
                 )
                 last_read = "exit=" + str(result.returncode)
                 if result.returncode != 0:
@@ -112,6 +115,9 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run, clock
             if missing:
                 last_read += "; missing " + ", ".join(missing)
             elif result is not None and result.returncode == 0:
+                if clock() > deadline:
+                    last_read = "download completed after deadline"
+                    break
                 return verify(folder, tag, revision)
         # Pause only when a full read still fits before the deadline.
         if number + 1 == attempts or deadline - clock() < PAUSE_SECONDS + READ_SECONDS:

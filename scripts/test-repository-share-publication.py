@@ -192,12 +192,12 @@ class Publication(unittest.TestCase):
         self.prepare()
         return [self.archive.name, self.archive.name + ".sha256", self.archive.name + ".provenance.json"]
 
-    def readback(self, read, attempts=80, seconds=1):
+    def readback(self, read, attempts=80, seconds=1, oversleep=0):
         """Run wait() on a fake clock; read(n) gives (delivered assets, exit code or exception)."""
         self.now, self.reads = 0, []
 
         def advance(amount):
-            self.now += amount
+            self.now += amount + oversleep
 
         def run(args, **kwargs):
             folder = Path(args[args.index("--dir") + 1])
@@ -206,7 +206,7 @@ class Publication(unittest.TestCase):
             self.assertEqual(kwargs["timeout"], 45)
             names, outcome = read(len(self.reads))
             self.reads.append(folder)
-            advance(seconds)
+            self.now += seconds
             for name in names:
                 shutil.copyfile(self.root / name, folder / name)
             if isinstance(outcome, Exception):
@@ -287,6 +287,26 @@ class Publication(unittest.TestCase):
                 self.readback(lambda n: (names if n else names[:1], 0))
             self.assertEqual(len(self.reads), 2)
             (self.root / name).write_bytes(original)
+
+    def test_no_read_after_pause_exceeds_deadline(self):
+        names = self.assets()
+        with self.assertRaisesRegex(ValueError, "bounded"):
+            self.readback(lambda n: (names if n else [], 0), oversleep=verifier.WAIT_SECONDS)
+        self.assertEqual(len(self.reads), 1)
+
+    def test_complete_read_after_deadline_is_refused(self):
+        names = self.assets()
+
+        def read(n):
+            if not n:
+                self.now = verifier.WAIT_SECONDS - verifier.PAUSE_SECONDS - verifier.READ_SECONDS
+                return [], 0
+            self.now += verifier.READ_SECONDS + 1
+            return names, 0
+
+        with self.assertRaisesRegex(ValueError, "bounded"):
+            self.readback(read, seconds=0)
+        self.assertEqual(len(self.reads), 2)
 
     def test_whole_wait_fits_inside_the_release_job(self):
         workflow = (ROOT.parent / ".github/workflows/release.yml").read_text()
