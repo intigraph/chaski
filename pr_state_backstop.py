@@ -670,7 +670,7 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
                 cfg = replace(cfg, read_deadline=deadline, timeout_s=min(20, cfg.timeout_s))
                 if live and clock() >= live.expires_at:
                     live = None
-                extra = pr_holds.project(cfg, settings, pr, row, now, reread is not None, live, repairs)
+                extra = pr_holds.project(cfg, settings, pr, row, now, reread is not None, live, repairs, clock)
             print("\t".join([repo, str(row["pr"]), row["class"], row["action"], row["item"] or "-",
                              row["held_by"] or "-", dispatch, *extra]), file=out)
         counts: dict[str, int] = {}

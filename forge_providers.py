@@ -81,7 +81,10 @@ class GitHub:
     def hold_workflow(self, cfg, pr, read_files):
         return pr.get("workflow_change")
 
-    def check_job(self, context):
+    def hold_merge_state(self, current):
+        return current.get("mergeable_state")
+
+    def check_job(self, context, gates):
         return context
 
     def census(self, cfg, github, forgejo):
@@ -165,7 +168,16 @@ class Forgejo:
     def hold_workflow(self, cfg, pr, read_files):
         return read_files(cfg, pr)
 
-    def check_job(self, context):
+    def hold_merge_state(self, current):
+        return None
+
+    def check_job(self, context, gates):
+        if context.count(" / ") > 1:
+            # Either the workflow or the job can contain the separator.
+            name = re.sub(r" \([a-zA-Z0-9_]+\)$", "", context)
+            if context not in gates and any(name.endswith(" / " + gate) for gate in gates):
+                return None
+            return context
         match = re.fullmatch(r".+? / (.+) \([a-zA-Z0-9_]+\)", context)
         return match[1] if match else context
 

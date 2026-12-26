@@ -856,7 +856,10 @@ all uncommented holds as legacy. The freeze and private repository lists use `ow
 and `forgejo:owner/name` for Forgejo. Only PRs carrying the `hold` label
 exclude checks named in `hold_gates` (defaults shown above). Names match
 exactly. For a Forgejo context like `workflow / hold-gate (pull_request)`,
-the reader compares the job name `hold-gate`.
+the reader compares the job name `hold-gate`. With multiple ` / ` separators,
+only the complete context (including the event suffix) can match. If the
+context ends in a configured gate name before the event suffix, the reader
+reports `hold check name ambiguous` unless the complete context is configured.
 
 After applying the `hold` label, a trusted author can put this on the
 **first line** of a PR comment.

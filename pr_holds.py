@@ -162,7 +162,7 @@ def workflow_files(cfg, pr):
     return False
 
 
-def project(cfg, settings, pr, row, now, online, live, repairs):
+def project(cfg, settings, pr, row, now, online, live, repairs, clock):
     """Return TSV cells only. No recommendation is ever an admission."""
     hold = Hold()
     repo = repository_key(pr["repo"], cfg.forge)
@@ -205,8 +205,15 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
             return result("notify", "draft without a valid hold comment")
         checks = pr["checks"]
         required = [c for c in checks if c.get("required")] or checks
-        pool = [c for c in required if "hold" not in labels
-                or cfg.provider.check_job(c["name"]) not in settings.hold_gates]
+        pool = []
+        for check in required:
+            if "hold" in labels:
+                job = cfg.provider.check_job(check["name"], settings.hold_gates)
+                if job is None:
+                    return unknown("hold check name ambiguous")
+                if job in settings.hold_gates:
+                    continue
+            pool.append(check)
         state = pl.check_state({**pr, "checks": pool})
         conflict = pr.get("mergeable") in (False, "CONFLICTING") or pr.get("merge_state") == "DIRTY"
         if not conflict and pr.get("mergeable") not in (True, "MERGEABLE"):
@@ -222,7 +229,11 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
             if repairs[repo] >= 3:
                 return result("nothing", "daily repair cap")
             if online and held:
-                confirm(cfg, pr)
+                current = confirm(cfg, pr)
+                if conflict and current.get("mergeable") is not False:
+                    return unknown("mergeability unknown")
+            if not live.observed_at <= clock() < live.expires_at:
+                return unknown("jobs unknown")
             repairs[repo] += 1
             return result("repair", "conflict" if conflict else "required check failed")
         if not held:
@@ -240,7 +251,14 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
         if state != "green" or pr.get("merge_state") == "BEHIND":
             return result("notify", "checks pending or behind")
         if online:
-            confirm(cfg, pr)
+            current = confirm(cfg, pr)
+            merge_state = cfg.provider.hold_merge_state(current)
+            if current.get("mergeable") is False or merge_state == "dirty":
+                return result("notify", "conflict")
+            if current.get("mergeable") is not True:
+                return unknown("mergeability unknown")
+            if merge_state == "behind":
+                return result("notify", "checks pending or behind")
         return result("lift", "end reached and approved" + (", also mark ready" if draft else ""))
     except pl.ReadDeadline:
         return unknown("read budget exhausted")

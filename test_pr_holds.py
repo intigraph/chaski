@@ -32,11 +32,11 @@ def pull(**changes):
     return {**base, **changes}
 
 
-def report(*pulls, cfg=CFG, jobs=None, ledger=None, execute=False, network=False, **settings):
+def report(*pulls, cfg=CFG, jobs=None, ledger=None, execute=False, network=False, clock=None, **settings):
     args = argparse.Namespace(backlog=True, execute=execute, jobs=jobs, ledger=ledger)
     out = io.StringIO()
     options = bs.Settings(hold_end="list", hold_start=START, **settings)
-    bs.run(options, [(cfg, p) for p in pulls], args, NOW, out, reread=pl.reread if network else None)
+    bs.run(options, [(cfg, p) for p in pulls], args, NOW, out, clock=clock, reread=pl.reread if network else None)
     return list(csv.DictReader(io.StringIO(out.getvalue()), delimiter="\t"))
 
 
@@ -112,7 +112,7 @@ def test_bounded_reads_and_exact_target(monkeypatch, forge, count):
         assert cfg.timeout_s <= 20 and cfg.read_deadline
         if path.endswith("/pulls/7"):
             return {"number": 7, "head": {"sha": H1}, "state": "open", "draft": False,
-                    "updated_at": AT, "labels": [{"name": "hold"}]}
+                    "updated_at": AT, "labels": [{"name": "hold"}], "mergeable": True}
         if "/pulls/" in path:
             assert path.endswith("/pulls/12")
             return {"number": 12, "base": {"repo": {"full_name": REPO}}, "merged": True}
@@ -225,3 +225,72 @@ def test_draft_replay_and_gates(tmp_path, forge, context):
             assert action(dict(draft, comments=comments, checks=suite, hold_since=LABEL)) == "notify"
     assert action(draft, hold_gates=["custom"]) == "repair"
     assert action(dict(draft, checks=GREEN + [failed("custom")]), hold_gates=["custom"]) == "lift"
+
+
+@pytest.mark.parametrize("fresh, reason", [
+    ({"mergeable": True}, "end reached and approved"),
+    ({"mergeable": False}, "conflict"),
+    ({"mergeable": None}, "mergeability unknown"),
+    ({}, "mergeability unknown"),
+    ({"mergeable": 1}, "mergeability unknown"),
+    ({"mergeable": True, "mergeable_state": "dirty"}, "conflict"),
+    ({"mergeable": True, "mergeable_state": "behind"}, "checks pending or behind"),
+])
+def test_final_mergeability(monkeypatch, fresh, reason):
+    mock_confirmation(monkeypatch, lambda: fresh)
+    row = report(pull(), network=True)[0]
+    assert row["would_reason"] == reason
+    assert row["would"] == ("lift" if fresh == {"mergeable": True} else "notify")
+
+
+def mock_confirmation(monkeypatch, fresh):
+    def get(cfg, path):
+        if "/pulls/" in path:
+            return {"number": int(path.split("/")[-1]), "head": {"sha": H1}, "state": "open", "draft": False,
+                    "updated_at": AT, "labels": [{"name": "hold"}], **fresh()}
+        return [{"event": "labeled", "created_at": LABEL, "label": {"name": "hold"}}]
+
+    monkeypatch.setattr(pl, "_github_merge_get", get)
+
+
+def test_conflict_resolved_before_repair(monkeypatch, tmp_path):
+    jobs = tmp_path / "jobs"
+    jobs.write_text(snapshot())
+    answers = iter([True, False, False, False])
+    mock_confirmation(monkeypatch, lambda: {"mergeable": next(answers)})
+    rows = report(*(pull(number=n, mergeable=False) for n in range(1, 5)), network=True, jobs=jobs)
+    assert rows[0]["hold_state"] == "unknown"
+    assert [r["would"] for r in rows] == ["notify", "repair", "repair", "repair"]
+
+
+@pytest.mark.parametrize("seconds", [239, 240])
+def test_jobs_expire_during_confirmation(monkeypatch, tmp_path, seconds):
+    jobs = tmp_path / "jobs"
+    jobs.write_text(snapshot())
+    now = NOW
+
+    def fresh():
+        nonlocal now
+        now += dt.timedelta(seconds=seconds)
+        return {"mergeable": True}
+
+    mock_confirmation(monkeypatch, fresh)
+    row = report(pull(checks=RED), network=True, jobs=jobs, clock=lambda: now)[0]
+    if seconds == 240:
+        assert (row["hold_state"], row["would"], row["would_reason"]) == ("unknown", "notify", "jobs unknown")
+    else:
+        assert row["would"] == "repair"
+
+
+def test_ambiguous_gate_context(tmp_path):
+    jobs = tmp_path / "jobs"
+    jobs.write_text(snapshot())
+    cfg = replace(CFG, forge="forgejo")
+    context = "Build / Linux / hold-gate (pull_request)"
+    p = pull(forge=cfg.forge, checks=GREEN + [dict(RED[0], name=context)])
+    rows = report(p, *(dict(p, number=n, labels=[]) for n in range(8, 11)), cfg=cfg, jobs=jobs)
+    assert (rows[0]["hold_state"], rows[0]["would_reason"]) == ("unknown", "hold check name ambiguous")
+    assert [r["would"] for r in rows] == ["notify", "repair", "repair", "repair"]
+    assert report(p, cfg=cfg, jobs=jobs, hold_gates=[context])[0]["would"] == "lift"
+    assert report(p, cfg=cfg, jobs=jobs, hold_gates=["Linux / hold-gate"])[0]["would"] == "notify"
+    assert report(p, cfg=cfg, jobs=jobs, hold_gates=["other"])[0]["would"] == "repair"
