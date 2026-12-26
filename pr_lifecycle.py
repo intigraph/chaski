@@ -2337,11 +2337,12 @@ def _drain_order(deliveries, fresh, last):
     return sorted(deliveries, key=lambda path: (path not in fresh, path.name <= last, path.name))
 
 
-def _publish_merge_metrics(cfg: Config, oldest_age, count, now):
+def _publish_merge_metrics(cfg: Config, oldest_age, count, now, protected):
     graph = (cfg.graph or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
     lines = []
     for name, text, value in (
+            ("chaski_merge_protected", "Items left untouched by merge policy in the last pass.", protected),
             ("chaski_merge_unresolved", "Merged pull requests and merge scans that still need a pass.", count),
             ("chaski_merge_oldest_unresolved_age_seconds",
              "Time since the oldest of them merged or advanced.", oldest_age),
@@ -2376,7 +2377,7 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
     # Failed reads repeat every pass. Leave time for the open pull requests.
     if cfg.read_deadline is None:
         cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
-    waiting, postponed = dict(behind or {}), 0
+    waiting, postponed, protected = dict(behind or {}), 0, 0
     for path in _drain_order(deliveries, fresh, last):
         name, merged_at = path.name, None
         try:
@@ -2397,9 +2398,10 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
                     if path not in fresh:
                         position.write_text(path.name)
                     is_new = fresh.get(path) == hashlib.sha256(payload).digest()
-                    complete = apply_merge(
+                    complete, skipped = apply_merge(
                         cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
                         targets, merged=(repo, number), observed=merged_at if is_new else None)
+                    protected += skipped
                 if not complete:
                     waiting[name] = _merged_time(path, merged_at)
                     continue
@@ -2414,7 +2416,7 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
               f"{postponed} deliveries left for the next pass", file=sys.stderr)
     if cfg.merge_metrics:
         try:
-            _publish_merge_metrics(cfg, oldest, len(waiting), now)
+            _publish_merge_metrics(cfg, oldest, len(waiting), now, protected)
         except OSError as exc:
             print(f"pr-lifecycle: merge metrics unavailable: {_failure(exc)}", file=sys.stderr)
 

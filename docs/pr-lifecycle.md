@@ -1006,6 +1006,7 @@ needs write access to that directory. Each tick replaces the file, with
 
 | Metric | Value |
 | --- | --- |
+| `chaski_merge_protected` | newly handled merge targets left untouched by policy in the last pass |
 | `chaski_merge_unresolved` | merged PRs that still need a pass, and scans that are not finished |
 | `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged or the cursor moved, 0 when there are none |
 | `chaski_merge_last_pass_timestamp_seconds` | end of the last completed pass |
