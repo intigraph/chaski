@@ -369,11 +369,38 @@ def _read_publication(directory, name):
 
 
 class UnmatchedMerge(RuntimeError):
-    """A job branch merged, but nothing names its items yet. Every pass looks again."""
+    """A job branch merged, but nothing names its items yet. Later passes look again."""
 
 
 class NoRecord(UnmatchedMerge):
     """This host has no record of the job. Another host may have run it."""
+
+
+_NO_MATCH = "the publication record is not final or does not agree with this pull request"
+
+
+def _check_record(cfg, row, repo, number, branch):
+    """Return the items, head and publisher of a final binding-v1 record of this PR.
+
+    The one check for a record, whether it stands in a file or on the board."""
+    mismatch = UnmatchedMerge(_NO_MATCH)
+    if not isinstance(row, dict):
+        raise mismatch
+    head, publisher, items = row.get("head"), row.get("publisher_job"), row.get("items")
+    if (type(row.get("version")) is not int or type(row.get("pr")) is not int
+            or row.get("verified") is not True or row.get("final") is not True
+            or not isinstance(head, str) or not SHA_RE.fullmatch(head)
+            or not isinstance(publisher, str) or not _JOB.fullmatch(publisher)
+            or not isinstance(items, list) or not 1 <= len(items) <= _MAX_TARGETS
+            or not all(isinstance(item, str) and cfg.item_re.fullmatch(item) for item in items)
+            or len(set(items)) != len(items)):
+        raise mismatch
+    expected = dict(version=1, forge="github", repo=repo, pr=number, branch=branch, head=head,
+                    owner_job=branch.removeprefix("wt/"), publisher_job=publisher, items=items,
+                    verified=True, final=True)
+    if row != expected:
+        raise mismatch
+    return tuple(items), head, publisher
 
 
 def _published(cfg, repo, number, branch):
@@ -387,26 +414,12 @@ def _published(cfg, repo, number, branch):
         raise NoRecord("the job has no publication record") from None
     except (OSError, ValueError, RecursionError):
         raise UnmatchedMerge("the publication record is unreadable") from None
-    mismatch = UnmatchedMerge("the publication record is not final or does not agree with this pull request")
+    if sidecar:
+        return _check_record(cfg, row, repo, number, branch)[:2]
+
+    mismatch = UnmatchedMerge(_NO_MATCH)
     if not isinstance(row, dict):
         raise mismatch
-    if sidecar:
-        head = row.get("head")
-        publisher, items = row.get("publisher_job"), row.get("items")
-        if (type(row.get("version")) is not int or type(row.get("pr")) is not int
-                or row.get("verified") is not True or row.get("final") is not True
-                or not isinstance(head, str) or not SHA_RE.fullmatch(head)
-                or not isinstance(publisher, str) or not _JOB.fullmatch(publisher)
-                or not isinstance(items, list) or not 1 <= len(items) <= _MAX_TARGETS
-                or not all(isinstance(item, str) and cfg.item_re.fullmatch(item) for item in items)
-                or len(set(items)) != len(items)):
-            raise mismatch
-        expected = dict(version=1, forge="github", repo=repo, pr=number, branch=branch, head=head,
-                        owner_job=name, publisher_job=publisher, items=items, verified=True, final=True)
-        if row != expected:
-            raise mismatch
-        return tuple(items), head
-
     receipt = row.get("publication")
     binding = row.get("publication_binding")
     outcome = row.get("end_publication")
@@ -2005,66 +2018,81 @@ def merge_references(cfg: Config, event: dict):
     return items if items or _JOB_BRANCH.fullmatch(branch) else None
 
 
-# A controller ends the text of its report with these blocks, each one line of JSON.
-_REPORT_BLOCK = re.compile(r"(?:\A|\n\n)(Publication|End publication): (\{[^\n]*)")
-_REPORT_LIMIT = 20
+_RECORD_LIMIT = 20
+# A merge without a match is searched at once and after each of these hours. Then it only stays visible.
+_SEARCH_PAUSES = 1, 6, 24
 
 
-def _read_report(cfg: Config, name: str, row: dict):
-    """What one end report says: (item, repository, branch, number, head). Its prose is ignored."""
-    if row.get("created_by") != name:
-        raise UnmatchedMerge("the end report was not written by its job")
-    item, unreadable = row.get("parent"), UnmatchedMerge("the end report is unreadable")
+def _board_record(cfg: Config, repo: str, number: int, branch: str):
+    """Return the items and head of the newest record of this PR in the notes of the board's items."""
+    key = f"binding-v1 github:{repo}#{number};"
     try:
-        found = _REPORT_BLOCK.findall(row["description"])
-        blocks = {label: json.loads(text, object_pairs_hook=_unique_fields) for label, text in found}
-    except (ValueError, TypeError, KeyError, RecursionError):
-        raise unreadable from None
-    if len(blocks) != len(found) or not isinstance(item, str) or not cfg.item_re.fullmatch(item):
-        raise unreadable
-    published, ended = blocks.get("Publication", {}), blocks.get("End publication", {})
-    if published.get("verified") is not True:
-        raise UnmatchedMerge("the end report does not say verified")
-    number, head = published.get("pr"), published.get("head")
-    if number is None:
-        raise UnmatchedMerge("the end report names no pull request")
-    repo, branch = published.get("repo"), published.get("branch")
-    if (type(number) is not int or not all(isinstance(v, str) for v in (repo, branch, head))
-            or not SHA_RE.fullmatch(head)):
-        raise unreadable
-    if (published.get("final") is not True or ended.get("final") is not True or ended.get("state") != "published"
-            or type(ended.get("pr")) is not int or (ended["pr"], ended.get("head")) != (number, head)):
-        raise UnmatchedMerge("the end report is not final")
-    return item, repo, branch, number, head
-
-
-def _reported(cfg: Config, repo: str, number: int, branch: str):
-    """Return the item and head of the end report that the job's controller wrote on the board.
-
-    Every host writes there. This is one exact search. The name comes from a branch
-    that `_published` accepted as a job, so nothing else reaches the query."""
-    name = branch.removeprefix("wt/")
-    title = f"Ephemeral run result: {name}"
-    try:
-        page = tracker(cfg, "search", f'"{title}"', "--all", "--deferred", "--limit", str(_REPORT_LIMIT))
-        # The words can also stand in other items. Only the whole title makes a report.
-        rows = [row for row in complete_tracker_page(page, _REPORT_LIMIT, reject_full=True) if row["title"] == title]
+        page = tracker(cfg, "list", "--all", "--notes-contains", key, "--limit", str(_RECORD_LIMIT))
+        # The key can also stand elsewhere in a text. Only a first line that is the key makes a record.
+        rows = [row for row in complete_tracker_page(page, _RECORD_LIMIT, reject_full=True)
+                if (row["notes"] or "").splitlines()[:1] == [key]]
     except _MERGE_ERRORS as exc:
-        raise UnmatchedMerge("the job has no publication record, and the board cannot be read: "
-                             + _failure(exc)) from None
+        raise UnmatchedMerge(f"the board cannot be read: {_failure(exc)}") from None
     if not rows:
-        raise UnmatchedMerge("the job has no publication record and no end report")
-    reports = {_read_report(cfg, name, row) for row in rows}
-    if len(reports) > 1:
-        raise UnmatchedMerge("the end reports contradict each other")
-    (item, *merge, head), = reports
-    if merge != [repo, branch, number]:
-        raise UnmatchedMerge("the end report does not agree with this pull request")
-    return (item,), head
+        raise UnmatchedMerge("the job has no publication record here or on the board")
+    records = []
+    for row in rows:
+        try:
+            _, line = row["notes"].splitlines()
+            record = json.loads(line, object_pairs_hook=_unique_fields)
+            at = timestamp(row["created_at"])
+        except (ValueError, KeyError, RecursionError):
+            raise UnmatchedMerge("a record on the board is unreadable") from None
+        items, head, publisher = _check_record(cfg, record, repo, number, branch)
+        if row.get("created_by") != publisher:
+            raise UnmatchedMerge("a record on the board was not written by its publisher")
+        records.append((at, items, head))
+    if len({items for _, items, _ in records}) > 1:
+        raise UnmatchedMerge("the records on the board name different items")
+    # A repair job publishes a newer head. An older record never counts, also when it would fit the merge.
+    newest = max(at for at, _, _ in records)
+    heads = {head for at, _, head in records if at == newest}
+    if len(heads) > 1:
+        raise UnmatchedMerge("the newest records on the board name different heads")
+    return items, heads.pop()
 
 
-def _recorded_items(cfg: Config, repo: str, pr: dict):
+def _next_search(state: dict):
+    """When the board may be searched again, or None for never."""
+    if state["count"] > len(_SEARCH_PAUSES):
+        return None
+    return timestamp(state["at"]) + dt.timedelta(hours=_SEARCH_PAUSES[state["count"] - 1])
+
+
+def _board_items(cfg: Config, event: dict, job, head: str):
+    """The items of the job's record on the board, with few searches for each delivery.
+
+    `record_search` in the delivery keeps the number, time and result of the searches.
+    Items that matched stay there, so the passes that finish them search no more."""
+    state, now = event.get("record_search"), dt.datetime.now(dt.timezone.utc)
+    if state and "items" in state:
+        return tuple(state["items"])
+    after = _next_search(state) if state else now
+    if after and now >= after:
+        if cfg.read_deadline is not None and time.monotonic() >= cfg.read_deadline:
+            raise UnmatchedMerge("no read time left in this pass")
+        state = {"count": state["count"] + 1 if state else 1, "at": now.isoformat()}
+        try:
+            items = _contained_items(cfg, job[0], head, *_board_record(cfg, *job))
+            state["items"] = items
+            return items
+        except UnmatchedMerge as exc:
+            state["reason"] = str(exc)
+        finally:
+            event["record_search"] = state
+        after = _next_search(state)
+    wait = f"next board search after {after:%Y-%m-%dT%H:%MZ}" if after else "no more board searches"
+    raise UnmatchedMerge(f"{state['reason']} ({wait})")
+
+
+def _recorded_items(cfg: Config, event: dict):
     """The items of the job record when the merged head contains the published one."""
+    pr, repo = event["pull_request"], event["repository"]["full_name"]
     if not cfg.publication_dir or not cfg.provider.supports_publications:
         raise UnmatchedMerge("the branch and body name no item, and there are no publication records")
     # A title alone cannot authorize closure or be displaced by a private item.
@@ -2075,7 +2103,12 @@ def _recorded_items(cfg: Config, repo: str, pr: dict):
     try:
         items, published = _published(cfg, *job)
     except NoRecord:
-        items, published = _reported(cfg, *job)
+        return _board_items(cfg, event, job, head)
+    return _contained_items(cfg, repo, head, items, published)
+
+
+def _contained_items(cfg: Config, repo: str, head: str, items, published: str):
+    """The items, when the merged head is the published one or has it as an ancestor."""
     if published == head:
         return items
     try:
@@ -2100,7 +2133,7 @@ def merge_targets(cfg: Config, event: dict):
         return
     pr, repo = event["pull_request"], event["repository"]["full_name"]
     number, head, merge = pr["number"], pr["head"]["sha"], pr["merge_commit_sha"]
-    for item in items or _recorded_items(cfg, repo, pr):
+    for item in items or _recorded_items(cfg, event):
         key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
 
@@ -2489,6 +2522,13 @@ def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now):
         temp.unlink(missing_ok=True)
 
 
+def _keep_search(path: Path, event: dict):
+    """Store the state of the board search in the delivery. Its file time can be the age of the merge."""
+    info = path.stat()
+    _publish_json(path, event)
+    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+
 def drain_merges(cfg: Config, *, fresh=None, behind=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write.
 
@@ -2529,7 +2569,12 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
                 else:
                     if path not in fresh:
                         position.write_text(path.name)
-                    targets = list(merge_targets(cfg, event))
+                    searched = event.get("record_search")
+                    try:
+                        targets = list(merge_targets(cfg, event))
+                    finally:
+                        if event.get("record_search") != searched:
+                            _keep_search(path, event)
                     if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
                         raise ValueError("ambiguous or incomplete references: "
                                          + " ".join(item for item, _, _ in targets))

@@ -2635,14 +2635,14 @@ class Tracker:
         self.rows = {row["id"]: row for row in rows}
         self.failures = dict(failures)
         self.calls, self.writes = [], []
-        self.reports, self.searches = [], []
+        self.records, self.searches = [], []
 
     def __call__(self, cfg, cmd, *args):
-        if cmd == "search" and args[0].startswith('"Ephemeral run result: '):
-            self.searches.append(args)
-            if isinstance(self.reports, Exception):
-                raise self.reports
-            return dict(issues=self.reports, total=len(self.reports), limit=20, offset=0, has_more=False)
+        if "--notes-contains" in args:
+            self.searches.append((cmd, *args))
+            if isinstance(self.records, Exception):
+                raise self.records
+            return dict(issues=self.records, total=len(self.records), limit=20, offset=0, has_more=False)
         item = args[1] if cmd in ("list", "comments") else args[0]
         self.calls.append((cmd, item))
         failure = self.failures.pop((cmd, item), None)
@@ -2791,7 +2791,7 @@ def test_a_job_merge_waits_for_its_record(late_merge, capsys):
         legacy.unlink()
     m.path.unlink()
     assert m.tick() == 1
-    assert "UnmatchedMerge: the job has no publication record and no end report\n" in capsys.readouterr().err
+    assert "UnmatchedMerge: the job has no publication record here or on the board (" in capsys.readouterr().err
     assert len(m.tracker.searches) == 1
     m.path.write_text(json.dumps(dict(json.loads(record), publication_refusal="no")))
     m.path.chmod(0o600)
@@ -2803,15 +2803,15 @@ def test_a_job_merge_waits_for_its_record(late_merge, capsys):
     assert m.tracker.writes == [("close", "demo-ab")]
 
 
-def end_report(job, *, item="demo-ab", prose="DONE", publication=(), ended=(), **fields):
-    """The child item on which a controller of any host keeps what its job published."""
-    published = dict(authorship="off", branch=f"wt/{job}", final=True, head=H1, pr=12, repo="example/project",
-                     url="https://github.com/example/project/pull/12", verified=True)
-    end = dict(authorship="off", final=True, head=H1, pr=12, state="published")
-    blocks = [f"{label}: {json.dumps({k: v for k, v in {**block, **dict(change)}.items() if v is not None})}"
-              for label, block, change in (("Publication", published, publication), ("End publication", end, ended))]
-    return dict(id=f"{item}.1", title=f"Ephemeral run result: {job}", parent=item, created_by=job, status="closed",
-                description="\n\n".join((prose, *blocks))) | fields
+KEY = "binding-v1 github:example/project#12;"
+
+
+def board_record(job, *, id="demo-ab.1", at="2026-12-25T10:00:00Z", key=KEY, line=None, row=(), **fields):
+    """The closed item in whose notes a controller of any host keeps the record of its job."""
+    record = dict(version=1, forge="github", repo="example/project", pr=12, branch=f"wt/{job}", head=H1,
+                  owner_job=job, publisher_job=job, items=["demo-ab"], verified=True, final=True) | fields
+    return dict(id=id, title="Any title", status="closed", created_by=record["publisher_job"], created_at=at,
+                notes=f"{key}\n{json.dumps(record) if line is None else line}") | dict(row)
 
 
 @pytest.fixture
@@ -2822,25 +2822,48 @@ def other_host(late_merge):
         record.unlink()
     m.job = "eph-task-4b7e2a"
     m.merged["head"]["ref"] = f"wt/{m.job}"
-    m.tracker.reports = [end_report(m.job)]
+    m.tracker.records = [board_record(m.job)]
+
+    def delivery():
+        path, = pl.Path(m.cfg.merge_inbox).glob("*.json")
+        return path
+
+    def later(**ago):
+        """Let time pass since the last search. The delivery is all that a restart keeps."""
+        event = json.loads(delivery().read_bytes())
+        state = event["record_search"]
+        state["at"] = (dt.datetime.fromisoformat(state["at"]) - dt.timedelta(**ago)).isoformat()
+        delivery().write_text(json.dumps(event))
+
+    m.delivery, m.later = delivery, later
     return m
 
 
 @pytest.mark.parametrize("head, compares", [(H1, 0), (H2, 1)])
 @pytest.mark.parametrize("labels, write", [([], "close"), (["later"], "comments")])
-def test_the_end_report_of_another_host_finishes_the_item(other_host, head, compares, labels, write):
+def test_a_record_on_the_board_finishes_the_item(other_host, head, compares, labels, write):
     m = other_host
     m.merged["head"]["sha"] = head
     m.tracker.rows["demo-ab"]["labels"] = labels
-    m.tracker.reports.append(end_report(m.job, id="demo-ab.3"))  # the same report, delivered twice
-    m.tracker.reports.append(dict(title=f"Look at Ephemeral run result: {m.job}", id="demo-zz"))
+    m.tracker.records.append(board_record(m.job, id="demo-ab.3"))  # the same record, delivered twice
+    # The search also finds these, but their first line is not the key.
+    m.tracker.records += [dict(id="demo-x", notes=f"See {KEY}\n{{}}"), dict(id="demo-y", notes=KEY.upper()),
+                          dict(id="demo-z", notes=f"\n{KEY}\n{{}}")]
     assert m.tick() == 0
-    assert m.tracker.searches == [(f'"Ephemeral run result: {m.job}"', "--all", "--deferred", "--limit", "20")]
+    assert m.tracker.searches == [("list", "--all", "--notes-contains", KEY, "--limit", "20")]
     assert [w[:2] for w in m.tracker.writes] == [(write, "demo-ab")]
     assert len(m.compares) == compares
 
 
-def test_an_open_child_of_the_reported_item_keeps_it_open(other_host):
+def test_a_record_on_the_board_can_name_several_items(other_host):
+    m = other_host
+    m.tracker.rows["demo-cd"] = merge_row("demo-cd")
+    m.tracker.records = [board_record(m.job, items=["demo-ab", "demo-cd"])]
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab"), ("close", "demo-cd")]
+
+
+def test_an_open_child_of_the_recorded_item_keeps_it_open(other_host):
     m = other_host
     m.tracker.rows["demo-ab"]["dependents"] = [dict(id="demo-ab.2", dependency_type="parent-child", status="open")]
     m.tracker.rows["demo-ab"]["dependent_count"] = 1
@@ -2849,72 +2872,179 @@ def test_an_open_child_of_the_reported_item_keeps_it_open(other_host):
     assert (cmd, item) == ("comments", "demo-ab") and text.endswith("Left open because child demo-ab.2 is open.")
 
 
+NO_MATCH = "the publication record is not final or does not agree with this pull request"
+UNREADABLE = "a record on the board is unreadable"
+
+
 @pytest.mark.parametrize("change, reason", [
-    (dict(publication=dict(verified=None)), "the end report does not say verified"),
-    (dict(publication=dict(verified=1)), "the end report does not say verified"),
-    (dict(description="DONE"), "the end report does not say verified"),
-    (dict(publication=dict(pr=None, final=None), ended=dict(state="pushed", pr=None, final=None)),
-     "the end report names no pull request"),
-    (dict(ended=dict(state="unpublished")), "the end report is not final"),
-    (dict(ended=dict(head=H2)), "the end report is not final"),
-    (dict(publication=dict(final=None)), "the end report is not final"),
-    (dict(publication=dict(pr=13), ended=dict(pr=13)), "the end report does not agree with this pull request"),
-    (dict(publication=dict(pr=True), ended=dict(pr=True)), "the end report is unreadable"),
-    (dict(publication=dict(repo=["example/project"])), "the end report is unreadable"),
-    (dict(publication=dict(repo="other/project")), "the end report does not agree with this pull request"),
-    (dict(publication=dict(branch="wt/raptor-3f9a1c")), "the end report does not agree with this pull request"),
-    (dict(publication=dict(head="main"), ended=dict(head="main")), "the end report is unreadable"),
-    (dict(description="DONE\n\nPublication: {\"verified\": true"), "the end report is unreadable"),
-    (dict(description=None), "the end report is unreadable"),
-    (dict(prose="DONE\n\nPublication: {}"), "the end report is unreadable"),
-    (dict(parent=None), "the end report is unreadable"),
-    (dict(parent="other-ab"), "the end report is unreadable"),
-    (dict(created_by="dev"), "the end report was not written by its job"),
+    (dict(final=False), NO_MATCH), (dict(final=1), NO_MATCH), (dict(verified=False), NO_MATCH),
+    (dict(repo="other/project"), NO_MATCH), (dict(branch="wt/raptor-3f9a1c"), NO_MATCH), (dict(pr=13), NO_MATCH),
+    (dict(owner_job="raptor-3f9a1c"), NO_MATCH), (dict(forge="forgejo"), NO_MATCH), (dict(version=2), NO_MATCH),
+    (dict(head="main"), NO_MATCH), (dict(items=[]), NO_MATCH), (dict(items=["other-ab"]), NO_MATCH),
+    (dict(extra=1), NO_MATCH), (dict(line="[]"), NO_MATCH), (dict(line="{}"), NO_MATCH),
+    (dict(row=dict(created_by="dev")), "a record on the board was not written by its publisher"),
+    (dict(row=dict(created_by=None)), "a record on the board was not written by its publisher"),
+    (dict(line="{"), UNREADABLE), (dict(line='{"pr": 12, "pr": 12}'), UNREADABLE), (dict(line=""), UNREADABLE),
+    (dict(line="[" * 100000), UNREADABLE), (dict(line="{}\nmore"), UNREADABLE), (dict(row=dict(notes=KEY)), UNREADABLE),
+    (dict(at="yesterday"), UNREADABLE), (dict(at=None), UNREADABLE),
+    (dict(key="binding-v1 github:example/project#123;"), "the job has no publication record here or on the board"),
 ])
-def test_an_unproven_end_report_closes_nothing(other_host, capsys, change, reason):
+def test_an_unproven_board_record_closes_nothing(other_host, capsys, change, reason):
     m = other_host
-    m.tracker.reports = [end_report(m.job, **change)]
+    m.tracker.records = [board_record(m.job, **change)]
     assert m.tick() == 1
-    assert f"example/project#12: UnmatchedMerge: {reason}\n" in capsys.readouterr().err
-    assert metric(m.cfg, "unresolved") == 1
-    assert len(m.tracker.searches) == 1 and not m.tracker.calls and not m.compares
+    assert f"example/project#12: UnmatchedMerge: {reason} (" in capsys.readouterr().err
+    assert metric(m.cfg, "unresolved") == 1 and len(m.tracker.searches) == 1
+    assert not m.tracker.calls and not m.compares
 
 
-@pytest.mark.parametrize("other", [
-    dict(item="demo-cd"), dict(publication=dict(head=H2), ended=dict(head=H2)),
-    dict(publication=dict(pr=13), ended=dict(pr=13)), dict(publication=dict(repo="other/project")),
+@pytest.mark.parametrize("change, left", [
+    (dict(final=False), 1), (dict(line="{"), 1), (dict(row=dict(created_by="dev")), 1),
+    (dict(key="binding-v1 github:example/project#123;", pr=123), 0),
 ])
-def test_contradicting_end_reports_close_nothing(other_host, capsys, other):
+def test_one_bad_record_spoils_a_good_one(other_host, change, left):
+    """Also when it is the older one. A record of another pull request is not one of them."""
     m = other_host
-    m.tracker.reports.append(end_report(m.job, id="demo-zz.1", **other))
+    m.tracker.records.append(board_record(m.job, id="demo-ab.2", at="2026-12-25T09:00:00Z", **change))
+    assert m.tick() == left
+    assert m.tracker.writes == ([] if left else [("close", "demo-ab")])
+
+
+@pytest.mark.parametrize("field", ["final", "verified"])
+def test_a_file_that_is_not_final_or_verified_is_refused(sidecar, field):
+    cfg, opened, event, path, row = sidecar
+    for value in (False, None, 1):
+        path.write_text(json.dumps(dict(row, **{field: value})))
+        assert pl.seed_item(cfg, opened) is None
+        assert_unmatched(cfg, event, NO_MATCH)
+
+
+def test_records_with_other_items_contradict(other_host, capsys):
+    m = other_host
+    m.tracker.records.append(board_record(m.job, id="demo-cd.1", at="2026-12-25T11:00:00Z", items=["demo-cd"]))
     assert m.tick() == 1
-    assert "UnmatchedMerge: the end reports contradict each other\n" in capsys.readouterr().err
+    assert "UnmatchedMerge: the records on the board name different items (" in capsys.readouterr().err
     assert not m.tracker.calls
 
 
-def test_an_end_report_needs_a_merged_head_that_contains_it(other_host, capsys):
-    other_host.compare = dict(status="diverged", merge_base_commit=dict(sha="c" * 40))
-    assert other_host.tick() == 1
-    assert "UnmatchedMerge: the merged head does not contain" in capsys.readouterr().err
-    assert not other_host.tracker.calls
+REPAIR = dict(id="demo-ab.2", at="2026-12-25T11:00:00+00:00", publisher_job="eph-task-next-13")
 
 
-@pytest.mark.parametrize("answer", [
-    pl.TrackerReadError("tracker search failed"), pl.subprocess.TimeoutExpired(["sd", "private"], 1),
-    [dict(id=f"demo-{n}", title="x") for n in range(20)], [dict(id="demo-a")],
-])
-def test_an_unreadable_board_is_read_once_per_pass(other_host, capsys, answer):
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_a_repair_job_publishes_a_newer_head(other_host, newest_first):
     m = other_host
-    reports, m.tracker.reports = m.tracker.reports, answer
-    for passes in (1, 2):
-        assert m.tick() == 1
-        err = capsys.readouterr().err
-        assert "UnmatchedMerge: the job has no publication record, and the board cannot be read" in err
-        assert "private" not in err
-        assert len(m.tracker.searches) == passes and not m.tracker.calls
-    m.tracker.reports = reports
+    m.tracker.records.append(board_record(m.job, head=H2, **REPAIR))
+    m.tracker.records.sort(key=lambda row: row["id"], reverse=newest_first)
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")] and not m.compares
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_an_older_record_that_fits_is_not_picked(other_host, capsys, newest_first):
+    m = other_host
+    m.merged["head"]["sha"] = H1
+    m.tracker.records.append(board_record(m.job, head=H2, **REPAIR))
+    m.tracker.records.sort(key=lambda row: row["id"], reverse=newest_first)
+    m.compare = dict(status="behind", merge_base_commit=dict(sha=H1))
+    assert m.tick() == 1
+    assert f"UnmatchedMerge: the merged head does not contain the published head {H2} (" in capsys.readouterr().err
+    assert m.compares == [f"repos/example/project/compare/{H2}...{H1}?per_page=1"] and not m.tracker.calls
+
+
+@pytest.mark.parametrize("head, left", [(H1, 0), (H2, 1)])
+def test_two_newest_records_must_name_one_head(other_host, capsys, head, left):
+    m = other_host
+    m.tracker.records = [board_record(m.job, **REPAIR), board_record(m.job, head=head, **REPAIR | dict(id="demo-c"))]
+    assert m.tick() == left
+    assert ("the newest records on the board name different heads (" in capsys.readouterr().err) is bool(left)
+
+
+def test_a_search_is_repeated_after_growing_pauses(other_host, capsys):
+    m = other_host
+    good, m.tracker.records = m.tracker.records, []
+    text = "example/project#12: UnmatchedMerge: the job has no publication record here or on the board ("
+    for searches, hours in ((1, 1), (2, 6), (3, 24)):
+        for wait in (dict(), dict(hours=hours, minutes=-1)):
+            m.later(**wait) if wait else None
+            assert m.tick() == 1
+            assert len(m.tracker.searches) == searches and metric(m.cfg, "unresolved") == 1
+            assert text + "next board search after 20" in capsys.readouterr().err
+        m.later(minutes=1)
+    m.tick()
+    m.later(days=365)
+    m.tracker.records = good
+    assert m.tick() == 1
+    assert len(m.tracker.searches) == 4 and metric(m.cfg, "unresolved") == 1
+    assert capsys.readouterr().err.count(text + "no more board searches)") == 2
+    # A new delivery of the merge starts again.
+    event = json.loads(m.delivery().read_bytes())
+    del event["record_search"]
+    m.delivery().write_text(json.dumps(event))
     assert m.tick() == 0
     assert m.tracker.writes == [("close", "demo-ab")]
+
+
+def test_a_record_that_arrives_here_needs_no_search(other_host):
+    m = other_host
+    m.tracker.records = []
+    assert m.tick() == 1
+    path = m.path.with_name(f"{m.job}.binding-v1.json")
+    path.write_text(board_record(m.job)["notes"].splitlines()[1])
+    path.chmod(0o600)
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")] and len(m.tracker.searches) == 1
+
+
+@pytest.mark.parametrize("answer, reason", [
+    (pl.TrackerReadError("tracker list failed"), "TrackerReadError: tracker list failed"),
+    (pl.subprocess.TimeoutExpired(["sd", "private"], 1), "TimeoutExpired: tracker did not answer in time"),
+    ([dict(id=f"demo-{n}", notes="x") for n in range(20)], "ValueError: incomplete tracker page"),
+    ([dict(id="demo-a")], "KeyError: missing field 'notes'"),
+])
+def test_an_unreadable_board_is_searched_again_later(other_host, capsys, answer, reason):
+    m = other_host
+    records, m.tracker.records = m.tracker.records, answer
+    for _ in range(2):
+        assert m.tick() == 1
+        assert f"UnmatchedMerge: the board cannot be read: {reason} (next" in capsys.readouterr().err
+        assert len(m.tracker.searches) == 1 and not m.tracker.calls
+    m.tracker.records = records
+    m.later(hours=1)
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")]
+
+
+def test_a_matched_merge_is_not_searched_again(other_host):
+    """Only the item is unresolved here, so each pass tries it, as for a record on this host."""
+    m = other_host
+    m.tracker.failures[("show", "demo-ab")] = pl.TrackerReadError("tracker show failed")
+    assert m.tick() == 1
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")]
+    assert len(m.tracker.searches) == len(m.compares) == 1
+
+
+def test_no_board_search_without_read_time(other_host, monkeypatch):
+    m = other_host
+    pl.observe_merges(m.cfg, dt.datetime.now(dt.timezone.utc))
+    event = json.loads(m.delivery().read_bytes())
+    assert_unmatched(replace(m.cfg, read_deadline=0), event, "no read time left in this pass")
+    assert not m.tracker.searches and "record_search" not in event
+
+
+def test_a_search_keeps_the_age_of_a_delivery_without_times(other_host):
+    m = other_host
+    m.tracker.records = []
+    assert m.tick() == 1
+    event = json.loads(m.delivery().read_bytes())
+    for field in ("first_seen", "record_search"):
+        del event[field]
+    m.delivery().write_text(json.dumps(event))
+    old = dt.datetime.now().timestamp() - 48 * 3600
+    pl.os.utime(m.delivery(), (old, old))
+    pl.drain_merges(m.cfg)
+    assert len(m.tracker.searches) == 2
+    assert m.delivery().stat().st_mtime == pytest.approx(old, abs=1)
 
 
 def test_only_a_missing_record_reads_the_board(late_merge):
