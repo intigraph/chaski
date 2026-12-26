@@ -967,7 +967,8 @@ The tick reads the board only when both `<job>.binding-v1.json` and `<job>.json`
 are missing here. Any record on this host, also one that does not match, is used
 instead. The search is `sd list --all --notes-contains KEY --limit 20` with the
 configured `sd` reader, within `merge_budget_s`. Only items whose first line is
-exactly the key count, and a full page is no answer. The author (`created_by`) of
+exactly the key count, and a full page is no answer. Each matching item must
+have status `closed`. An open, unknown or missing status leaves the merge unresolved. The author (`created_by`) of
 each must be the `publisher_job` of its record.
 
 A repair job publishes a newer head of the same branch, so there can be several
@@ -976,13 +977,17 @@ records. They must name the same items. Then only the newest one counts, by the
 older record is never used, also when it would fit. One bad record among them
 leaves the merge unresolved.
 
-A merge that stays unresolved is searched at most four times: in its first pass
+A merge without a match is searched at most four times, in its first pass
 and then after pauses of 1, 6 and 24 hours. In between and afterwards each pass
 logs the last reason, with the time of the next search or `no more board searches`.
-The delivery keeps this state under `record_search`, so a restart does not
-change it, and a new delivery of the merge starts again. A record that matched is
-kept there too, so an item that needs more passes causes no further search. The
-record only names the items. Whether they close is decided as for every other merge.
+The delivery keeps only the failed search count, last search time and reason
+under `record_search`. These survive a restart. A new delivery or invalid state
+starts the search schedule over.
+
+A match uses none of the four failed searches. If a read or write leaves closure
+unfinished, the next pass searches again, then once an hour while matches continue.
+Only a fresh match in the current pass can supply items for closure, so a newer
+publication always counts. The usual checks still decide whether each item closes.
 
 A merge from a job branch (`wt/<job>`) that names no item in its branch or body
 and has no match is never dropped. It stays in the inbox as an unresolved merge,

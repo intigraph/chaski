@@ -2037,6 +2037,8 @@ def _board_record(cfg: Config, repo: str, number: int, branch: str):
         raise UnmatchedMerge("the job has no publication record here or on the board")
     records = []
     for row in rows:
+        if row.get("status") != "closed":
+            raise UnmatchedMerge("the result item is not closed")
         try:
             _, line = row["notes"].splitlines()
             record = json.loads(line, object_pairs_hook=_unique_fields)
@@ -2057,35 +2059,58 @@ def _board_record(cfg: Config, repo: str, number: int, branch: str):
     return items, heads.pop()
 
 
+_MATCHED = "publication matched, retry next pass"
+_RECHECKED = "publication matched again, retry hourly"
+
+
+def _search_state(state, now):
+    """Only scheduling information survives a pass. Discard damaged or older formats."""
+    if not isinstance(state, dict) or set(state) != {"count", "at", "reason"}:
+        return None
+    count, reason = state["count"], state["reason"]
+    if type(count) is not int or not isinstance(reason, str) or not reason.strip():
+        return None
+    matched = reason in (_MATCHED, _RECHECKED)
+    if not (0 <= count <= len(_SEARCH_PAUSES) if matched else 1 <= count <= len(_SEARCH_PAUSES) + 1):
+        return None
+    try:
+        if timestamp(state["at"]) <= now:
+            return state
+    except ValueError:
+        pass
+    return None
+
+
 def _next_search(state: dict):
     """When the board may be searched again, or None for never."""
+    if state["reason"] == _MATCHED:
+        return timestamp(state["at"])
     if state["count"] > len(_SEARCH_PAUSES):
         return None
-    return timestamp(state["at"]) + dt.timedelta(hours=_SEARCH_PAUSES[state["count"] - 1])
+    hours = 1 if state["reason"] == _RECHECKED else _SEARCH_PAUSES[state["count"] - 1]
+    return timestamp(state["at"]) + dt.timedelta(hours=hours)
 
 
 def _board_items(cfg: Config, event: dict, job, head: str):
-    """The items of the job's record on the board, with few searches for each delivery.
-
-    `record_search` in the delivery keeps the number, time and result of the searches.
-    Items that matched stay there, so the passes that finish them search no more."""
-    state, now = event.get("record_search"), dt.datetime.now(dt.timezone.utc)
-    if state and "items" in state:
-        return tuple(state["items"])
+    """Authorize closure only from the newest publication read during this pass."""
+    now = dt.datetime.now(dt.timezone.utc)
+    state = _search_state(event.get("record_search"), now)
     after = _next_search(state) if state else now
     if after and now >= after:
         if cfg.read_deadline is not None and time.monotonic() >= cfg.read_deadline:
             raise UnmatchedMerge("no read time left in this pass")
-        state = {"count": state["count"] + 1 if state else 1, "at": now.isoformat()}
+        failures = state["count"] if state else 0
         try:
             items = _contained_items(cfg, job[0], head, *_board_record(cfg, *job))
-            state["items"] = items
-            return items
         except UnmatchedMerge as exc:
-            state["reason"] = str(exc)
-        finally:
+            state = dict(count=failures + 1, at=now.isoformat(), reason=str(exc))
             event["record_search"] = state
-        after = _next_search(state)
+            after = _next_search(state)
+        else:
+            retry = state and state["reason"] in (_MATCHED, _RECHECKED)
+            event["record_search"] = dict(count=failures, at=now.isoformat(),
+                                          reason=_RECHECKED if retry else _MATCHED)
+            return items
     wait = f"next board search after {after:%Y-%m-%dT%H:%MZ}" if after else "no more board searches"
     raise UnmatchedMerge(f"{state['reason']} ({wait})")
 

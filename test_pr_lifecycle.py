@@ -3014,14 +3014,67 @@ def test_an_unreadable_board_is_searched_again_later(other_host, capsys, answer,
     assert m.tracker.writes == [("close", "demo-ab")]
 
 
-def test_a_matched_merge_is_not_searched_again(other_host):
-    """Only the item is unresolved here, so each pass tries it, as for a record on this host."""
+@pytest.mark.parametrize("status", ["open", "in_review", None])
+def test_only_closed_results_can_authorize_closure(other_host, capsys, status):
     m = other_host
+    row, = m.tracker.records
+    if status is None:
+        del row["status"]
+    else:
+        row["status"] = status
+    assert m.tick() == 1
+    assert "result item is not closed" in capsys.readouterr().err
+    assert not m.tracker.calls
+
+
+def test_a_retry_checks_the_newest_publication(other_host):
+    m = other_host
+    m.merged["head"]["sha"] = H1
     m.tracker.failures[("show", "demo-ab")] = pl.TrackerReadError("tracker show failed")
     assert m.tick() == 1
+    m.tracker.records.append(board_record(m.job, head=H2, **REPAIR))
+    m.compare = dict(status="behind", merge_base_commit=dict(sha=H1))
+    assert m.tick() == 1
+    assert len(m.tracker.searches) == 2 and len(m.compares) == 1
+    assert not m.tracker.writes
+    assert json.loads(m.delivery().read_bytes())["record_search"]["count"] == 1
+
+
+def test_matched_retries_search_next_pass_then_hourly(other_host):
+    m = other_host
+    for searches in range(1, 8):
+        m.tracker.failures[("show", "demo-ab")] = pl.TrackerReadError("tracker show failed")
+        assert m.tick() == 1
+        assert len(m.tracker.searches) == searches
+        assert set(json.loads(m.delivery().read_bytes())["record_search"]) == {"count", "at", "reason"}
+        if searches >= 2:
+            m.later(minutes=59)
+            assert m.tick() == 1
+            assert len(m.tracker.searches) == searches
+            m.later(minutes=1)
     assert m.tick() == 0
     assert m.tracker.writes == [("close", "demo-ab")]
-    assert len(m.tracker.searches) == len(m.compares) == 1
+    assert len(m.tracker.searches) == 8
+
+
+@pytest.mark.parametrize("damage", [
+    "bad", 42, ["items"], dict(items=["demo-cd"]), dict(count=0), dict(count=-1),
+    dict(count=5), dict(count=True), dict(count=1.0), dict(count="1"), dict(reason=[]),
+    dict(at=None), dict(at="bad"), dict(at="2999-01-01T00:00:00Z"),
+])
+def test_damaged_search_state_cannot_name_or_suppress_items(other_host, damage):
+    m = other_host
+    m.tracker.rows["demo-cd"] = merge_row("demo-cd")
+    m.tracker.records = []
+    assert m.tick() == 1
+    event = json.loads(m.delivery().read_bytes())
+    state = event["record_search"]
+    event["record_search"] = state | damage if isinstance(damage, dict) else damage
+    m.delivery().write_text(json.dumps(event))
+    assert m.tick() == 1
+    assert not m.tracker.calls and len(m.tracker.searches) == 2
+    saved = json.loads(m.delivery().read_bytes())["record_search"]
+    assert saved["count"] == 1 and "items" not in saved
 
 
 def test_no_board_search_without_read_time(other_host, monkeypatch):
