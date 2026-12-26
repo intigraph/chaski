@@ -32,7 +32,7 @@ def verify(folder, tag, revision):
     proof = json.loads(archive.with_name(archive.name + ".provenance.json").read_text())
     expected = {
         "schema": "quipu.repository-share-producer/v1",
-        "source_repository": "scbrown/chaski",
+        "source_repository": publisher.REPOSITORY,
         "source_revision": revision,
         "release_tag": tag,
         "archive_sha256": sha,
@@ -76,7 +76,7 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
                         "download",
                         tag,
                         "--repo",
-                        "scbrown/chaski",
+                        publisher.REPOSITORY,
                         "--dir",
                         temp,
                         "--pattern",
@@ -93,6 +93,12 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
                 last_read = "exit=" + str(result.returncode)
                 if result.returncode == 0:
                     return verify(folder, tag, revision)
+                # Report a fixed category without echoing authenticated CLI output.
+                detail = result.stderr.lower()
+                for marker in ("no assets", "no matches", "release not found", "http 403", "http 404"):
+                    if marker in detail:
+                        last_read += " (" + marker + ")"
+                        break
             except subprocess.TimeoutExpired:
                 last_read = "read timeout"
         if number + 1 < attempts:
