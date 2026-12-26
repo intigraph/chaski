@@ -2635,8 +2635,14 @@ class Tracker:
         self.rows = {row["id"]: row for row in rows}
         self.failures = dict(failures)
         self.calls, self.writes = [], []
+        self.reports, self.searches = [], []
 
     def __call__(self, cfg, cmd, *args):
+        if cmd == "search" and args[0].startswith('"Ephemeral run result: '):
+            self.searches.append(args)
+            if isinstance(self.reports, Exception):
+                raise self.reports
+            return dict(issues=self.reports, total=len(self.reports), limit=20, offset=0, has_more=False)
         item = args[1] if cmd in ("list", "comments") else args[0]
         self.calls.append((cmd, item))
         failure = self.failures.pop((cmd, item), None)
@@ -2785,7 +2791,8 @@ def test_a_job_merge_waits_for_its_record(late_merge, capsys):
         legacy.unlink()
     m.path.unlink()
     assert m.tick() == 1
-    assert "UnmatchedMerge: the job has no publication record" in capsys.readouterr().err
+    assert "UnmatchedMerge: the job has no publication record and no end report\n" in capsys.readouterr().err
+    assert len(m.tracker.searches) == 1
     m.path.write_text(json.dumps(dict(json.loads(record), publication_refusal="no")))
     m.path.chmod(0o600)
     assert m.tick() == 1
@@ -2794,6 +2801,134 @@ def test_a_job_merge_waits_for_its_record(late_merge, capsys):
     assert not m.tracker.calls
     assert m.tick() == 0
     assert m.tracker.writes == [("close", "demo-ab")]
+
+
+def end_report(job, *, item="demo-ab", prose="DONE", publication=(), ended=(), **fields):
+    """The child item on which a controller of any host keeps what its job published."""
+    published = dict(authorship="off", branch=f"wt/{job}", final=True, head=H1, pr=12, repo="example/project",
+                     url="https://github.com/example/project/pull/12", verified=True)
+    end = dict(authorship="off", final=True, head=H1, pr=12, state="published")
+    blocks = [f"{label}: {json.dumps({k: v for k, v in {**block, **dict(change)}.items() if v is not None})}"
+              for label, block, change in (("Publication", published, publication), ("End publication", end, ended))]
+    return dict(id=f"{item}.1", title=f"Ephemeral run result: {job}", parent=item, created_by=job, status="closed",
+                description="\n\n".join((prose, *blocks))) | fields
+
+
+@pytest.fixture
+def other_host(late_merge):
+    """The same merge of a job that another host ran, so this one has no record of it."""
+    m = late_merge
+    for record in m.path.parent.glob("*.json"):
+        record.unlink()
+    m.job = "eph-task-4b7e2a"
+    m.merged["head"]["ref"] = f"wt/{m.job}"
+    m.tracker.reports = [end_report(m.job)]
+    return m
+
+
+@pytest.mark.parametrize("head, compares", [(H1, 0), (H2, 1)])
+@pytest.mark.parametrize("labels, write", [([], "close"), (["later"], "comments")])
+def test_the_end_report_of_another_host_finishes_the_item(other_host, head, compares, labels, write):
+    m = other_host
+    m.merged["head"]["sha"] = head
+    m.tracker.rows["demo-ab"]["labels"] = labels
+    m.tracker.reports.append(end_report(m.job, id="demo-ab.3"))  # the same report, delivered twice
+    m.tracker.reports.append(dict(title=f"Look at Ephemeral run result: {m.job}", id="demo-zz"))
+    assert m.tick() == 0
+    assert m.tracker.searches == [(f'"Ephemeral run result: {m.job}"', "--all", "--deferred", "--limit", "20")]
+    assert [w[:2] for w in m.tracker.writes] == [(write, "demo-ab")]
+    assert len(m.compares) == compares
+
+
+def test_an_open_child_of_the_reported_item_keeps_it_open(other_host):
+    m = other_host
+    m.tracker.rows["demo-ab"]["dependents"] = [dict(id="demo-ab.2", dependency_type="parent-child", status="open")]
+    m.tracker.rows["demo-ab"]["dependent_count"] = 1
+    assert m.tick() == 0
+    (cmd, item, text), = m.tracker.writes
+    assert (cmd, item) == ("comments", "demo-ab") and text.endswith("Left open because child demo-ab.2 is open.")
+
+
+@pytest.mark.parametrize("change, reason", [
+    (dict(publication=dict(verified=None)), "the end report does not say verified"),
+    (dict(publication=dict(verified=1)), "the end report does not say verified"),
+    (dict(description="DONE"), "the end report does not say verified"),
+    (dict(publication=dict(pr=None, final=None), ended=dict(state="pushed", pr=None, final=None)),
+     "the end report names no pull request"),
+    (dict(ended=dict(state="unpublished")), "the end report is not final"),
+    (dict(ended=dict(head=H2)), "the end report is not final"),
+    (dict(publication=dict(final=None)), "the end report is not final"),
+    (dict(publication=dict(pr=13), ended=dict(pr=13)), "the end report does not agree with this pull request"),
+    (dict(publication=dict(pr=True), ended=dict(pr=True)), "the end report is unreadable"),
+    (dict(publication=dict(repo=["example/project"])), "the end report is unreadable"),
+    (dict(publication=dict(repo="other/project")), "the end report does not agree with this pull request"),
+    (dict(publication=dict(branch="wt/raptor-3f9a1c")), "the end report does not agree with this pull request"),
+    (dict(publication=dict(head="main"), ended=dict(head="main")), "the end report is unreadable"),
+    (dict(description="DONE\n\nPublication: {\"verified\": true"), "the end report is unreadable"),
+    (dict(description=None), "the end report is unreadable"),
+    (dict(prose="DONE\n\nPublication: {}"), "the end report is unreadable"),
+    (dict(parent=None), "the end report is unreadable"),
+    (dict(parent="other-ab"), "the end report is unreadable"),
+    (dict(created_by="dev"), "the end report was not written by its job"),
+])
+def test_an_unproven_end_report_closes_nothing(other_host, capsys, change, reason):
+    m = other_host
+    m.tracker.reports = [end_report(m.job, **change)]
+    assert m.tick() == 1
+    assert f"example/project#12: UnmatchedMerge: {reason}\n" in capsys.readouterr().err
+    assert metric(m.cfg, "unresolved") == 1
+    assert len(m.tracker.searches) == 1 and not m.tracker.calls and not m.compares
+
+
+@pytest.mark.parametrize("other", [
+    dict(item="demo-cd"), dict(publication=dict(head=H2), ended=dict(head=H2)),
+    dict(publication=dict(pr=13), ended=dict(pr=13)), dict(publication=dict(repo="other/project")),
+])
+def test_contradicting_end_reports_close_nothing(other_host, capsys, other):
+    m = other_host
+    m.tracker.reports.append(end_report(m.job, id="demo-zz.1", **other))
+    assert m.tick() == 1
+    assert "UnmatchedMerge: the end reports contradict each other\n" in capsys.readouterr().err
+    assert not m.tracker.calls
+
+
+def test_an_end_report_needs_a_merged_head_that_contains_it(other_host, capsys):
+    other_host.compare = dict(status="diverged", merge_base_commit=dict(sha="c" * 40))
+    assert other_host.tick() == 1
+    assert "UnmatchedMerge: the merged head does not contain" in capsys.readouterr().err
+    assert not other_host.tracker.calls
+
+
+@pytest.mark.parametrize("answer", [
+    pl.TrackerReadError("tracker search failed"), pl.subprocess.TimeoutExpired(["sd", "private"], 1),
+    [dict(id=f"demo-{n}", title="x") for n in range(20)], [dict(id="demo-a")],
+])
+def test_an_unreadable_board_is_read_once_per_pass(other_host, capsys, answer):
+    m = other_host
+    reports, m.tracker.reports = m.tracker.reports, answer
+    for passes in (1, 2):
+        assert m.tick() == 1
+        err = capsys.readouterr().err
+        assert "UnmatchedMerge: the job has no publication record, and the board cannot be read" in err
+        assert "private" not in err
+        assert len(m.tracker.searches) == passes and not m.tracker.calls
+    m.tracker.reports = reports
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")]
+
+
+def test_only_a_missing_record_reads_the_board(late_merge):
+    """A record here wins, also one that does not match. An open PR never reads the board."""
+    m = late_merge
+    m.path.write_text(m.path.read_text().replace(H1, "c" * 40))
+    m.compare = dict(status="diverged", merge_base_commit=dict(sha=H1))
+    assert m.tick() == 1
+    m.path.write_text("{")
+    assert m.tick() == 1
+    opened = pr(repo="example/project", number=12, author="dev", head_ref="wt/eph-task-4b7e2a", title="Fix",
+                cross_repository=False)
+    assert pl.seed_item(m.cfg, opened) is None
+    assert not m.tracker.searches
 
 
 def test_no_comparison_without_read_time(late_merge):

@@ -372,6 +372,10 @@ class UnmatchedMerge(RuntimeError):
     """A job branch merged, but nothing names its items yet. Every pass looks again."""
 
 
+class NoRecord(UnmatchedMerge):
+    """This host has no record of the job. Another host may have run it."""
+
+
 def _published(cfg, repo, number, branch):
     """Return the ordered items and the head of the controller's final record for this PR."""
     name = branch.removeprefix("wt/")
@@ -380,7 +384,7 @@ def _published(cfg, repo, number, branch):
     try:
         sidecar, row = _read_publication(cfg.publication_dir, name)
     except FileNotFoundError:
-        raise UnmatchedMerge("the job has no publication record") from None
+        raise NoRecord("the job has no publication record") from None
     except (OSError, ValueError, RecursionError):
         raise UnmatchedMerge("the publication record is unreadable") from None
     mismatch = UnmatchedMerge("the publication record is not final or does not agree with this pull request")
@@ -2001,6 +2005,64 @@ def merge_references(cfg: Config, event: dict):
     return items if items or _JOB_BRANCH.fullmatch(branch) else None
 
 
+# A controller ends the text of its report with these blocks, each one line of JSON.
+_REPORT_BLOCK = re.compile(r"(?:\A|\n\n)(Publication|End publication): (\{[^\n]*)")
+_REPORT_LIMIT = 20
+
+
+def _read_report(cfg: Config, name: str, row: dict):
+    """What one end report says: (item, repository, branch, number, head). Its prose is ignored."""
+    if row.get("created_by") != name:
+        raise UnmatchedMerge("the end report was not written by its job")
+    item, unreadable = row.get("parent"), UnmatchedMerge("the end report is unreadable")
+    try:
+        found = _REPORT_BLOCK.findall(row["description"])
+        blocks = {label: json.loads(text, object_pairs_hook=_unique_fields) for label, text in found}
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise unreadable from None
+    if len(blocks) != len(found) or not isinstance(item, str) or not cfg.item_re.fullmatch(item):
+        raise unreadable
+    published, ended = blocks.get("Publication", {}), blocks.get("End publication", {})
+    if published.get("verified") is not True:
+        raise UnmatchedMerge("the end report does not say verified")
+    number, head = published.get("pr"), published.get("head")
+    if number is None:
+        raise UnmatchedMerge("the end report names no pull request")
+    repo, branch = published.get("repo"), published.get("branch")
+    if (type(number) is not int or not all(isinstance(v, str) for v in (repo, branch, head))
+            or not SHA_RE.fullmatch(head)):
+        raise unreadable
+    if (published.get("final") is not True or ended.get("final") is not True or ended.get("state") != "published"
+            or type(ended.get("pr")) is not int or (ended["pr"], ended.get("head")) != (number, head)):
+        raise UnmatchedMerge("the end report is not final")
+    return item, repo, branch, number, head
+
+
+def _reported(cfg: Config, repo: str, number: int, branch: str):
+    """Return the item and head of the end report that the job's controller wrote on the board.
+
+    Every host writes there. This is one exact search. The name comes from a branch
+    that `_published` accepted as a job, so nothing else reaches the query."""
+    name = branch.removeprefix("wt/")
+    title = f"Ephemeral run result: {name}"
+    try:
+        page = tracker(cfg, "search", f'"{title}"', "--all", "--deferred", "--limit", str(_REPORT_LIMIT))
+        # The words can also stand in other items. Only the whole title makes a report.
+        rows = [row for row in complete_tracker_page(page, _REPORT_LIMIT, reject_full=True) if row["title"] == title]
+    except _MERGE_ERRORS as exc:
+        raise UnmatchedMerge("the job has no publication record, and the board cannot be read: "
+                             + _failure(exc)) from None
+    if not rows:
+        raise UnmatchedMerge("the job has no publication record and no end report")
+    reports = {_read_report(cfg, name, row) for row in rows}
+    if len(reports) > 1:
+        raise UnmatchedMerge("the end reports contradict each other")
+    (item, *merge, head), = reports
+    if merge != [repo, branch, number]:
+        raise UnmatchedMerge("the end report does not agree with this pull request")
+    return (item,), head
+
+
 def _recorded_items(cfg: Config, repo: str, pr: dict):
     """The items of the job record when the merged head contains the published one."""
     if not cfg.publication_dir or not cfg.provider.supports_publications:
@@ -2009,7 +2071,11 @@ def _recorded_items(cfg: Config, repo: str, pr: dict):
     if pr.get("title_has_item") or cfg.item_re.search(pr.get("title") or ""):
         raise UnmatchedMerge("only the title names an item")
     head = pr["head"]["sha"]
-    items, published = _published(cfg, repo, pr["number"], pr["head"]["ref"])
+    job = repo, pr["number"], pr["head"]["ref"]
+    try:
+        items, published = _published(cfg, *job)
+    except NoRecord:
+        items, published = _reported(cfg, *job)
     if published == head:
         return items
     try:

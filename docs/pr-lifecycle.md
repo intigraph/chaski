@@ -73,8 +73,9 @@ The completed task must name one valid item. Its verified final `publication`,
 `publication_binding` and published `end_publication` must agree with the
 observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
 unbound even if the legacy record matches. An open PR needs the exact published
-head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs
-or searches the board to infer a binding.
+head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs.
+For an open PR it never searches the board. For a merged one it makes one exact
+search when this host has no record of the job, see **Jobs of another host**.
 
 ### GitHub PRs without a visible work item
 
@@ -943,6 +944,35 @@ When the two differ, the tick reads
 `merge_budget_s`. Only `ahead` or `identical` with the published head as merge
 base is a match. Admit that read on the same origin.
 
+#### Jobs of another host
+
+A job's record stays on the host that ran it. When both `<job>.binding-v1.json`
+and `<job>.json` are missing here, the tick looks for the end report that the
+controller of any host writes on the board: a child item with the exact title
+`Ephemeral run result: <job>`, written under the name of that job. Its parent is
+the item. Any record on this host, also one that does not match, is used instead
+and the board is not read.
+
+The report ends with two blocks, each one line of JSON:
+
+```text
+Publication: {"branch": "wt/<job>", "final": true, "head": "<40 hex>", "pr": 12, "repo": "owner/name", "verified": true}
+
+End publication: {"final": true, "head": "<40 hex>", "pr": 12, "state": "published"}
+```
+
+Both blocks must be there once and agree. Repository, branch and number must be
+those of the merge, and the head follows the same rule as a record. Other fields
+and the prose above the blocks are ignored. The report only names the item.
+Whether that item closes is decided as for every other merge.
+
+This is at most one `sd search` per unresolved merge and pass, for at most 20
+matches, with the configured `sd` reader and within `merge_budget_s`. Only the
+job name from the branch goes into it, after it matched the form of a job name.
+
+Several reports of one job must say the same. A job that worked a group of items
+writes one report for each of them, so its merge stays unresolved here.
+
 A merge from a job branch (`wt/<job>`) that names no item in its branch or body
 and has no match is never dropped. It stays in the inbox as an unresolved merge,
 counts in the metrics below, and every pass looks again. No item is written. The
@@ -950,7 +980,11 @@ log line gives the reason:
 
 | Reason | What settles it |
 | --- | --- |
-| `the job has no publication record`, `... is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the publication record is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the job has no publication record and no end report` | a record on this host, or an end report from the host that ran the job |
+| `the job has no publication record, and the board cannot be read: ...` | the next readable search |
+| `the end report is unreadable`, `... was not written by its job`, `... does not say verified`, `... names no pull request`, `... is not final`, `... does not agree with this pull request` | a person. A job that only pushed its branch names no pull request |
+| `the end reports contradict each other` | a person |
 | `the publication folder does not exist` | a correct `publication_dir`. No record can be read until then |
 | `the branch does not name a job` | a person. The branch starts with `wt/eph-task-`, but the rest is not a valid job name |
 | `cannot compare the merged head with the published head ...` | the next readable comparison |
@@ -1023,7 +1057,7 @@ Log lines name the repository, PR number, item and reason:
 ```text
 pr-lifecycle: unresolved merge example/project#12 demo-ab: TrackerReadError: tracker show failed, ...
 pr-lifecycle: skipped merge reference example/project#12 demo-exec: not in the tracker
-pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record
+pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record and no end report
 ```
 
 Set the optional `merge_metrics` to an absolute `.prom` path in the
