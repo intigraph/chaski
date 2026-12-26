@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.21.1](https://github.com/intigraph/chaski/compare/v0.21.0...v0.21.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **pendant:** publish no aliases and no operational directive ([#160](https://github.com/intigraph/chaski/issues/160)) ([62a1ec3](https://github.com/intigraph/chaski/commit/62a1ec3b8f7cb1a103bd27c57fab154b36e48572))
+
+## [0.21.0](https://github.com/intigraph/chaski/compare/v0.20.1...v0.21.0) (2026-12-13)
+
+
+### Features
+
+* **pr-lifecycle:** budget workflow reads and share remaining quota with drains ([#157](https://github.com/intigraph/chaski/issues/157)) ([046a446](https://github.com/intigraph/chaski/commit/046a4461c75a628b1a2d6e35b259291e5440f1f1))
+
+## [0.20.1](https://github.com/intigraph/chaski/compare/v0.20.0...v0.20.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **pr-lifecycle:** recruit nothing for a head in the merge queue ([#151](https://github.com/intigraph/chaski/issues/151)) ([c898315](https://github.com/intigraph/chaski/commit/c898315bbbc653fb6903bf65cacb37d848159b67))
+
+## [0.20.0](https://github.com/intigraph/chaski/compare/v0.19.0...v0.20.0) (2026-12-13)
+
+
+### Features
+
+* **github:** show rate-limited merge notices on a configured display ([#152](https://github.com/intigraph/chaski/issues/152)) ([07c6f97](https://github.com/intigraph/chaski/commit/07c6f976a7d509a91da5ee387149bb1c645f2231))
+
 ## [0.19.0](https://github.com/intigraph/chaski/compare/v0.18.0...v0.19.0) (2026-12-13)
 
 

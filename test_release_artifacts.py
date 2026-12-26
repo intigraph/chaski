@@ -7,6 +7,8 @@ import zipfile
 
 import pytest
 
+import graph_sink
+
 spec = importlib.util.spec_from_file_location(
     "release_artifacts", Path(__file__).parent / "scripts/release-artifacts.py")
 release = importlib.util.module_from_spec(spec)
@@ -41,6 +43,19 @@ def test_checksums_bind_actual_artifacts_and_reject_extra_payload(tmp_path):
     assert release.distributions(tmp_path, "0.1.0") != before
     (tmp_path / "unexpected.whl").touch()
     with pytest.raises(ValueError, match="exactly one"):
+        release.distributions(tmp_path, "0.1.0")
+
+
+@pytest.mark.parametrize("private", ["/home/someone/x", "see aegis-X"])
+def test_distributions_refuse_private_references(tmp_path, private):
+    make_distributions(tmp_path)
+    wheel = tmp_path / "chaski_reactor-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("module.py", f'VERSION = "{graph_sink.LEGACY_VOCABULARY_VERSION}"\n')
+    release.distributions(tmp_path, "0.1.0")
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("other.py", f"# fine\n# {private}\n")
+    with pytest.raises(ValueError, match="other.py:2 carries a private reference"):
         release.distributions(tmp_path, "0.1.0")
 
 

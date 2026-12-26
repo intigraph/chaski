@@ -108,6 +108,16 @@ class AlertmanagerSink:
         if event.get("resolution_of"):
             end = event["resolved_at"]
         fields = {k: ("" if v is None else v) for k, v in event.items()}
+        # A JSON-object evidence exposes its scalar fields as evidence_<key>, so
+        # a summary can name what the event is about, not only its item key.
+        try:
+            evidence = json.loads(event["evidence"]) if isinstance(event.get("evidence"), str) else None
+        except ValueError:
+            evidence = None
+        if isinstance(evidence, dict):
+            for k, v in evidence.items():
+                if isinstance(k, str) and _NAME.fullmatch(k) and (v is None or isinstance(v, (str, int, float))):
+                    fields.setdefault("evidence_" + k, "" if v is None else v)
         summary = self.alert.get("summary", "{event} for {item}").format_map(_Missing(fields))
         annotations = {"summary": summary}
         if event.get("evidence"):

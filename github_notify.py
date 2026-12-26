@@ -56,7 +56,7 @@ SCHEMA = "chaski.github.notify/v1"
 PREFIX = "github-notify"
 EX_TEMPFAIL = 75
 CLAIM_TTL_S = 300
-# event kind -> (what Stiwi reads, thread type). Only these are notifiable.
+# event kind -> (what the operator reads, thread type). Only these are notifiable.
 DEFAULT_KINDS = {
     "issues.opened": "issue opened", "issues.reopened": "issue reopened", "issues.closed": "issue closed",
     "pull_request.opened": "PR opened", "pull_request.reopened": "PR reopened",
@@ -69,6 +69,10 @@ DEFAULT_KINDS = {
 THREAD_TYPES = {"GitHubIssue": "issue", "GitHubPullRequest": "pr", "GitHubDiscussion": "discussion"}
 ENTITY_TYPES = set(THREAD_TYPES) | {"GitHubComment", "GitHubReview"}
 ACTIVITY = re.compile(r"^github\.activity\.[0-9a-f]{8,64}$")
+# One item per issue (issue_inbox delivery: alertmanager). Every qualifying
+# activity on the issue maps to it, so the item, its event id and the alert
+# raised for it are the same however many openings, replays or comments arrive.
+ISSUE = re.compile(r"^github\.issue\.[1-9][0-9]{0,9}$")
 TOPIC = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 ROUTES = ("push", "digest")
 
@@ -97,6 +101,7 @@ class Config:
     first_line: list[str] | None
     administrator: str | None
     raw: dict
+    issue_items: bool = False
 
     def route_for(self, actor: str | None) -> str:
         """Crew and bots get the digest. Anyone else, including an actor the
@@ -158,7 +163,7 @@ def parse_config(doc) -> Config:
     max_age = doc.get("max_age_minutes", 180)
     if isinstance(max_age, bool) or not isinstance(max_age, int) or not 1 <= max_age <= 10080:
         raise ConfigError("max_age_minutes must be an integer in [1, 10080]")
-    admin = None
+    admin, issue_items = None, False
     if "issue_inbox" in doc:
         inbox = doc["issue_inbox"]
         admin = inbox.get("administrator") if isinstance(inbox, dict) else None
@@ -166,6 +171,10 @@ def parse_config(doc) -> Config:
             raise ConfigError("issue_inbox.administrator must name the administrator agent")
         if doc.get("ntfy") is not None:
             raise ConfigError("use separate configurations for issue_inbox and ntfy")
+        delivery = inbox.get("delivery", "inbox")
+        if delivery not in ("inbox", "alertmanager"):
+            raise ConfigError("issue_inbox.delivery must be inbox or alertmanager")
+        issue_items = delivery == "alertmanager"
         kinds = [k for k in kinds if k in ("issues.opened", "issue_comment.created")]
     ntfy = {} if admin else _ntfy(doc)
     first = doc.get("first_line")
@@ -179,7 +188,7 @@ def parse_config(doc) -> Config:
                   kinds={k: DEFAULT_KINDS[k] for k in kinds}, max_age_s=max_age * 60.0,
                   window_days=max(1, -(-max_age // 1440)),
                   ledger=Path(ledger).expanduser() if isinstance(ledger, str) else None,
-                  administrator=admin, ntfy=ntfy, first_line=argv, raw=doc)
+                  administrator=admin, ntfy=ntfy, first_line=argv, raw=doc, issue_items=issue_items)
 
 
 # --------------------------------------------------------------------------- items
@@ -190,9 +199,17 @@ def item_key(repo: str, activity: str) -> str:
     return f"{PREFIX}:{repo}:{activity}"
 
 
+def issue_item_key(repo: str, number: int) -> str:
+    key = f"github.issue.{number}"
+    if not gr.REPO.match(repo) or type(number) is not int or not ISSUE.match(key):
+        raise ValueError("invalid issue item")
+    return f"{PREFIX}:{repo}:{key}"
+
+
 def parse_item(item: str) -> tuple[str, str]:
     parts = str(item).split(":")
-    if len(parts) != 3 or parts[0] != PREFIX or not gr.REPO.match(parts[1]) or not ACTIVITY.match(parts[2]):
+    if (len(parts) != 3 or parts[0] != PREFIX or not gr.REPO.match(parts[1])
+            or not (ACTIVITY.match(parts[2]) or ISSUE.match(parts[2]))):
         raise ValueError(f"not a notify item: {item!r}")
     return parts[1], parts[2]
 
@@ -252,28 +269,33 @@ def candidates(cfg: Config, repo: str, rows: list[dict], now: float) -> dict[str
     from replaying weeks of history to a phone: anything older than
     max_age_minutes is no candidate at all."""
     out = {}
-    for row in rows:
+    # Oldest first, so a per-issue item keeps its FIRST activity and a later
+    # comment cannot change what the item says. Ties never fall to input order:
+    # the opening wins, then the lower activity id.
+    def order(r):
+        return (r.get("ts") is None, r.get("ts") or 0, r.get("kind") != "issues.opened", str(r.get("a") or ""))
+    for row in sorted(rows, key=order):
         if row.get("ts") is None or now - row["ts"] > cfg.max_age_s:
             continue
         notice = notice_for(cfg, repo, row)
         if notice is not None and (not cfg.administrator or issue_target(notice)):
-            out[item_key(repo, notice["activity"])] = notice
+            if cfg.issue_items:
+                out.setdefault(issue_item_key(repo, notice["number"]), notice)
+            else:
+                out[item_key(repo, notice["activity"])] = notice
     return out
 
 
-class Adapter:
-    def __init__(self, cfg: Config, facts):
+class ActivityAdapter:
+    """Shared changes protocol for repository-scoped activity notifications."""
+
+    def __init__(self, cfg, facts):
         self.cfg, self.facts = cfg, facts
         self._cache: dict[str, dict[str, dict]] = {}
 
     def describe(self) -> dict:
         return {"version": 1, "graphs": [self.cfg.graph], "types": [gr.AEGIS + "GitHubActivity"],
                 "attributes": [gr.AEGIS + "inGitHubRepository", gr.AEGIS + "githubEventKind"]}
-
-    def notices(self, repo: str, now: float) -> dict[str, dict]:
-        if repo not in self._cache:
-            self._cache[repo] = candidates(self.cfg, repo, self.facts.snapshot(repo, now).rows, now)
-        return self._cache[repo]
 
     def discover(self, now: float, repos=None) -> list[str]:
         items: set[str] = set()
@@ -295,6 +317,23 @@ class Adapter:
         names = self.facts.repos_of(refs)
         return self.discover(now, [n for n in names if n in self.cfg.repos])
 
+    def handle(self, request: dict) -> dict:
+        now = float(request.get("now"))
+        if request.get("discover"):
+            return {"version": 1, "items": self.discover(now)}
+        if "route" in request:
+            return {"version": 1, "items": self.route(request["route"], now)}
+        if isinstance(request.get("items"), list):
+            return self.evaluate(request["items"], now)
+        raise ValueError("request needs discover, route or items")
+
+
+class Adapter(ActivityAdapter):
+    def notices(self, repo: str, now: float) -> dict[str, dict]:
+        if repo not in self._cache:
+            self._cache[repo] = candidates(self.cfg, repo, self.facts.snapshot(repo, now).rows, now)
+        return self._cache[repo]
+
     def evaluate(self, items: list[str], now: float) -> dict:
         records, next_checks = [], {}
         for item in items:
@@ -306,21 +345,13 @@ class Adapter:
                 continue  # aged out or no longer notifiable: chaski untracks it
             eid = event_id(item)
             request = {"schema": SCHEMA, "event_id": eid, "item": item, **notice}
+            # Per-issue items name the administrator as recipient; the
+            # Alertmanager sink turns that into the alert's keeper label.
             records.append({"item": item, "verdict": gr.READY, "event_id": eid, "work_kind": "notify",
-                            "assignee": None,
+                            "assignee": self.cfg.administrator if self.cfg.issue_items else None,
                             "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))})
             next_checks[item] = None
         return {"version": 1, "scope": list(items), "records": records, "next_checks": next_checks}
-
-    def handle(self, request: dict) -> dict:
-        now = float(request.get("now"))
-        if request.get("discover"):
-            return {"version": 1, "items": self.discover(now)}
-        if "route" in request:
-            return {"version": 1, "items": self.route(request["route"], now)}
-        if isinstance(request.get("items"), list):
-            return self.evaluate(request["items"], now)
-        raise ValueError("request needs discover, route or items")
 
 
 # --------------------------------------------------------------------------- receiver
@@ -354,7 +385,7 @@ def parse_request(event: dict, cfg: Config) -> dict:
     if actor is not None and (not isinstance(actor, str) or not gr.LOGIN.fullmatch(actor)):
         raise RequestError("actor is not a GitHub login")
     # The route is recomputed from the receiver's own crew list, never trusted:
-    # a stale adapter config cannot page Stiwi about crew activity.
+    # a stale adapter config cannot page the operator about crew activity.
     req["route"] = cfg.route_for(actor)
     return req
 
@@ -481,19 +512,19 @@ class NtfyPublisher:
             raise Ambiguous(f"ntfy outcome unknown: {exc}") from None
 
 
-def first_line(cfg: Config, req: dict) -> str:
+def first_line(cfg, req: dict, fallback: str = "(text is not stored in Quipu; open the link)") -> str:
     """The event's first line, from the configured reader, else a fixed note."""
     if cfg.first_line and req.get("url"):
         try:
             done = subprocess.run([*cfg.first_line, req["url"]], capture_output=True, text=True, timeout=20,
                                   check=False)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
             done = None
         if done is not None and done.returncode == 0:
             for line in done.stdout.splitlines():
                 if line.strip():
                     return line.strip()[:200]
-    return "(text is not stored in Quipu; open the link)"
+    return fallback
 
 
 def message_for(cfg: Config, req: dict) -> tuple[str, str]:
@@ -597,7 +628,7 @@ def main(argv: list[str] | None = None) -> int:
             doc = json.loads(args.fixture.read_text())
             facts = gr.FixtureFacts([e["episode"] for e in doc.get("episodes", [])])
         elif args.quipu:
-            facts = gr.QuipuFacts(args.quipu, cfg.graph, cfg.window_days)
+            facts = gr.QuipuFacts(args.quipu, cfg.graph, cfg.window_days, operation="github-notify")
         else:
             ap.error("--quipu or --fixture is required")
         adapter = Adapter(cfg, facts)

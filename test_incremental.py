@@ -639,6 +639,41 @@ def test_failed_tick_starts_the_drain_bound(setup, monkeypatch):
     assert runner.next_wakeup(690) >= 700
 
 
+def test_repeated_unknown_backs_off_and_retains_the_work(setup, monkeypatch):
+    """A Quipu read that keeps timing out is not re-hit on a fixed cadence:
+    each consecutive failure doubles the wait (capped), the change stays in
+    the inbox, and one success resets the back-off."""
+    conn, e, runner, calls = setup
+    runner.emitter = Emitter("e", ["unused"], 86400, "owner", change_driven=True, drain_interval_s=300)
+    runner.tick(100)
+    conn.execute("INSERT INTO change_inbox VALUES ('e',2,0,?)", (json.dumps(change()),))
+    attempts = []
+    real = inc.call
+
+    def timing_out(emitter, request=None):
+        attempts.append(request)
+        raise RuntimeError("adapter exited 3: quipu /query failed: timed out")
+    monkeypatch.setattr(inc, "call", timing_out)
+    now, times = 400, []
+    while now < 400 + 4 * 3600:
+        before = len(attempts)
+        runner.tick(now)
+        if len(attempts) > before:
+            times.append(now)
+            assert runner.next_wakeup(now) >= runner.retry_at
+        now += 10
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    assert gaps[:5] == [300, 600, 1200, 2400, 3600]   # doubling from the drain bound, capped
+    assert all(g == inc.UNKNOWN_BACKOFF_MAX_S for g in gaps[4:])
+    assert runner.runs["unknown"] == len(times)
+    assert conn.execute("SELECT COUNT(*) FROM change_inbox WHERE emitter='e'").fetchone()[0] == 1  # retained
+    monkeypatch.setattr(inc, "call", real)
+    runner.tick(runner.retry_at)
+    assert runner.unknown_streak == 0
+    assert inc.unknown_backoff(1, 0) == inc.UNKNOWN_BACKOFF_BASE_S
+    assert inc.unknown_backoff(99, 300) == inc.UNKNOWN_BACKOFF_MAX_S
+
+
 def test_adapter_budget_is_shared_across_change_emitters(tmp_path, monkeypatch):
     """aegis-ssvr review: four change emitters each with their own bound add up;
     the shared AdapterBudget admits one drain tick per interval fleet-wide."""
@@ -672,3 +707,24 @@ def test_adapter_budget_is_shared_across_change_emitters(tmp_path, monkeypatch):
     assert len(drains) == 2                           # t=10 and t=610, across ALL four emitters
     assert all(r.next_wakeup(1190) >= 1210 for r in runners)
     conn.close()
+
+
+def test_poll_catch_up_is_bounded_to_ten_pages_of_100_and_reports_lag(setup):
+    conn, _, runner, _ = setup
+    conn.execute("INSERT INTO change_cursor VALUES (1,0)")
+    pages = [{"records": [change(tx)], "next_tx": tx, "watermark_tx": 50} for tx in range(1, 51)]
+    q = Feed(pages)
+    seen = []
+    original = q._request
+    def request(method, path):
+        seen.append(parse_qs(urlparse(path).query)["limit"])
+        return original(method, path)
+    q._request = request
+    feed = inc.ChangeFeed(q, [runner])
+    feed.poll()
+    assert seen == [["100"]] * 10
+    assert q.since == list(range(10))
+    assert conn.execute("SELECT tx FROM change_cursor").fetchone()[0] == 10
+    assert feed.lag == 40 and feed.lag_report() == 40
+    feed.poll()
+    assert conn.execute("SELECT tx FROM change_cursor").fetchone()[0] == 20

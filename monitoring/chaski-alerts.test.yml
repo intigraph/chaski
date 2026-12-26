@@ -21,3 +21,120 @@ tests:
             exp_annotations:
               summary: 'Emitter stuck cannot fit one item in the request burst'
               description: 'A persisted one-item cost floor exceeds the shared request burst. Work is retained and excluded from reconcile completion. Correct the adapter or use the reviewed budget and state-disposition path; restarting does not clear the floor.'
+  - interval: 1m
+    input_series:
+      - series: 'chaski_emitter_describe_suspended{emitter="bad",reason="exit"}'
+        values: '1x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ChaskiEmitterDescribeSuspended
+        exp_alerts:
+          - exp_labels:
+              emitter: bad
+              reason: exit
+              severity: warning
+            exp_annotations:
+              summary: 'Emitter bad is suspended: --describe failed (exit)'
+              description: 'The adapter failed its startup --describe probe, so chaski runs without this emitter while every other emitter continues. Fix the adapter and restart chaski to resume it.'
+  - interval: 1m
+    input_series:
+      - series: 'chaski_merge_unresolved_new{forge="github",graph="demo"}'
+        values: '0 0 1 1 0 0'
+      # Known ones stay in the total and do not alert.
+      - series: 'chaski_merge_unresolved_new{forge="forgejo",graph="demo"}'
+        values: '0x5'
+      - series: 'chaski_merge_unresolved{forge="forgejo",graph="demo"}'
+        values: '7x5'
+      - series: 'chaski_merge_oldest_unresolved_age_seconds{forge="forgejo",graph="demo"}'
+        values: '900000+60x5'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ChaskiMergeUnresolved
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ChaskiMergeUnresolved
+        exp_alerts:
+          - exp_labels:
+              forge: github
+              graph: demo
+              severity: warning
+            exp_annotations:
+              summary: 'A merged pull request on github has not updated its items for over an hour'
+              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines, or the repository and reason on its merge scan lines. Reads are retried every pass. An uncertain write needs a review of the item. This alert ends 24 hours after a merge was first seen. chaski_merge_unresolved still counts it.'
+      - eval_time: 4m
+        alertname: ChaskiMergeUnresolved
+        exp_alerts: []
+  - interval: 1m
+    input_series:
+      - series: 'chaski_merge_last_pass_timestamp_seconds{forge="github",graph="demo"}'
+        values: '0x70'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: ChaskiMergePassStale
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: ChaskiMergePassStale
+        exp_alerts:
+          - exp_labels:
+              forge: github
+              graph: demo
+              severity: warning
+            exp_annotations:
+              summary: 'Merges on github have not been processed for over an hour'
+              description: 'The PR lifecycle has not completed a merge pass, so the unresolved merge values are old. Check the lifecycle service.'
+  # test_run_streak.py proves that the runner writes this sequence.
+  - interval: 1m
+    input_series:
+      - series: 'chaski_run_consecutive_failures{run="tick"}'
+        values: '0 1 2 3 4 0 1 2 3 0'
+      - series: 'chaski_run_consecutive_failures{run="other"}'
+        values: '0 1 0 1 2 0 1 0 2 0'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ChaskiRunFailing
+        exp_alerts:
+          - exp_labels:
+              run: tick
+              severity: warning
+            exp_annotations:
+              summary: 'The scheduled run tick has failed 3 times in a row'
+              description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'
+      - eval_time: 4m
+        alertname: ChaskiRunFailing
+        exp_alerts:
+          - exp_labels:
+              run: tick
+              severity: warning
+            exp_annotations:
+              summary: 'The scheduled run tick has failed 4 times in a row'
+              description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'
+      - eval_time: 5m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ChaskiRunFailing
+        exp_alerts:
+          - exp_labels:
+              run: tick
+              severity: warning
+            exp_annotations:
+              summary: 'The scheduled run tick has failed 3 times in a row'
+              description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'
+      - eval_time: 9m
+        alertname: ChaskiRunFailing
+        exp_alerts: []

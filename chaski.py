@@ -77,10 +77,11 @@ class Rule:
     enabled: bool = True
     comment: str = ""
     interval_s: int = 0
+    definition_tx: int | None = field(default=None, init=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Rule":
-        known = {f for f in cls.__dataclass_fields__ if f != "interval_s"}
+        known = {f for f in cls.__dataclass_fields__ if f not in {"interval_s", "definition_tx"}}
         extra = set(d) - known
         if extra:
             raise RuleError(f"unknown field(s) {sorted(extra)}; fields mirror aegis:Reaction")
@@ -148,6 +149,7 @@ class Quipu:
 @dataclass
 class RuleState:
     firing: set[str] = field(default_factory=set)
+    firing_tx: dict[str, int] = field(default_factory=dict)
     last_success: float = 0.0
     last_attempt: float = 0.0
     evaluations: dict[str, int] = field(default_factory=lambda: {"true": 0, "false": 0, "unknown": 0})
@@ -166,11 +168,13 @@ class Reactor:
         self.event_errors = 0
         self.last_event_poll = 0.0
         self.lock = threading.Lock()
+        self.definitions = None
         self.change_feed = None
         self.change_stream = None
         self.runners: list = []  # stage 2 emitters, attached by main()
-        self.request_budget = None  # aegis-ssvr C1: one process-wide quipu request budget
+        self.request_budget = None  # one process-wide quipu request budget
         self.reconciler = None
+        self.suspended_emitters = {}  # label -> reason its startup --describe failed
         self.scheduled = None  # Quipu ScheduledJobs runner; only with an enabled config block
         from deadline_heap import DeadlineHeap
         self.deadlines = DeadlineHeap()
@@ -252,9 +256,11 @@ class Reactor:
         started, resolved = focus - st.firing, st.firing - focus
         st.transitions += len(started) + len(resolved)
         for f in sorted(started):
-            LOG.info("rule %s FIRING for %s", rule.label, f)
+            if rule.definition_tx is not None:
+                st.firing_tx[f] = rule.definition_tx
+            LOG.info("rule %s FIRING for %s definition_tx=%s", rule.label, f, rule.definition_tx)
         for f in sorted(resolved):
-            LOG.info("rule %s RESOLVED for %s", rule.label, f)
+            LOG.info("rule %s RESOLVED for %s definition_tx=%s", rule.label, f, st.firing_tx.pop(f, None))
         st.firing = focus
         st.last_success = now
 
@@ -286,6 +292,12 @@ class Reactor:
     def tick(self, now: float) -> None:
         self._initialize_timers(now)
         self.wakes += 1
+        if self.definitions is not None:
+            if self.change_stream is not None:
+                self.change_stream.pump(self.change_feed)
+            if self.change_feed.definition_changed or now >= self.definitions.retry:
+                self.change_feed.definition_changed = False
+                self.definitions.refresh(now)
         poll_changes, event_due, runners_due = False, set(), set()
         reconcile_due = scheduled_due = False
         with self.lock:
@@ -297,6 +309,8 @@ class Reactor:
                     self.evaluate(rule, now)
                     self.due_evaluations += 1
                     self.deadlines.set((kind, label), now + max(1, rule.interval_s))
+                elif kind == 'definitions':
+                    continue
                 elif kind == 'runner':
                     runners_due.add(label)
                 elif kind == 'reconcile':
@@ -327,9 +341,7 @@ class Reactor:
                 self.change_stream = None
                 self._stream_held = True
             # Snapshot on the owner thread; the scrape thread must not touch SQLite.
-            costs = [r.cost_per_item for r in self.runners if getattr(r, "cost_per_item", None)]
-            per_item = sum(costs) / len(costs) if costs else float(getattr(self.runners[0], "call_requests", 40))
-            self._reconcile_lines = self.reconciler.metrics(_esc, per_item)
+            self._reconcile_lines = self.reconciler.metrics(_esc)
             for runner in self.runners:
                 if runner.emitter.change_driven:
                     runner.paused = paused
@@ -337,12 +349,14 @@ class Reactor:
         # the cursor jumps to that watermark instead of replaying history.
         if poll_changes and not paused:
             self.change_feed.poll(now)
-        if self.change_stream is not None and not paused:
+        if self.change_stream is not None and not paused and self.definitions is None:
             if self.request_budget is not None:
                 self.change_stream.grant(self.request_budget, now)
             self.change_stream.pump(self.change_feed)
         if self.change_feed is not None:
-            runners_due.update(self.change_feed.take_dirty())
+            runners_due.update(self.change_feed.take_dirty() & self._runner_by_label.keys())
+            if self.definitions is not None and self.change_feed.definition_changed:
+                self.deadlines.set(('definitions', ''), now)
             if self.scheduled is not None and self.change_feed.take_watched():
                 self.scheduled.mark_changed()  # a write landed in the job graph
                 scheduled_due = True
@@ -385,6 +399,9 @@ class Reactor:
             ]
             for r in self.rules:
                 for f in sorted(self.states[r.label].firing):
+                    if f in self.states[r.label].firing_tx:
+                        lines.append(f'chaski_rule_firing_definition_tx{{rule="{_esc(r.label)}",focus="{_esc(f)}"}} '
+                                     f'{self.states[r.label].firing_tx[f]}')
                     # keeper = the rule's owner, so Alertmanager routes by who acts on it.
                     lines.append(f'chaski_rule_firing{{rule="{_esc(r.label)}",focus="{_esc(f)}",'
                                  f'severity="{r.severity}",keeper="{_esc(r.owner)}"}} 1')
@@ -401,7 +418,9 @@ class Reactor:
             lines += ["# TYPE chaski_transitions_total counter"]
             for r in self.rules:
                 lines.append(f'chaski_transitions_total{{rule="{_esc(r.label)}"}} {self.states[r.label].transitions}')
-            feed_lag = max(self.event_lag, self.change_feed.lag if self.change_feed else -1)
+            # A stopped stream observes no new head: its last lag is not a measurement.
+            refused_tx = getattr(self.change_stream, "refused_tx", None)
+            feed_lag = max(self.event_lag, self.change_feed.lag if self.change_feed and refused_tx is None else -1)
             feed_errors = (self.event_errors + (self.change_feed.errors if self.change_feed else 0)
                            + (self.change_stream.errors if self.change_stream else 0))
             lines += ["# HELP chaski_events_lag Events behind the feed head at the last poll; -1 = not yet known.",
@@ -409,7 +428,7 @@ class Reactor:
                       "# TYPE chaski_event_poll_errors_total counter",
                       f"chaski_event_poll_errors_total {feed_errors}"]
             if self.change_feed is not None:
-                lag = self.change_feed.lag_report()
+                lag = self.change_feed.lag_report() if refused_tx is None else None
                 seen = self.change_feed.head_observed_at
                 lines += ["# HELP chaski_changes_lag_transactions Newest observed Quipu watermark "
                           "minus the durable cursor; absent while UNKNOWN (see chaski_changes_lag_known).",
@@ -437,12 +456,23 @@ class Reactor:
                 lines += ["# HELP chaski_changes_stream_events_received_total SSE change pages received "
                           "by the reactor, including refused and replayed deliveries; not commit acknowledgements.",
                           "# TYPE chaski_changes_stream_events_received_total counter",
-                          f"chaski_changes_stream_events_received_total {self.change_stream.received}"]
+                          f"chaski_changes_stream_events_received_total {self.change_stream.received}",
+                          "# HELP chaski_changes_stream_refused_transaction The transaction Quipu refuses to "
+                          "stream (one record exceeds a frame); 0 = none. The stream has stopped.",
+                          "# TYPE chaski_changes_stream_refused_transaction gauge",
+                          f"chaski_changes_stream_refused_transaction {refused_tx or 0}"]
             if self.request_budget is not None:
                 lines += self.request_budget.metrics(_esc)
             lines += getattr(self, "_reconcile_lines", [])
             if self.scheduled is not None:
                 lines += _scheduled_metrics(self.scheduled)
+            if self.suspended_emitters:
+                lines += ["# HELP chaski_emitter_describe_suspended 1 while an emitter is suspended "
+                          "because its startup --describe probe failed.",
+                          "# TYPE chaski_emitter_describe_suspended gauge"]
+                for label, reason in sorted(self.suspended_emitters.items()):
+                    lines.append(f'chaski_emitter_describe_suspended{{emitter="{_esc(label)}",'
+                                 f'reason="{_esc(reason)}"}} 1')
             if self.runners:
                 lines += ["# HELP chaski_emitter_outbox_pending Events queued and not yet received.",
                           "# TYPE chaski_emitter_outbox_pending gauge"]
@@ -494,9 +524,17 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
     """Stage 2 emitters (see emitter.py). Separate from `rules` on purpose: a
     rule is a SPARQL condition mirroring aegis:Reaction; an emitter runs an
     external verdict adapter and owns transition state."""
-    import emitter
+    return parse_emitters(yaml.safe_load(path.read_text()) or {})
 
-    doc = yaml.safe_load(path.read_text()) or {}
+
+def parse_emitters(doc):
+    import emitter
+    import camayoc_command_sink
+
+    try:
+        declared = camayoc_command_sink.parse_declarations(doc.get("commands"))
+    except ValueError as exc:
+        raise RuleError(f"commands: {exc}") from None
     out = []
     for d in doc.get("emitters", []):
         required = ("label", "schedule", "owner", "sink")
@@ -512,9 +550,18 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
                 validate(d["sink"]["scheduled"])
             except (ValueError, TypeError, OSError) as exc:
                 raise RuleError(f"emitter {d['label']}: invalid scheduled sink: {exc}") from None
+        elif kinds == {"camayoc-command"} or ("camayoc-command" in kinds and "graph" in kinds
+                                               and kinds <= {"graph", "camayoc-command", "alertmanager"}):
+            # A declared Camayoc command; the legacy argv command sink is exclusive with it.
+            try:
+                binding = camayoc_command_sink.parse_binding(d["sink"]["camayoc-command"], declared)
+            except ValueError as exc:
+                raise RuleError(f"emitter {d['label']}: {exc}") from None
+            d = {**d, "sink": {**d["sink"], "camayoc-command": binding}}
         elif kinds != {"jsonl"} and not ("graph" in kinds and kinds <= {"graph", "command", "alertmanager"}):
-            raise RuleError(f"emitter {d['label']}: sink must be {{jsonl: <path>}} or {{graph: {{...}}}},"
-                            " optionally with command: {...} and/or alertmanager: {...} beside graph")
+            raise RuleError(f"emitter {d['label']}: sink must be {{jsonl: <path>}}, {{graph: {{...}}}}"
+                            " optionally with command: {...} (legacy argv) or camayoc-command: {...}"
+                            " and/or alertmanager: {...} beside graph, or camayoc-command: {...} alone")
         if kinds == {"jsonl"} and isinstance(d["sink"]["jsonl"], dict):
             j = d["sink"]["jsonl"]
             if (set(j) - {"path", "project"} or not isinstance(j.get("path"), str) or not j["path"]
@@ -559,7 +606,8 @@ def load_emitters(path: Path) -> list[tuple[emitter.Emitter, dict]]:
         if type(drain) is not int or not 0 <= drain <= 86400:
             raise RuleError("drain_interval_s must be an integer 0..86400")
         recovery = d.get("resolve_recovery", False)
-        if not isinstance(recovery, bool) or (recovery and ("command" in kinds or d.get("trigger") == "external")):
+        if not isinstance(recovery, bool) or (recovery and ({"command", "camayoc-command"} & kinds
+                                                             or d.get("trigger") == "external")):
             raise RuleError("recovery must be boolean and requires a verdict emitter without a command sink")
         backlog = d.get("directive_backlog_jsonl")
         if "directive_backlog_jsonl" in d:
@@ -612,6 +660,15 @@ def make_sink(e: emitter.Emitter, sink: dict, quipu_url: str):
         if isinstance(j, dict):
             return em.JsonlSink(j["path"], project=j.get("project"))
         return em.JsonlSink(j)
+    command = None
+    if "camayoc-command" in sink:
+        import camayoc_command_sink as ccs
+        binding = sink["camayoc-command"]
+        if not isinstance(binding, ccs.Binding):
+            raise RuleError(f"emitter {e.label}: camayoc-command sink was not loaded through its declarations")
+        command = ccs.CamayocCommandSink(e.label, binding)
+        if set(sink) == {"camayoc-command"}:
+            return command
     import graph_sink
 
     g = sink["graph"]
@@ -620,19 +677,23 @@ def make_sink(e: emitter.Emitter, sink: dict, quipu_url: str):
     reaction = {"label": e.label, "schedule": f"PT{e.interval_s}S", "owner": e.owner,
                 "severity": g["severity"], "action": list(g["action"]),
                 "condition": g["condition"], "comment": g["comment"]}
+    if e.definition_tx is not None:
+        reaction["definition_predicate"] = g["definition_predicate"]
     if e.externally_triggered:
         reaction.update(trigger_kind="event", event_types=e.event)
     graph = graph_sink.QuipuFiringSink(
         quipu_url, token, reaction,
         vocabulary=g.get("vocabulary", graph_sink.DEFAULT_VOCABULARY))
-    if not {"command", "alertmanager"} & set(sink):
+    if not {"command", "camayoc-command", "alertmanager"} & set(sink):
         return graph
     import alertmanager_sink
 
     # Order: graph (the firing exists), then the command (the domain work), then
     # Alertmanager (a person is told). Every member is idempotent on the event id.
     chain = [graph]
-    if "command" in sink:
+    if command is not None:
+        chain.append(command)
+    if "command" in sink:  # legacy: an operator argv, for adapters that are not yet commands
         import command_sink
         c = sink["command"]
         chain.append(command_sink.CommandSink(c["argv"], float(c.get("timeout_s", 120))))
@@ -665,7 +726,9 @@ def main(argv: list[str] | None = None) -> int:
                                  epilog="For read-only agent orientation, run: chaski prime")
     add_version_argument(ap, "chaski")
     ap.add_argument("--quipu", required=True, help="quipu base URL")
-    ap.add_argument("--rules", required=True, type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--rules", type=Path)
+    source.add_argument("--definitions", type=Path, help="named graph and trusted host bindings")
     ap.add_argument("--state", required=True, type=Path, help="event cursor file")
     ap.add_argument("--metrics-port", type=int, default=9481)
     ap.add_argument("--event-poll", type=int, default=MIN_EVENT_POLL_S,
@@ -677,9 +740,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="GLOBAL minimum seconds between sink writes, across all emitters")
     ap.add_argument("--adapter-drain-interval", type=float, default=600.0,
                     help="GLOBAL minimum seconds between incremental adapter drain ticks,"
-                         " across all change-driven emitters (aegis-ssvr)")
+                         " across all change-driven emitters")
     ap.add_argument("--request-budget-rate", type=float, default=0.0,
-                    help="ONE process-wide quipu request budget in req/s (aegis-ssvr C1);"
+                    help="ONE process-wide quipu request budget in req/s;"
                          " 0 keeps the per-tick drain budget. Requires budget-capped adapters")
     ap.add_argument("--request-budget-burst", type=int, default=40,
                     help="token bucket size in requests; also the largest single reservation")
@@ -702,9 +765,23 @@ def main(argv: list[str] | None = None) -> int:
                              help="explicit local transition: protected store_id/log_epoch JSON")
     source_mode.add_argument("--check-change-source", type=Path,
                              help="read-only preflight against protected store_id/log_epoch JSON")
+    source_mode.add_argument("--init-change-inbox", action="store_true",
+                             help="create an ABSENT change-driven inbox at the current Quipu head;"
+                                  " delivers nothing and evaluates no rules")
+    ap.add_argument("--change-source", type=Path,
+                    help="with --init-change-inbox: bind this store_id/log_epoch JSON in the"
+                         " same transaction")
     ap.add_argument("--expected-change-cursor", type=int,
                     help="exact existing cursor for the reviewed source-binding transition")
     args = ap.parse_args(argv)
+    if args.definitions and args.emitters:
+        ap.error("--definitions cannot be combined with file emitters")
+    if args.change_source is not None and not args.init_change_inbox:
+        ap.error('--change-source requires --init-change-inbox')
+    if args.init_change_inbox:
+        if args.expected_change_cursor is not None or args.once:
+            ap.error('inbox initialization observes the head cursor and cannot evaluate rules')
+        return _init_change_inbox(args, args.emitter_db or args.state.with_name("emitter.db"))
     if args.check_change_source is not None:
         if args.expected_change_cursor is not None or args.once:
             ap.error('source preflight cannot bind a cursor or evaluate rules')
@@ -720,7 +797,7 @@ def main(argv: list[str] | None = None) -> int:
     from consumer_lease import ConsumerLease, ConsumerLeaseError
 
     inbox = ((args.emitter_db or args.state.with_name("emitter.db"))
-             if args.emitters or args.bind_change_source else None)
+             if args.emitters or args.definitions or args.bind_change_source else None)
     if args.bind_change_source is not None and not inbox.is_file():
         ap.error('source binding requires existing inbox custody; no initialization')
     try:
@@ -788,6 +865,76 @@ def _check_consumer_source(inbox, identity_file):
         return refuse('inbox_unreadable')
 
 
+def _init_change_inbox(args, inbox):
+    """Create an absent inbox at the observed head under both consumer leases.
+
+    Reads no rules and no history, and writes no inbox, outbox or delivery row.
+    A zero-length file holds no state (the lease itself creates one), so it
+    counts as absent; any other existing path is refused, never reset.
+    """
+    import sqlite3
+    import stat
+    from consumer_lease import ConsumerLease, ConsumerLeaseError
+    from emitter import ProtocolError
+    from incremental import _source_identity, init_stream_inbox, observe_change_head
+
+    def refuse(reason):
+        print(json.dumps({'status': 'REFUSED', 'reason': reason}))
+        return 2
+
+    def absent():
+        if any(Path(str(inbox) + suffix).exists() for suffix in ('-wal', '-journal', '-shm')):
+            return False
+        try:
+            info = inbox.lstat()
+        except FileNotFoundError:
+            return True
+        return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+    identity = None
+    if args.change_source is not None:
+        try:
+            with args.change_source.open('rb') as file:
+                raw = file.read(4097)
+        except OSError:
+            return refuse('identity_unreadable')
+        if len(raw) > 4096:
+            return refuse('identity_exceeds_budget')
+        try:
+            identity = json.loads(raw)
+            _source_identity(identity)
+        except (ValueError, UnicodeError, ProtocolError):
+            return refuse('identity_invalid')
+    if not absent():
+        return refuse('inbox_exists')
+    try:
+        with ConsumerLease(args.state, inbox):
+            # Recheck under custody: another initializer may have finished first.
+            if not absent():
+                return refuse('inbox_exists')
+            try:
+                cursor = observe_change_head(Quipu(args.quipu), identity)
+            except ProtocolError as exc:
+                LOG.error("change head refused: %s", exc)
+                return refuse('head_invalid')
+            except (OSError, ValueError) as exc:
+                LOG.error("change head UNKNOWN: %s", exc)
+                return refuse('head_unavailable')
+            conn = sqlite3.connect(inbox, isolation_level=None)
+            try:
+                init_stream_inbox(conn, cursor, identity)
+            except (ProtocolError, sqlite3.Error) as exc:
+                LOG.error("inbox initialization rolled back: %s", exc)
+                return refuse('init_failed')
+            finally:
+                conn.close()
+    except ConsumerLeaseError as exc:
+        LOG.error("%s", exc)
+        return refuse('lease_unavailable')
+    print(json.dumps({'status': 'INITIALIZED', 'cursor': cursor}))
+    return 0
+
+
 def _bind_consumer_source(args, inbox):
     import sqlite3
     from incremental import bind_stream_source
@@ -825,10 +972,11 @@ def attach_scheduled_jobs(args, reactor, conf: dict) -> None:
     from quipu_reactions import _knot_writer
 
     def query(sparql: str) -> list[dict]:
-        out = reactor.quipu._request("POST", "/query", {"query": sparql})
-        if out.get("truncated") or out.get("rows") is None:
-            raise qs.Unknown("query truncated or without rows")
-        return out["rows"]
+        from runtime_definitions import read_rows
+        try:
+            return read_rows(reactor.quipu, sparql)
+        except ValueError as exc:
+            raise qs.Unknown(str(exc)) from exc
 
     ledger = qs.SlotLedger(conf.get("state") or args.state.with_name("scheduled-jobs.db"))
     reactor.scheduled = qs.Runner(conf, query, _knot_writer({**conf, "quipu": args.quipu}),
@@ -840,8 +988,120 @@ def attach_scheduled_jobs(args, reactor, conf: dict) -> None:
                  " wakeup or restart")
 
 
+class GraphDefinitions:
+    """Stage a full candidate before replacing the reactor's live timers and runners."""
+
+    def __init__(self, reactor, host, conn, args):
+        import emitter
+        from incremental import AdapterBudget, ChangeFeed, SCHEMA
+
+        self.reactor, self.host, self.conn = reactor, host, conn
+        self.budget = emitter.WriteBudget(args.emitter_write_interval)
+        self.drain = AdapterBudget(args.adapter_drain_interval)
+        self.snapshot = None
+        self.retry = float("inf")
+        conn.executescript(SCHEMA)
+        reactor.change_feed = ChangeFeed(reactor.quipu, [], conn=conn)
+        reactor.change_feed.definition_graph = host["graph"]
+        reactor.definitions = self
+
+    def refresh(self, now):
+        import emitter
+        from incremental import ChangeRunner
+        from runtime_definitions import load
+
+        reactor = self.reactor
+        staged, runners = [], []
+        old = {r.emitter.label: r for r in reactor.runners}
+        configs = {e.label: sink for e, sink in self.snapshot.emitters} if self.snapshot else {}
+        try:
+            candidate = load(reactor.quipu, self.host, self.snapshot)
+            for source, sink_config in candidate.emitters:
+                current = old.get(source.label)
+                if current and current.emitter == source and configs[source.label] == sink_config:
+                    runners.append(current)
+                    continue
+                sink = make_sink(source, sink_config, reactor.quipu.base)
+                staged.append(sink)
+                runners.append(ChangeRunner(source, self.conn, sink, self.budget, self.drain, stage=True)
+                               if source.change_driven else emitter.Runner(source, self.conn, sink, self.budget))
+            retired = [r for r in reactor.runners if r not in runners]
+            for runner in retired:
+                if self.conn.execute("SELECT 1 FROM outbox o WHERE emitter=? AND delivered_at IS NULL AND "
+                                     + emitter.undisposed("o") + " LIMIT 1", (runner.emitter.label,)).fetchone():
+                    raise ValueError("pending delivery still needs previous sink")
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                for runner in runners:
+                    if runner.emitter.change_driven and old.get(runner.emitter.label) is not runner:
+                        runner.activate_subscription()
+        except Exception as exc:
+            LOG.warning("definition read UNKNOWN, keeping previous definitions (%s)", type(exc).__name__)
+            self.retry = now + reactor.event_poll_s
+            reactor.deadlines.set(("definitions", ""), self.retry)
+            _close_sinks(staged)
+            return False
+
+        with reactor.lock:
+            self.snapshot = candidate
+            self.retry = float("inf")
+            reactor.deadlines.cancel(("definitions", ""))
+            for label in reactor._rules:
+                reactor.deadlines.cancel(("rule", label))
+            reactor.rules = candidate.rules
+            reactor._rules = {}
+            reactor.states = {r.label: reactor.states.get(r.label, RuleState()) for r in candidate.rules}
+            for rule in candidate.rules:
+                reactor.update_rule(rule)
+            for runner in retired:
+                reactor.deadlines.cancel(("runner", runner.emitter.label))
+            reactor.runners = runners
+            reactor._runner_by_label = {r.emitter.label: r for r in runners}
+            reactor.change_feed.runners = [r for r in runners if r.emitter.change_driven]
+            for runner in runners:
+                if old.get(runner.emitter.label) is not runner:
+                    reactor.deadlines.set(("runner", runner.emitter.label), now)
+        _close_sinks([r.sink for r in retired])
+        return True
+
+
+def run_graph_consumer(args):
+    import emitter
+
+    if args.request_budget_rate:
+        raise RuleError("graph definitions do not yet support budgeted adapters")
+    host = yaml.safe_load(args.definitions.read_text())
+    reactor = Reactor(Quipu(args.quipu), [], args.state, args.event_poll)
+    conn = emitter.connect(args.emitter_db or args.state.with_name("emitter.db"))
+    try:
+        runtime = GraphDefinitions(reactor, host, conn, args)
+        if (not args.once and not args.changes_stream
+                and not conn.execute("SELECT tx FROM change_cursor WHERE id=1").fetchone()):
+            # Establish the poll cursor before reading so a concurrent edit is replayed.
+            reactor.change_feed.poll()
+            if not reactor.change_feed.ready:
+                LOG.error("definition change cursor UNKNOWN")
+                return 2
+        if not runtime.refresh(time.time()):
+            return 2
+        scheduled = scheduled_jobs_config(args.definitions)
+        if scheduled:
+            attach_scheduled_jobs(args, reactor, scheduled)
+        return _serve_consumer(args, reactor, reactor.rules)
+    finally:
+        try:
+            if reactor.change_stream is not None:
+                reactor.change_stream.close()
+            _close_sinks([r.sink for r in reactor.runners])
+        finally:
+            conn.close()
+
+
 def run_consumer(args) -> int:
     """Enter only after both persistent cursor and inbox custody are held."""
+    if getattr(args, "definitions", None):
+        return run_graph_consumer(args)
+    LOG.warning("file rule and emitter configuration is deprecated, migrate to --definitions")
     rules = load_rules(args.rules)
     scheduled = scheduled_jobs_config(args.rules)
     reactor = Reactor(Quipu(args.quipu), rules, args.state, args.event_poll)
@@ -852,7 +1112,7 @@ def run_consumer(args) -> int:
 
             conn = emitter.connect(args.emitter_db or args.state.with_name("emitter.db"))
             budget = emitter.WriteBudget(args.emitter_write_interval)  # ONE, shared by all
-            from incremental import AdapterBudget, ChangeFeed, ChangeRunner
+            from incremental import AdapterBudget, ChangeFeed, ChangeRunner, DescribeFailed
 
             drain = AdapterBudget(args.adapter_drain_interval)  # ONE, shared by change emitters
             rate = getattr(args, "request_budget_rate", 0.0) or 0.0
@@ -871,11 +1131,18 @@ def run_consumer(args) -> int:
                                     " change-driven emitters with budget-capped adapters")
                 sink = make_sink(e, definition, args.quipu)
                 sinks.append(sink)  # retain custody even if runner construction fails
-                reactor.runners.append(
-                    ChangeRunner(e, conn, sink, budget, drain, request_budget=requests,
-                                 call_requests=args.adapter_call_requests) if e.change_driven and requests
-                    else ChangeRunner(e, conn, sink, budget, drain) if e.change_driven
-                    else emitter.Runner(e, conn, sink, budget))
+                try:
+                    reactor.runners.append(
+                        ChangeRunner(e, conn, sink, budget, drain, request_budget=requests,
+                                     call_requests=args.adapter_call_requests) if e.change_driven and requests
+                        else ChangeRunner(e, conn, sink, budget, drain) if e.change_driven
+                        else emitter.Runner(e, conn, sink, budget))
+                except DescribeFailed as exc:
+                    # One adapter's failed probe suspends that emitter only; the
+                    # process and every other emitter keep running. The gauge
+                    # below alerts until a restart describes it successfully.
+                    reactor.suspended_emitters[e.label] = exc.reason
+                    LOG.error("emitter %s SUSPENDED: %s", e.label, exc)
             changing = [r for r in reactor.runners if r.emitter.change_driven]
             if changing:
                 reactor.change_feed = ChangeFeed(reactor.quipu, changing)

@@ -349,3 +349,141 @@ def test_issue_comment_without_source_url_is_not_assumed_to_be_an_issue():
     row = next(r for r in gr.FixtureFacts(EPISODES).snapshot(REPO, NOW).rows
                if r["kind"] == "issue_comment.created" and r["actor"] == "outside-person")
     assert gn.notice_for(inbox_config(), REPO, dict(row, url=None)) is None
+
+
+# ── issue_inbox delivery: alertmanager — one item, event and alert per issue ──
+def am_config(**over):
+    return config(ntfy=None, issue_inbox={"administrator": "oncall", "delivery": "alertmanager"}, **over)
+
+
+def _rows_with_later_comment_on_opened_issue():
+    rows = [dict(r) for r in gr.FixtureFacts(EPISODES).snapshot(REPO, NOW).rows]
+    opened = next(r for r in rows if r.get("kind") == "issues.opened")
+    later = dict(opened, kind="issue_comment.created", actor="another-outsider",
+                 a=opened["a"].replace("github.activity.", "github.activity.ffff"),
+                 etype=next(r for r in rows if r.get("kind") == "issue_comment.created")["etype"],
+                 tnum=opened["num"], num=None, ts=opened["ts"] + 60,
+                 url=f"https://github.com/{REPO}/issues/{opened['num']}#issuecomment-7")
+    return rows, opened, later
+
+
+def test_alertmanager_delivery_keys_one_item_per_issue_keeping_the_first_activity():
+    cfg = am_config()
+    rows, opened, later = _rows_with_later_comment_on_opened_issue()
+    for order in (rows + [later], [later] + rows[::-1]):
+        out = gn.candidates(cfg, REPO, order, NOW)
+        assert sorted(out) == [f"github-notify:{REPO}:github.issue.1242",
+                               f"github-notify:{REPO}:github.issue.{opened['num']}"]
+        first = out[f"github-notify:{REPO}:github.issue.{opened['num']}"]
+        assert first["kind"] == "issues.opened" and first["actor"] == "outside-person"
+
+
+def test_alertmanager_delivery_prefers_the_opening_on_equal_timestamps():
+    cfg = am_config()
+    rows, opened, later = _rows_with_later_comment_on_opened_issue()
+    # The comment's activity id sorts BEFORE the opening's, so only the kind
+    # tie-break can make the opening win.
+    tied = dict(later, ts=opened["ts"], a=opened["a"].replace("github.activity.", "github.activity.0000"))
+    assert str(tied["a"]) < str(opened["a"])
+    for order in (rows + [tied], [tied] + rows[::-1]):
+        first = gn.candidates(cfg, REPO, order, NOW)[f"github-notify:{REPO}:github.issue.{opened['num']}"]
+        assert first["kind"] == "issues.opened"
+        assert first["actor"] == "outside-person"
+        assert first["url"] == f"https://github.com/{REPO}/issues/{opened['num']}"
+    two = dict(tied, a=tied["a"].replace("0000", "0001"))
+    for order in ([tied, two], [two, tied]):           # neither is an opening: lower id wins
+        first = gn.candidates(cfg, REPO, order, NOW)[f"github-notify:{REPO}:github.issue.{opened['num']}"]
+        assert first["activity"] == gr.local(tied["a"])
+
+
+class _Facts:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def snapshot(self, repo, now):
+        return self
+
+    def repos_of(self, refs):
+        return [REPO]
+
+
+def test_a_late_comment_after_the_opening_aged_out_is_still_one_delivery(tmp_path):
+    import alertmanager_sink as ams
+    cfg = am_config()
+    rows, opened, later = _rows_with_later_comment_on_opened_issue()
+    issue = f"github-notify:{REPO}:github.issue.{opened['num']}"
+    conn = connect(tmp_path / "e.db")
+    e = Emitter("github-issue-inbox", ["unused"], 86400, "example-owner", event="activity_observed",
+                from_verdict=gr.WAIT, to_verdict=gr.READY, baseline_emits=True, change_driven=True)
+    sink = ams.AlertmanagerSink("http://am.example.test", {"alertname": "GitHubIssueOpened",
+                                "severity": "warning", "ttl_s": 420}, e.label, owner=e.owner,
+                                clock=lambda: NOW)
+
+    def run(now, facts_rows):
+        a = gn.Adapter(cfg, _Facts(facts_rows))
+        result = a.evaluate(a.discover(now), now)
+        return observe(conn, e, result["records"], now, scope=set(result["scope"]))
+
+    opening_only = [r for r in rows if r is not later]
+    late = opening_only + [dict(later, ts=NOW + 4 * 3600)]
+    queued = run(NOW, opening_only)                    # the opening: queued once
+    assert run(NOW + 4 * 3600 + 60, late) == []         # opening aged out, outside comment arrives
+    assert run(NOW + 4 * 3600 + 120, late) == []        # and a replay of it
+    payloads = [json.loads(p) for (p,) in conn.execute(
+        "SELECT payload FROM outbox WHERE item=?", (issue,)).fetchall()]
+    assert len(payloads) == 1 and payloads[0]["event_id"] in queued
+    alert = sink.payload(payloads[0])
+    assert alert["labels"]["keeper"] == "oncall"       # from the record, not the emitter owner
+    assert json.loads(payloads[0]["evidence"])["kind"] == "issues.opened"
+
+
+def test_alertmanager_delivery_records_name_the_administrator():
+    result = evaluate(am_config())
+    assert {r["item"].rsplit(":", 1)[1] for r in result["records"]} == {"github.issue.1242", "github.issue.1250"}
+    for r in result["records"]:
+        assert r["assignee"] == "oncall" and r["event_id"] == gn.event_id(r["item"])
+
+
+def test_default_issue_inbox_still_keys_per_activity():
+    result = evaluate(inbox_config())
+    assert all(r["assignee"] is None and ":github.activity." in r["item"] for r in result["records"])
+
+
+def test_issue_item_is_refused_by_the_inbox_receiver():
+    record = evaluate(am_config())["records"][0]
+    with pytest.raises(gn.RequestError):
+        gn.parse_request(event_of(record), inbox_config())
+
+
+def test_unknown_issue_inbox_delivery_is_refused():
+    with pytest.raises(gn.ConfigError):
+        config(ntfy=None, issue_inbox={"administrator": "oncall", "delivery": "pager"})
+
+
+def test_issue_alert_is_a_short_keeper_alert_that_names_the_issue():
+    import alertmanager_sink as ams
+    record = next(r for r in evaluate(am_config())["records"] if r["item"].endswith(".1250"))
+    sink = ams.AlertmanagerSink("http://am.example.test", {
+        "alertname": "GitHubIssueOpened", "severity": "warning", "ttl_s": 420,
+        "labels": {"component": "github-issue"},
+        "summary": "GitHub {evidence_label} on {evidence_repo}#{evidence_number} "
+                   "by @{evidence_actor}: {evidence_url}"}, "github-issue-inbox", clock=lambda: NOW)
+    event = {"event_id": record["event_id"], "item": record["item"], "recipient": record["assignee"],
+             "evidence": record["evidence"], "observed_at": NOW, "work_kind": "notify"}
+    alert = sink.payload(event)
+    assert alert["labels"]["keeper"] == "oncall"
+    assert alert["labels"]["severity"] == "warning" and alert["labels"]["component"] == "github-issue"
+    assert alert["labels"]["item"] == record["item"]
+    assert (datetime.fromisoformat(alert["endsAt"].replace("Z", "+00:00")).timestamp()
+            - datetime.fromisoformat(alert["startsAt"].replace("Z", "+00:00")).timestamp()) == 420
+    assert alert["annotations"]["summary"] == (
+        f"GitHub issue opened on {REPO}#1250 by @outside-person: https://github.com/{REPO}/issues/1250")
+
+
+def test_summary_without_json_evidence_is_unchanged():
+    import alertmanager_sink as ams
+    sink = ams.AlertmanagerSink("http://am.example.test", {"alertname": "A", "severity": "warning"},
+                                "e", clock=lambda: NOW)
+    alert = sink.payload({"event_id": "x", "item": "i", "event": "ev", "evidence": "not json",
+                          "observed_at": NOW})
+    assert alert["annotations"]["summary"] == "ev for i"

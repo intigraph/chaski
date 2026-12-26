@@ -32,6 +32,22 @@ defaults, then per-repository overrides.
 | `install`, `announce` | A release was published inside `window_hours` (prereleases only if `include_prereleases`) | `st … --job task` |
 | `release-assets` | **Opt-in only.** A release published inside `window_hours` and either its `release_assets.trigger_check_run` completed on the release tag's commit, or `backstop_minutes` passed since publication | the checker first; `st … --job task` only when it judges incomplete |
 
+Before filing or spawning a triage request, the receiver reads the failing
+commit's associated PRs once through `gh api` on GitHub (a full page of 100
+rows is inconclusive) or the [Forgejo commit lookup](forgejo-main-red.md).
+Exactly one closed, merged PR must have that exact merge commit and target the
+configured repository and default branch. Every failed run must have a known
+completion time at or after the merge. Missing, ambiguous, malformed or truncated
+evidence leaves the request retryable without filing an item or spawning a job.
+Two further reads verify the commit parents and the current default-branch tip.
+A squash must still match a merged PR. Direct pushes, superseded commits, root
+commits and merges with more than two parents cannot recruit a job.
+The first parent, parent count, PR number, title, URL, merge SHA and merge time go under
+`facts.merge` in the private work item. Replayed dispatched requests do not read
+the forge again. This check proves merge identity; it does not classify a flake
+or establish that the parent was green. The task still performs those checks
+and the revert guard before proposing a revert.
+
 CI green means every workflow run and check run reported for that commit has
 completed with success, skipped or neutral, at least one exists, and every
 name in `required_checks` is among them. A run's latest attempt counts.
@@ -40,6 +56,21 @@ Anything the facts do not show is WAIT, never READY. A Quipu read that fails
 or comes back truncated makes the whole adapter call fail, so chaski records
 UNKNOWN and keeps every previous verdict.
 
+Every read is bounded and attributed. The activity read names the one
+`graph` and declares `LIMIT 10001`, and reaching the limit counts as
+truncation (UNKNOWN). Verdict, author and repository lookups are keyed by
+exact values (signed targets of open heads, PR IRIs, activity IRIs) in chunks
+of at most 50, each with a LIMIT in the same configured graph. A
+triage-only config reads only workflow and check runs, never verdicts or
+authors. The standalone `pr-check-failure-trigger.py` reads those runs plus
+pull request heads and skips both approval lookups. Its default operation
+is `github-pr-check-red`. Each request carries `X-Quipu-Operation`: `github-main-red` for a
+triage-only config, otherwise `github-routes`, or set it with `--operation`.
+The client deadline (`--quipu-timeout`, default 5 s) must stay below
+Quipu's 15 s server deadline. After consecutive UNKNOWN ticks, the change
+emitter backs off exponentially, starting at the drain bound, doubling each
+time and capped at one hour, and the change inbox keeps the work.
+
 ## Approval: signed agent verdicts, not GitHub reviews
 
 Every PR and every review comes from one shared GitHub account. A GitHub
@@ -47,7 +78,9 @@ Every PR and every review comes from one shared GitHub account. A GitHub
 the author from the reviewer. The merge rule keys on **quipu signed
 verdicts** instead (`approval_sources: [verdict]`, the default).
 
-A review verdict is a stored `aegis:Verdict` in any graph, with these fields:
+A review verdict is a stored `aegis:Verdict` in the configured GitHub graph.
+Store author declarations there too. Facts in other graphs are ignored.
+The verdict fields are listed below.
 
 | predicate | value |
 |---|---|
@@ -333,11 +366,11 @@ count the queued, pending and delivered requests.
 `defaults.enabled_kinds` and each repository's `enabled_kinds` accept a list of
 work kinds. Omitted lists preserve all existing kinds; a repository list replaces
 the default, and `[]` disables all work for that repository. Unknown kinds and
-duplicates are configuration errors. For a conflict/merge-stalled first lane:
+duplicates are configuration errors. For a conflict-only first lane:
 
 ```yaml
 defaults:
-  enabled_kinds: [conflict, merge-stalled]
+  enabled_kinds: [conflict]
   stale_prs:
     enabled: true
     approved_after_minutes: 120
@@ -348,8 +381,9 @@ Both adapter candidate discovery and receiver admission enforce this list. Omitt
 pending requests for a disabled kind are refused before a receiver ledger claim,
 item creation or dispatch. Existing `stale_prs.enabled` remains required too.
 This restriction does not activate an emitter, bind a receiver or authorize a
-restart. Conflict and merge-stalled requests still route to named crew work;
-they do not launch ephemeral jobs. A job-launch acceptance requires a separately
+restart. Conflict requests still route to named crew work and do not launch
+ephemeral jobs. `merge-stalled` emits nothing: landing belongs to the PR
+lifecycle (pr-flow.md). A job-launch acceptance requires a separately
 reviewed execution path and observed real delivery.
 
 

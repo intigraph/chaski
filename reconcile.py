@@ -1,6 +1,6 @@
 """Catch-up after downtime without replaying history, under one request budget.
 
-aegis-ssvr C1 (design note v2 on the item). After a long stop the shared change
+After a long stop the shared change
 cursor fell ~17.6k transactions behind and the inbox held 1.9M rows that
 coalesce to ~17k candidate evaluations. Replaying them one change at a time
 drove quipu to 5.7 req/s. Instead:
@@ -27,6 +27,7 @@ needed), and chaski keeps the bounded replay.
 """
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import math
@@ -41,8 +42,16 @@ DEMAND_TTL_S = 120.0       # floor: a waiting class blocks lower classes until i
 BLOCKED_RECHECK_S = 5.0    # a caller blocked only by priority re-checks this often (no busy-spin)
 WINDOW_S = 900.0           # the bound is stated over any 15-minute window
 STARVATION_S = 600.0       # the reconcile class gets at least one grant per this interval
+# A starved change emitter's turn (its admission floor) also defers FEED/SINK
+# until its one minimal call is reserved. FEED reads arriving about as fast as
+# the bucket refills otherwise kept FEED demand fresh and took every refill, so
+# starved emitters queued behind one another for far longer than STARVATION_S.
+# Floor grants may use at most this share of rate * WINDOW_S in any window,
+# counting the pending reservation, so the bound is exact; past it FEED/SINK keep
+# strict priority. Same bucket, same rate: only the order changes.
+FLOOR_SHARE = 2 / 3
 JUMP_RETRY_S = 300.0       # a rolled-back cursor jump waits this long before retrying
-# aegis-exe6.1: a reservation the bucket never reaches is never admitted. The
+# a reservation the bucket never reaches is never admitted. The
 # attainable level is the highest token count observed over the last one to two
 # windows of this length (at least the time an empty bucket needs to refill to
 # the burst); before a full window has passed it is assumed to be the burst.
@@ -93,13 +102,18 @@ class RequestBudget:
         self.tokens = 0.0 if row is None else min(float(row[0]), burst)
         self.updated = None
         # A waiting class blocks lower classes while it keeps re-asking; it re-asks
-        # at least every refill time, so the TTL must exceed that (aegis-ssvr C1).
+        # at least every refill time, so the TTL must exceed that.
+        self.draining = False
+        self.turn_cap = burst
         self.demand_ttl = max(DEMAND_TTL_S, 1.5 * burst / self.rate)
         self.demand: dict[int, float] = {}        # last failed attempt per class
         self.waiting_since: dict[int, float] = {}  # first failed attempt of the current wait
         # FIFO for overdue adapter calls. Protect only the oldest reservation
         # from competing adapters, leaving feed, sink and catch-up unchanged.
-        self._turns: dict[tuple[str, str], tuple[int, float]] = {}
+        self._turns: dict[tuple[str, str], tuple[int, float, bool]] = {}
+        self._floor_window: collections.deque[tuple[float, int]] = collections.deque()
+        self.floor_grants_total = 0
+        self.floor_deferred_total = 0
         self.last_grant: dict[int, float] = {}
         self.reserved_total = {c: 0 for c in CLASS_NAMES}
         self.refunded_total = 0
@@ -122,7 +136,7 @@ class RequestBudget:
             self._observe(now)
 
     def _observe(self, now: float) -> None:
-        """Track the bucket's high-water mark in rolling windows (aegis-exe6.1)."""
+        """Track the bucket's high-water mark in rolling windows."""
         if self._peak_start is None:
             self._peak_start = now
         elif now - self._peak_start >= self.peak_window:
@@ -145,6 +159,12 @@ class RequestBudget:
                           (self.tokens, self.updated))
         self.conn.commit()
 
+    @property
+    def turn_after(self):
+        # Queue before the deadline during drain. Leave time for the FIFO
+        # to refill and serve several minimal calls plus a discovery poll.
+        return STARVATION_S / 5 if self.draining else STARVATION_S
+
     def _blocked_by_higher(self, cls: int, now: float) -> bool:
         if cls == RECONCILE and now - self.waiting_since.get(RECONCILE, now) >= STARVATION_S:
             return False   # starvation guard: reconcile work waiting this long still advances
@@ -154,20 +174,49 @@ class RequestBudget:
         """Take k tokens for a call that will make at most k requests."""
         return self.reserve(cls, k, now) is None
 
-    def _held_for_peer(self, caller, now):
-        while self._turns:
-            first = next(iter(self._turns))
-            size, last = self._turns[first]
-            if now - last < self.demand_ttl:
-                return 0 if caller == first else size
-            del self._turns[first]  # suspended or no longer asking
-        return 0
+    def _prune_turns(self, now):
+        for key in [key for key, (_, last, _) in self._turns.items() if now - last >= self.demand_ttl]:
+            del self._turns[key]  # suspended or no longer asking
 
-    def reserve(self, cls: int, k: int, now: float, starved: bool = False, *, caller=None) -> str | None:
+    def _held_for_peer(self, caller, now):
+        self._prune_turns(now)
+        if not self._turns:
+            return 0
+        first = next(iter(self._turns))
+        return 0 if caller == first else self._turns[first][0]
+
+    def _floor_share_left(self, now, k: int) -> bool:
+        """Whether a floor grant of k more tokens still fits this window's share."""
+        while self._floor_window and now - self._floor_window[0][0] >= WINDOW_S:
+            self._floor_window.popleft()
+        spent = sum(n for _, n in self._floor_window)
+        return spent + k <= FLOOR_SHARE * self.rate * WINDOW_S
+
+    def _held_for_floor(self, now):
+        """Tokens an anonymous caller (FEED/SINK) must leave for the oldest turn.
+
+        Only a floor turn defers FEED/SINK, and only while it is the OLDEST turn:
+        a turn queued behind another (for example the reconciler's discover turn)
+        cannot be granted before that one, so deferring for it would hold FEED/SINK
+        off without advancing any emitter. Every grant this deferral backs is thus
+        a floor grant, recorded in _floor_window, so FLOOR_SHARE bounds it. The
+        share is checked with the pending reservation included, so no window
+        overshoots it."""
+        self._prune_turns(now)
+        if not self._turns:
+            return 0
+        k, _, floor = next(iter(self._turns.values()))
+        if not floor or not self._floor_share_left(now, k):
+            return 0
+        return k
+
+    def reserve(self, cls: int, k: int, now: float, starved: bool = False, *, caller=None,
+                floor: bool = False) -> str | None:
         """try_reserve that says why not: None when granted, else "priority" (a
         higher class is waiting) or "tokens" (the bucket holds fewer than k).
         `starved` skips the priority wait, as the reconcile class's guard does;
-        the tokens must still be there."""
+        the tokens must still be there. A starved `floor` caller's turn also
+        defers callers without a turn identity (FEED/SINK), within FLOOR_SHARE."""
         if cls not in CLASS_NAMES:
             raise BudgetError(f"unknown budget class {cls!r}")
         if type(k) is not int or not 1 <= k <= self.burst:
@@ -180,16 +229,24 @@ class RequestBudget:
             if caller is not None:
                 held = self._held_for_peer(caller, now)
                 if starved:
-                    self._turns[caller] = (k, now)
+                    self._turns[caller] = (k, now, floor)
                 if held and self.tokens < held + k:
                     blocked = True
+            else:
+                held = self._held_for_floor(now)
+                if held and self.tokens < held + k:
+                    blocked = True
+                    self.floor_deferred_total += 1
             if blocked or self.tokens < k:
                 self._observe(now)
                 self.demand[cls] = now                 # refreshed on every attempt
                 self.waiting_since.setdefault(cls, now)
                 # nothing spent; the refill is persisted with the next grant
                 return "priority" if blocked else "tokens"
-            self._turns.pop(caller, None)
+            turn = self._turns.pop(caller, None)
+            if turn is not None and turn[2]:
+                self._floor_window.append((now, k))
+                self.floor_grants_total += 1
             self.tokens -= k
             self._observe(now)
             self.demand.pop(cls, None)
@@ -228,11 +285,13 @@ class RequestBudget:
 
     def due(self, k: int, now: float, cls: int | None = None, *, caller=None) -> float:
         """When to try again: refill time for k tokens, and never sooner than a
-        bounded re-check while only a higher class's demand blocks (no busy-spin)."""
+        bounded re-check while only a higher class's demand blocks (no busy-spin).
+        A caller with a turn identity checks the oldest peer turn; one without
+        (FEED/SINK, and Reconciler.next_wakeup) checks the floor hold."""
         with self.lock:
             self._refill(now)
             at = now if self.tokens >= k else now + (k - self.tokens) / self.rate
-            held = self._held_for_peer(caller, now) if caller is not None else 0
+            held = self._held_for_peer(caller, now) if caller is not None else self._held_for_floor(now)
             if (held and self.tokens < held + k) or (cls is not None and self._blocked_by_higher(cls, now)):
                 at = max(at, now + BLOCKED_RECHECK_S)
             return at
@@ -257,7 +316,15 @@ class RequestBudget:
                  " reservations are capped here.",
                  "# TYPE chaski_budget_attainable_requests gauge",
                  f"chaski_budget_attainable_requests {max(self._peak_prev, self._peak_cur):.3f}",
-                 f"chaski_budget_refunded_total {self.refunded_total}"]
+                 f"chaski_budget_refunded_total {self.refunded_total}",
+                 "# HELP chaski_budget_floor_grants_total Minimal calls granted to starved change"
+                 " emitters on their admission floor.",
+                 "# TYPE chaski_budget_floor_grants_total counter",
+                 f"chaski_budget_floor_grants_total {self.floor_grants_total}",
+                 "# HELP chaski_budget_floor_deferred_total FEED/SINK attempts deferred to a"
+                 " starved change emitter's floor.",
+                 "# TYPE chaski_budget_floor_deferred_total counter",
+                 f"chaski_budget_floor_deferred_total {self.floor_deferred_total}"]
         lines += [f'chaski_budget_reserved_total{{class="{CLASS_NAMES[c]}"}} {n}'
                   for c, n in sorted(self.reserved_total.items())]
         lines += [f'chaski_budget_violation_total{{emitter="{esc(label)}"}} {n}'
@@ -341,9 +408,15 @@ class Reconciler:
         self.unknown = 0
         self.purge_seconds = None
         self.retry_at = 0.0
+        self.budget.draining = self.state == "draining"
+        # Budget a route, a live evaluation and a drain batch per emitter
+        # plus a discovery page. A cold burst can consume several turns.
+        slots = 3 * len(self.runners) + 1
+        budget.turn_cap = max(1, int(FLOOR_SHARE * budget.rate * STARVATION_S / slots))
+        self._drain_samples = collections.deque()
         self._daily_wait = None
         self.dirty = set()  # daily pages must wake runners parked until tomorrow
-        # Discovery progress (aegis-p1u4): the change cursor is static while a run
+        # Discovery progress: the change cursor is static while a run
         # discovers, so without these "slow" and "stuck" look identical from outside.
         self.discover_pages = {}         # emitter -> successful pages since start
         self.discover_items = {}         # emitter -> items those pages returned
@@ -517,8 +590,11 @@ class Reconciler:
         if daily:
             if not unavailable:
                 reservation = min(reservation, self.budget.attainable(now))
-                starved = self._daily_wait is not None and now - self._daily_wait >= STARVATION_S
-                if self.budget.reserve(RECONCILE, reservation, now, starved, caller=("", "discover")):
+                starved = self._daily_wait is not None and now - self._daily_wait >= self.budget.turn_after
+                if starved and self.budget.draining:
+                    reservation = min(reservation, self.budget.turn_cap)
+                if self.budget.reserve(RECONCILE, reservation, now, starved, caller=("", "discover"),
+                                       floor=starved and self.budget.draining):
                     if self._daily_wait is None:
                         self._daily_wait = now
                     return False
@@ -623,6 +699,8 @@ class Reconciler:
             self.conn.execute("ROLLBACK")
             raise
         self.purge_seconds = _time.monotonic() - started
+        self.budget.draining = True
+        self._drain_samples.clear()
         self.feed.cursor_tx = target
         self.feed.lag = -1
         LOG.warning("RECONCILE run %s: cursor jumped to W=%s, inbox purged in %.1fs; draining %s deadlines",
@@ -677,7 +755,15 @@ class Reconciler:
             return None
         if state == "draining":
             self.advance_cycles(now)
-            if self.remaining() == 0:
+            remaining = self.remaining()
+            samples = self._drain_samples
+            if not samples or now > samples[-1][0]:
+                samples.append((now, remaining))
+                while len(samples) > 2 and samples[1][0] <= now - WINDOW_S:
+                    samples.popleft()
+            if remaining == 0:
+                self.budget.draining = False
+                samples.clear()
                 self.conn.execute("UPDATE reconcile_run SET state='stream', completed=? WHERE id=1", (now,))
                 self.conn.commit()
                 LOG.warning("RECONCILE complete: back to stream mode, cooldown %ss", self.cooldown_s)
@@ -734,19 +820,37 @@ class Reconciler:
     def next_wakeup(self, now: float) -> float:
         state = self.state
         if state == "reconcile":
+            # due() without a caller also consults the floor hold: while a starved
+            # change emitter's floor turn is the oldest turn and the bucket cannot
+            # cover it plus this page, the discover re-check waits BLOCKED_RECHECK_S.
             return max(now + 0.01, self.retry_at, self.budget.due(self.page_requests, now, DISCOVER))
         return now + 60
 
-    def eta_seconds(self, cost_per_item: float) -> float:
-        return self.remaining() * cost_per_item / self.budget.rate
+    def eta_seconds(self, cost_per_item=None) -> float:
+        """Project the net decline over the last window, including stalls.
 
-    def metrics(self, esc, cost_per_item: float) -> list[str]:
+        The optional cost argument is retained for older callers.
+        """
+        remaining = self.remaining()
+        if not remaining:
+            return 0.0
+        if len(self._drain_samples) < 2:
+            return math.nan
+        start, initial = self._drain_samples[0]
+        end, latest = self._drain_samples[-1]
+        if latest >= initial:
+            return math.inf
+        return remaining * (end - start) / (initial - latest)
+
+    def metrics(self, esc, cost_per_item=None) -> list[str]:
         state = self.state
         lines = [f'chaski_reconcile_state{{state="{s}"}} {int(s == state)}'
                  for s in ("stream", "reconcile", "draining")]
+        eta = self.eta_seconds(cost_per_item)
+        value = "NaN" if math.isnan(eta) else "+Inf" if math.isinf(eta) else f"{eta:.0f}"
         lines += [f"chaski_reconcile_eligible {int(self.is_eligible)}",
                   f"chaski_reconcile_deadlines_remaining {self.remaining()}",
-                  f"chaski_reconcile_eta_seconds {self.eta_seconds(cost_per_item):.0f}",
+                  f"chaski_reconcile_eta_seconds {value}",
                   f"chaski_reconcile_unknown_total {self.unknown}"]
         lines += [f'chaski_reconcile_blocked_by{{emitter="{esc(label)}"}} 1' for label in self.blocking]
         if self.purge_seconds is not None:
@@ -758,6 +862,11 @@ class Reconciler:
                     "SELECT emitter,complete FROM reconcile_emitter WHERE run_id=? ORDER BY emitter",
                     (run[0],)):
                 lines.append(f'chaski_reconcile_discover_complete{{emitter="{esc(label)}"}} {int(complete)}')
+        if state == "draining":
+            # After restart the page counters are empty. Show which emitters
+            # already finished discovery and are waiting for deadlines to drain.
+            for label, phase in self.conn.execute("SELECT emitter,phase FROM reconcile_cycle ORDER BY emitter"):
+                lines.append(f'chaski_reconcile_cycle_phase{{emitter="{esc(label)}",phase="{phase}"}} 1')
         for label in sorted(self.discover_pages):
             e = esc(label)
             lines += [f'chaski_reconcile_discover_pages_total{{emitter="{e}"}} {self.discover_pages[label]}',

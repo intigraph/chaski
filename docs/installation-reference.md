@@ -212,6 +212,46 @@ commit. Missing identity, a replaced store or a new epoch refuses admission;
 restoring transport is not authority to adopt a new source. This source change
 does not execute the transition on an installed consumer.
 
+#### A record too large for the stream
+
+Quipu splits a large transaction into parts, and Chaski reads those normally. It
+cannot split one single record that is larger than a frame (1 MiB). It then answers
+`quipu.changes.tx_too_large` and leaves the cursor where it is, so a reconnect gets
+the same answer. Chaski stops the stream, logs one error with the transaction, and
+sets `chaski_changes_stream_refused_transaction` to it. `chaski_changes_lag_known`
+becomes 0. No change after the cursor is applied, and nothing is skipped.
+
+Alert on `chaski_changes_stream_refused_transaction > 0`. To recover, the operator of
+the consumer restarts it with `--no-changes-stream`: the polling path has no frame
+limit. When `chaski_changes_cursor_offset` is at or after that transaction, restart
+with the stream. Keep the same `--state` and `--emitter-db` paths both times.
+
+#### Create an absent change-driven inbox
+
+A new change-driven consumer has no inbox, and stream startup, `--once` and
+`--bind-change-source` all refuse to create one. Run the init-only mode once,
+with the normal `--quipu`, `--rules`, `--state` and `--emitter-db` arguments:
+
+```
+chaski ... --init-change-inbox [--change-source identity.json]
+```
+
+The command holds both consumer leases. It refuses an inbox that already holds
+any state; there is no re-initialization or reset. A zero-length file counts as
+absent, because acquiring the lease creates one. It reads the committed head
+from one tail request (`GET /changes?since=<max>&limit=1`), so no history is
+replayed. In one SQLite transaction it creates the schema and sets the cursor
+to that head. It reads no rules, evaluates nothing and writes no inbox, outbox
+or delivery rows. With `--change-source` it also stores that binding in the
+same transaction. A head response that names a different source is refused.
+
+Exit 0 prints `{"status":"INITIALIZED","cursor":N}`. Refusals exit 2 with a
+JSON reason: `inbox_exists`, `lease_unavailable`, `head_unavailable`,
+`head_invalid`, `identity_invalid` or `init_failed`. A refusal leaves the
+inbox absent and the command can be retried. Without `--change-source`, bind
+next with `--bind-change-source identity.json --expected-change-cursor N`.
+Then `--check-change-source` reports `READY`.
+
 #### Check an upgrade before changing the active release
 
 Run the staged candidate's `--check-change-source identity.json` mode before

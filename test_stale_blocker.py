@@ -38,7 +38,7 @@ def test_no_fire(changes):
 
 def test_partial(monkeypatch):
     page = dict(issues=[dict(id="a", blocked_by=["b"], blocked_by_count=1, status="open")],
-                has_more=True, total=1, offset=0)
+                has_more=True, total=1, offset=0, limit=sb.LIMIT)
     monkeypatch.setattr(sb, "read", lambda cfg, op, *args: page if op == "blocked" else [])
     with pytest.raises(ValueError):
         sb.snapshot(None)
@@ -51,7 +51,7 @@ def test_partial(monkeypatch):
 
 def test_mixed_edges(monkeypatch):
     row = dict(id="a", status="open", blocked_by_count=3, blocked_by=["gate:owner until tomorrow", "external:x", "b"])
-    page = dict(issues=[row], has_more=False, total=1, offset=0)
+    page = dict(issues=[row], has_more=False, total=1, offset=0, limit=sb.LIMIT)
 
     def read(cfg, op, *args):
         if op == "blocked":
@@ -61,3 +61,31 @@ def test_mixed_edges(monkeypatch):
 
     monkeypatch.setattr(sb, "read", read)
     assert sb.snapshot(None) == ({"a": {"b"}}, {"b": blocker()})
+
+
+@pytest.mark.parametrize(("updated_at", "fires"), [
+    ("2026-01-02T00:00:00Z", False),  # exactly 24 h idle is not stale
+    ("2026-01-01T23:59:59Z", True),
+])
+def test_strict_day_boundary(updated_at, fires):
+    assert bool(sb.records(EDGES, {"b": blocker(updated_at=updated_at)}, NOW)) is fires
+
+
+@pytest.mark.parametrize("changes", [dict(lane="later"), dict(defer_until="2026-02-01T00:00:00Z")])
+def test_parked_blocker_no_fire(changes):
+    assert not sb.records(EDGES, {"b": blocker(**changes)}, NOW)
+
+
+def test_self_edge_only_no_fire():
+    assert not sb.records({"b": {"b"}}, {"b": blocker()}, NOW)
+
+
+def test_icebox_blockers_leave_both_recruitment_slots_available():
+    details = {
+        "a": blocker(id="a", lane="icebox"),
+        "b": blocker(id="b", lane="icebox"),
+        "c": blocker(id="c"),
+        "d": blocker(id="d"),
+    }
+    records = sb.records({"parent": set(details)}, details, NOW)
+    assert [record["action"]["item"] for record in records] == ["c", "d"]

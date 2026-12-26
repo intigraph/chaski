@@ -57,6 +57,8 @@ from pathlib import Path
 
 import yaml
 
+from forge_providers import provider_for
+
 AEGIS = "http://aegis.gastown.local/ontology/"
 
 # Read-only ownership crosswalk a389be53; unmapped GitHub terms stay explicit
@@ -93,7 +95,7 @@ WAIT, READY = "WAIT", "READY"
 KINDS = ("review", "merge", "outside-contribution", "triage", "install", "announce", "conflict", "merge-stalled",
          "release-assets")
 # Kinds a repo gets when it does not list enabled_kinds. release-assets is
-# opt-in only (aegis-7zkl): it must be named explicitly to run anywhere.
+# opt-in only: it must be named explicitly to run anywhere.
 OPT_IN_KINDS = ("release-assets",)
 DEFAULT_KINDS = tuple(k for k in KINDS if k not in OPT_IN_KINDS)
 RELEASE_JOBS = ("install", "announce")
@@ -113,6 +115,19 @@ VERDICT_OUTCOMES = {"satisfied": "approve", "unsatisfied": "changes"}
 TARGET = re.compile(r"^github:pr:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)@([0-9a-f]{40})$")
 AMBIGUOUS = object()  # a PR with two declared author agents: unknown, never a fallback
 LANE_RECHECK_S = 300
+# Quipu read bounds. The client deadline stays well below the server's 15 s
+# query deadline, so a slow read fails here first and the emitter backs off.
+QUIPU_TIMEOUT_S = 5.0
+QUIPU_SERVER_DEADLINE_S = 15.0
+ACTIVITY_LIMIT = 10000   # rows per repository snapshot; more is truncation, so UNKNOWN
+KEYED_LIMIT = 1000       # rows per exact-key lookup (verdicts, authors, repositories)
+VALUES_MAX = 50          # exact keys per lookup; larger sets are read in chunks
+# Kinds whose rules read PR state, signed verdicts and author agents. A repo
+# with none of them (e.g. triage only) never issues the verdict/author reads.
+PR_KINDS = ("review", "merge", "outside-contribution", "conflict", "merge-stalled")
+# The only subject types the triage rule reads.
+TRIAGE_TYPES = ("GitHubWorkflowRun", "GitHubCheckRun")
+PR_CHECK_TYPES = (*TRIAGE_TYPES, "GitHubPullRequest")
 
 
 class ConfigError(ValueError):
@@ -132,7 +147,7 @@ DEFAULTS = {
     "required_checks": [],
     "approval_sources": ["verdict"],
     "merge": {"enabled": True, "spacing_minutes": 10, "lease_minutes": 75},
-    "triage": {"enabled": True},
+    "triage": {"enabled": True, "forgejo_url": None},
     "stale_prs": {"enabled": False, "approved_after_minutes": 120},
     "release": {"jobs": list(RELEASE_JOBS), "include_prereleases": False, "window_hours": 24},
     "release_assets": {"trigger_check_run": None, "backstop_minutes": 180},
@@ -158,6 +173,7 @@ class RepoConfig:
     approved_after_s: int = 7200
     asset_trigger: str | None = None
     asset_backstop_s: int = 10800
+    forgejo_url: str | None = None
 
 
 @dataclass
@@ -197,21 +213,57 @@ def load_config(path: Path | str) -> Config:
     return parse_config(doc)
 
 
+def render_reviewers(doc: dict, roster: dict) -> dict:
+    """Render an enabled crew_reviews block from a local crew snapshot."""
+    if (not isinstance(roster, dict) or roster.get("version") != 1
+            or roster.get("scope") != "local" or roster.get("complete") is not True
+            or not isinstance(roster.get("agents"), list)):
+        raise ConfigError("complete local crew registry required")
+    roles = {}
+    for row in roster["agents"]:
+        name = row.get("name") if isinstance(row, dict) else None
+        if not isinstance(name, str) or name.lower() in roles:
+            raise ConfigError("invalid or ambiguous crew identity")
+        roles[name.lower()] = (name, row.get("tree_role"))
+    crew = doc.get("crew_reviews") if isinstance(doc, dict) else None
+    if not isinstance(crew, dict) or crew.get("enabled") is not True:
+        raise ConfigError("rendering requires enabled crew reviews")
+    candidates = crew.get("reviewers")
+    _validate_reviewers(candidates)
+    # The routing observation matches registry names exactly.
+    kept = {}
+    for candidate in candidates:
+        name, role = roles.get(candidate.lower(), (candidate, None))
+        if role != "lead":
+            kept[name] = role
+    rendered = dict(crew, reviewers=list(kept), reviewer_roles=kept)
+    parse_config(dict(doc, crew_reviews=rendered))
+    return rendered
+
+
+def _validate_reviewers(reviewers):
+    if (not isinstance(reviewers, list) or not reviewers or len(reviewers) > 64
+            or any(not isinstance(r, str) or not LOGIN.fullmatch(r) for r in reviewers)
+            or len({r.lower() for r in reviewers}) != len(reviewers)):
+        raise ConfigError("crew reviews require an explicitly admitted reviewer pool")
+
+
 def parse_config(doc: dict) -> Config:
     if not isinstance(doc, dict) or doc.get("version") != 1:
         raise ConfigError("config needs version: 1")
     crew = doc.get("crew_reviews") or {}
-    if (not isinstance(crew, dict) or set(crew) - {"enabled", "sdk_sha256", "st_bin", "reviewers"}
+    if (not isinstance(crew, dict) or set(crew) - {"enabled", "sdk_sha256", "st_bin", "reviewers", "reviewer_roles"}
             or type(crew.get("enabled", False)) is not bool):
         raise ConfigError("crew_reviews requires an explicit boolean enabled flag")
     if crew.get("enabled") and not re.fullmatch(r"[0-9a-f]{64}", str(crew.get("sdk_sha256", ""))):
         raise ConfigError("crew reviews require an admitted routing SDK digest")
     if crew.get("enabled"):
         reviewers = crew.get("reviewers")
-        if (not isinstance(reviewers, list) or not reviewers or len(reviewers) > 64
-                or any(not isinstance(r, str) or not LOGIN.fullmatch(r) for r in reviewers)
-                or len(set(reviewers)) != len(reviewers)):
-            raise ConfigError("crew reviews require an explicitly admitted reviewer pool")
+        _validate_reviewers(reviewers)
+        roles = crew.get("reviewer_roles")
+        if (not isinstance(roles, dict) or set(roles) != set(reviewers)
+                or any(role not in ("worker", "administrator") for role in roles.values())):
+            raise ConfigError("crew reviews require a known non-lead tree role for each reviewer")
     if "st_bin" in crew and (not isinstance(crew["st_bin"], str) or not crew["st_bin"]
                              or any(c in crew["st_bin"] for c in ('\0', '\n', '\r'))):
         raise ConfigError("crew review st_bin must name one executable")
@@ -323,7 +375,12 @@ def _repo_config(name: str, d: dict) -> RepoConfig:
         raise ConfigError(f"{key}.release_assets.backstop_minutes must be shorter than release.window_hours")
     spacing = _int(d["merge"]["spacing_minutes"], f"{key}.merge.spacing_minutes", 0, 1440)
     lease = _int(d["merge"]["lease_minutes"], f"{key}.merge.lease_minutes", 1, 1440)
+    origin = d["triage"]["forgejo_url"]
+    if origin is not None and (not isinstance(origin, str) or not re.fullmatch(
+            r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", origin)):
+        raise ConfigError(f"{key}.triage.forgejo_url must be an HTTPS origin without credentials")
     return RepoConfig(
+        forgejo_url=origin,
         name=name, default_branch=branch, enabled_kinds=tuple(kinds),
         review_after_s=60 * _int(d["review_after_minutes"], f"{key}.review_after_minutes", 0, 10080),
         required_checks=tuple(checks), approval_sources=tuple(sources),
@@ -342,15 +399,15 @@ def _repo_config(name: str, d: dict) -> RepoConfig:
 def item_key(kind: str, repo: str, subject: str, revision: str, forge: str = "github") -> str:
     if kind not in KINDS:
         raise ValueError(f"unknown work kind {kind!r}")
-    if forge not in {"github", "forgejo"} or (forge == "forgejo" and kind != "triage"):
+    if not provider_for(forge).supports_work(kind):
         raise ValueError("Forgejo work requests support only default-branch triage")
     return f"{forge}:{kind}:{repo}:{subject}:{revision}"
 
 
 def parse_item(item: str) -> tuple[str, str, str, str]:
     parts = item.split(":")
-    if (len(parts) != 5 or parts[0] not in {"github", "forgejo"} or parts[1] not in KINDS
-            or not REPO.match(parts[2]) or (parts[0] == "forgejo" and parts[1] != "triage")):
+    if (len(parts) != 5 or parts[1] not in KINDS
+            or not REPO.match(parts[2]) or not provider_for(parts[0]).supports_work(parts[1])):
         raise ValueError(f"not a github work item key: {item!r}")
     return parts[1], parts[2], parts[3], parts[4]
 
@@ -425,7 +482,7 @@ def _intv(value):
 
 ROW_FIELDS = ("a", "kind", "at", "actor", "sha", "state", "merged", "draft", "base", "status", "conclusion",
               "attempt", "review", "pre", "e", "etype", "num", "author", "name", "tag", "url", "thread", "tnum",
-              "mergeable", "mergeable_state", "base_sha", "created", "ref")
+              "mergeable", "mergeable_state", "base_sha", "created", "ref", "merge_sha")
 
 
 def normalize_row(raw: dict) -> dict:
@@ -439,7 +496,7 @@ def normalize_row(raw: dict) -> dict:
     for k in ("a", "e", "thread"):
         row[k] = None if row[k] is None else str(expand_ref(row[k]))
     for k in ("kind", "at", "actor", "sha", "state", "base", "status", "conclusion", "review", "author", "name",
-              "tag", "url", "mergeable_state", "base_sha", "created", "ref"):
+              "tag", "url", "mergeable_state", "base_sha", "created", "ref", "merge_sha"):
         row[k] = None if row[k] is None else str(row[k])
     if row["review"]:
         row["review"] = row["review"].lower()
@@ -477,74 +534,136 @@ def _q(text: str) -> str:
     return json.dumps(text)  # a SPARQL string literal; inputs are validated first
 
 
-def activity_query(graph: str, repo: str, since: str) -> str:
+def _limit(limit: int) -> str:
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    return f" LIMIT {limit + 1}"  # one extra row tells a complete answer from a truncated one
+
+
+def activity_query(graph: str, repo: str, since: str, etypes: tuple[str, ...] | None = None,
+                   limit: int = ACTIVITY_LIMIT) -> str:
+    """One repository's activity since `since`, in the ONE github graph.
+
+    `etypes` (local names) keys the subject type to exact IRIs; without it
+    every aegis:GitHub* subject type is read (the PR rules need them all)."""
     if not IRI.match(graph) or not REPO.match(repo):
         raise ValueError("invalid graph or repo")
-    opt = "".join(" OPTIONAL { " + _read_pattern("?a", p, "?"+v) + "}" for p, v in (
-        ("githubActorLogin", "actor"), ("commitSha", "sha"), ("githubState", "state"),
-        ("githubMerged", "merged"), ("githubDraft", "draft"), ("githubBaseRef", "base"),
-        ("githubStatus", "status"), ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt"),
-        ("reviewState", "review"), ("githubPrerelease", "pre"),
-        ("githubMergeable", "mergeable"), ("githubMergeableState", "mergeable_state"),
-        ("githubBaseSha", "base_sha")))
-    eopt = "".join(" OPTIONAL { " + _read_pattern("?e", p, "?"+v) + "}" for p, v in (
-        ("githubNumber", "num"), ("githubAuthorLogin", "author"), ("githubName", "name"),
-        ("githubTagName", "tag"), ("githubUrl", "url"), ("githubCreatedAt", "created"),
-        ("githubRef", "ref")))
-    return ("SELECT ?a ?kind ?at ?actor ?sha ?state ?merged ?draft ?base ?status "
-            "?conclusion ?attempt ?review ?pre ?e ?etype ?num ?author ?name ?tag ?url ?thread ?tnum "
-            "?mergeable ?mergeable_state ?base_sha ?created ?ref WHERE { GRAPH <"+graph+"> { "
+    if etypes is not None and (not etypes or any(not re.fullmatch(r"GitHub[A-Za-z]{1,64}", t) for t in etypes)):
+        raise ValueError("invalid subject types")
+    typed = ("VALUES ?etype { " + " ".join(f"<{AEGIS + t}>" for t in etypes) + " } ?e a ?etype . "
+             if etypes else
+             "?e a ?etype . FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))")
+    activity = [("commitSha", "sha"), ("githubBaseRef", "base"), ("githubStatus", "status"),
+                ("githubConclusion", "conclusion"), ("githubRunAttempt", "attempt")]
+    entity = [("githubName", "name"), ("githubUrl", "url")]
+    if etypes != TRIAGE_TYPES:
+        activity.append(("githubState", "state"))
+        entity.append(("githubNumber", "num"))
+    thread = ""
+    if etypes not in (TRIAGE_TYPES, PR_CHECK_TYPES):
+        activity.extend([("githubActorLogin", "actor"), ("githubMergeCommitSha", "merge_sha"),
+                         ("githubMerged", "merged"), ("githubDraft", "draft"), ("reviewState", "review"),
+                         ("githubPrerelease", "pre"), ("githubMergeable", "mergeable"),
+                         ("githubMergeableState", "mergeable_state"), ("githubBaseSha", "base_sha")])
+        entity.extend([("githubAuthorLogin", "author"), ("githubTagName", "tag"),
+                       ("githubCreatedAt", "created"), ("githubRef", "ref")])
+        thread = (" OPTIONAL { "+_read_pattern("?e", "onGitHubThread", "?thread")
+                  + _read_pattern("?thread", "githubNumber", "?tnum")+" }")
+    fields = [(subject, p, v) for subject, pairs in (("?a", activity), ("?e", entity)) for p, v in pairs]
+    projection = " ".join("?" + v for _, _, v in fields)
+    opt = "".join(" OPTIONAL { " + _read_pattern(subject, p, "?"+v) + "}" for subject, p, v in fields)
+    return ("SELECT ?a ?kind ?at ?e ?etype " + projection + (" ?thread ?tnum" if thread else "")
+            + " WHERE { GRAPH <"+graph+"> { "
             + _read_pattern("?repo", "githubFullName", _q(repo))
             + _read_class("?a", "GitHubActivity")
             + _read_pattern("?a", "inGitHubRepository", "?repo")
             + _read_pattern("?a", "githubEventKind", "?kind")
             + _read_pattern("?a", "occurredAt", "?at")
             + _read_pattern("?a", "aboutGitHubEntity", "?e")
-            + "FILTER(STR(?at) >= "+_q(since)+") ?e a ?etype . "
-            + "FILTER(STRSTARTS(STR(?etype), "+_q(AEGIS+"GitHub")+"))"+opt+eopt
-            + " OPTIONAL { "+_read_pattern("?e", "onGitHubThread", "?thread")
-            + _read_pattern("?thread", "githubNumber", "?tnum")+" } } }")
+            + "FILTER(STR(?at) >= "+_q(since)+") " + typed + opt + thread + " } }" + _limit(limit))
 
 
-def verdict_query(repo: str, predicate: str = REVIEW_PREDICATE) -> str:
-    """Candidates only; every row still requires native signature verification."""
-    if not REPO.match(repo):
-        raise ValueError("invalid repo")
-    fields = (("predicateId", "pred"), ("targetRef", "target"), ("outcome", "outcome"),
+def verdict_query(graph: str, repo: str, targets, predicate: str = REVIEW_PREDICATE, limit: int = KEYED_LIMIT) -> str:
+    """Candidates only; every row still requires native signature verification.
+
+    Keyed by the exact signed targets (repo, PR and head) of the open heads,
+    never a prefix scan over every graph's verdicts."""
+    targets = sorted(set(targets))
+    if not IRI.match(graph) or not REPO.match(repo) or not targets or len(targets) > VALUES_MAX:
+        raise ValueError("invalid repo or targets")
+    for t in targets:
+        m = TARGET.match(t)
+        if m is None or m.group(1) != repo:
+            raise ValueError("invalid target")
+    fields = (("predicateId", "pred"), ("outcome", "outcome"),
               ("evidenceHash", "hash"), ("verifier", "verifier"), ("signature", "sig"))
-    return ("SELECT ?v ?target ?outcome ?hash ?tier ?verifier ?sig WHERE { GRAPH ?g { "
+    return ("SELECT ?v ?target ?outcome ?hash ?tier ?verifier ?sig WHERE { GRAPH <"+graph+"> { "
+            + "VALUES ?target { " + " ".join(_q(t) for t in targets) + " } "
+            + _read_pattern("?v", "targetRef", "?target")
             + _read_class("?v", "Verdict")
             + "".join(_read_pattern("?v", name, "?"+variable) for name, variable in fields)
             + "OPTIONAL { "+_read_pattern("?v", "tier", "?tier")+" } "
-            + "FILTER(STR(?pred) = "+_q(predicate)+") "
-            + "FILTER(STRSTARTS(STR(?target), "+_q(f"github:pr:{repo}#")+")) } }")
+            + "FILTER(STR(?pred) = "+_q(predicate)+") } }" + _limit(limit))
 
 
-def author_query(graph: str, repo: str) -> str:
-    if not IRI.match(graph) or not REPO.match(repo):
-        raise ValueError("invalid graph or repo")
-    return ("SELECT ?pr ?agent WHERE { GRAPH <"+graph+"> { "
-            + _read_pattern("?repo", "githubFullName", _q(repo))
-            + _read_class("?pr", "GitHubPullRequest")
-            + _read_pattern("?pr", "inGitHubRepository", "?repo")
-            + " } GRAPH ?g { "+_read_pattern("?pr", "authoredByAgent", "?agent")+" } }")
+def author_query(graph: str, prs, limit: int = KEYED_LIMIT) -> str:
+    """The declared author agents of exact PR IRIs (from the github graph)."""
+    prs = sorted(set(prs))
+    if not IRI.match(graph) or not prs or len(prs) > VALUES_MAX or any(not IRI.match(p) for p in prs):
+        raise ValueError("invalid PR IRIs")
+    return ("SELECT ?pr ?agent WHERE { GRAPH <"+graph+"> { VALUES ?pr { " + " ".join(f"<{p}>" for p in prs) + " } "
+            + _read_pattern("?pr", "authoredByAgent", "?agent")+"} }" + _limit(limit))
+
+
+def repos_query(graph: str, iris, limit: int = KEYED_LIMIT) -> str:
+    """Repository names of exact activity/subject/repository IRIs."""
+    iris = sorted(set(iris))
+    if not IRI.match(graph) or not iris or len(iris) > VALUES_MAX or any(not IRI.match(i) for i in iris):
+        raise ValueError("invalid graph or IRIs")
+    return ("PREFIX aegis: <%s> SELECT ?name WHERE { GRAPH <%s> { VALUES ?x { %s } "
+            "{ ?x aegis:githubFullName ?name } UNION { ?x aegis:inGitHubRepository ?r . "
+            "?r aegis:githubFullName ?name } } }" % (AEGIS, graph, " ".join(f"<{i}>" for i in iris))
+            + _limit(limit))
+
+
+def _chunks(values, size: int = VALUES_MAX):
+    values = sorted(set(values))
+    return [values[i:i + size] for i in range(0, len(values), size)]
+
+
+def operation_label(cfg: "Config") -> str:
+    """X-Quipu-Operation for this adapter's reads: the deployed default-branch
+    triage consumer is attributed as github-main-red."""
+    if all(set(rc.enabled_kinds) <= {"triage"} for rc in cfg.repos.values()):
+        return "github-main-red"
+    return "github-routes"
 
 
 class QuipuFacts:
     """Reads over Quipu's public POST /query only."""
 
-    def __init__(self, base: str, graph: str, window_days: int, timeout: float = 15.0,
-                 predicate: str = REVIEW_PREDICATE):
+    def __init__(self, base: str, graph: str, window_days: int, timeout: float = QUIPU_TIMEOUT_S,
+                 predicate: str = REVIEW_PREDICATE, operation: str | None = None):
         if not IRI.match(base):
             raise ValueError("quipu base must be an http(s) URL")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (
+                0 < timeout < QUIPU_SERVER_DEADLINE_S):
+            raise ValueError("timeout must be positive and below the server's query deadline")
+        # The standalone check trigger calls snapshot(repo, now) without kinds.
+        # Keep its narrow read independent of user-supplied telemetry labels.
+        self.check_trigger = bool(sys.argv and Path(sys.argv[0]).name == "pr-check-failure-trigger.py")
+        if operation is None:
+            operation = "github-pr-check-red" if self.check_trigger else "github-routes"
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", operation):
+            raise ValueError("operation must be a short lowercase label")
         self.base, self.graph, self.window_days, self.timeout = base.rstrip("/"), graph, window_days, timeout
-        self.predicate = predicate
+        self.predicate, self.operation = predicate, operation
 
     def _post(self, path: str, body: dict) -> dict:
         req = urllib.request.Request(
             self.base + path, data=json.dumps(body).encode(), method="POST",
             headers={"Content-Type": "application/json", "User-Agent": "chaski-github-routes/1",
-                     "X-Quipu-Client": "chaski"})
+                     "X-Quipu-Client": "chaski", "X-Quipu-Operation": self.operation})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.load(resp)
@@ -566,45 +685,57 @@ class QuipuFacts:
             return None
         return out["as_of"]
 
-    def _rows(self, sparql: str) -> list[dict]:
+    def _rows(self, sparql: str, limit: int = KEYED_LIMIT) -> list[dict]:
         out = self._post("/query", {"query": sparql})
         if not isinstance(out, dict) or "error" in out or out.get("truncated") or not isinstance(out.get("rows"), list):
             raise FactsUnknown(f"quipu /query incomplete: {str(out)[:200]}")
+        if len(out["rows"]) > limit:
+            raise FactsUnknown(f"quipu /query reached its declared LIMIT {limit}: truncated")
         return out["rows"]
 
-    def snapshot(self, repo: str, now: float) -> Snapshot:
+    def snapshot(self, repo: str, now: float, kinds=None) -> Snapshot:
+        """`kinds` are the repo's enabled kinds; None reads everything (brief).
+        Without a PR kind only workflow/check runs are read, and no verdict or
+        author lookup is issued at all."""
         since = iso(now - 86400 * self.window_days)
-        rows = [normalize_row(r) for r in self._rows(activity_query(self.graph, repo, since))]
-        heads = {(p["number"], p["head"]) for p in _prs(rows).values() if p["state"] == "open"}
+        pr_rules = kinds is None or bool(set(kinds) & set(PR_KINDS))
+        etypes = None if kinds is None or pr_rules or set(kinds) - {"triage"} else TRIAGE_TYPES
+        if self.check_trigger and kinds is None:
+            etypes, pr_rules = PR_CHECK_TYPES, False
+        rows = [normalize_row(r) for r in self._rows(activity_query(self.graph, repo, since, etypes),
+                                                     ACTIVITY_LIMIT)]
+        if not pr_rules:
+            return Snapshot(rows)
+        open_prs = [p for p in _prs(rows).values() if p["state"] == "open"]
+        heads = {(p["number"], p["head"]) for p in open_prs}
         verdicts = []
-        for r in self._rows(verdict_query(repo, self.predicate)):
-            m = TARGET.match(str(r.get("target") or ""))
-            if not r.get("sig") or m is None or (int(m.group(2)), m.group(3)) not in heads:
-                continue  # unsigned, or about a head no rule reads: not verified, not counted
-            as_of = self.verify(r)
-            if as_of is None:
-                continue
-            v = normalize_verdict({**r, "trusted": True, "at": as_of.get("at")}, repo)
-            if v:
-                verdicts.append(v)
+        for chunk in _chunks(review_target(repo, n, h) for n, h in heads):
+            for r in self._rows(verdict_query(self.graph, repo, chunk, self.predicate)):
+                m = TARGET.match(str(r.get("target") or ""))
+                if not r.get("sig") or m is None or (int(m.group(2)), m.group(3)) not in heads:
+                    continue  # unsigned, or about a head no rule reads: not verified, not counted
+                as_of = self.verify(r)
+                if as_of is None:
+                    continue
+                v = normalize_verdict({**r, "trusted": True, "at": as_of.get("at")}, repo)
+                if v:
+                    verdicts.append(v)
         authors: dict[str, set] = {}
-        for r in self._rows(author_query(self.graph, repo)):
-            agent = local(r.get("agent"))
-            if r.get("pr") and agent:
-                authors.setdefault(str(expand_ref(r["pr"])), set()).add(agent.lower())
+        for chunk in _chunks(p["iri"] for p in open_prs if IRI.match(p["iri"])):
+            for r in self._rows(author_query(self.graph, chunk)):
+                agent = local(r.get("agent"))
+                if r.get("pr") and agent:
+                    authors.setdefault(str(expand_ref(r["pr"])), set()).add(agent.lower())
         # Two declared author agents is ambiguous: the PR has NO author agent
         # (never "whichever one a verdict names"), so it is never approved.
         return Snapshot(rows, verdicts, {pr: next(iter(a)) if len(a) == 1 else AMBIGUOUS
                                          for pr, a in authors.items()})
 
     def repos_of(self, iris: set[str]) -> set[str]:
-        if not iris:
-            return set()
-        values = " ".join(f"<{i}>" for i in sorted(iris) if IRI.match(i))
-        sparql = ("PREFIX aegis: <%s> SELECT ?name WHERE { GRAPH <%s> { VALUES ?x { %s } "
-                  "{ ?x aegis:githubFullName ?name } UNION { ?x aegis:inGitHubRepository ?r . "
-                  "?r aegis:githubFullName ?name } } }" % (AEGIS, self.graph, values))
-        return {str(r["name"]) for r in self._rows(sparql) if r.get("name")}
+        names = set()
+        for chunk in _chunks(i for i in iris if IRI.match(i)):
+            names |= {str(r["name"]) for r in self._rows(repos_query(self.graph, chunk)) if r.get("name")}
+        return names
 
 
 def rows_from_episodes(episodes: list[dict]) -> list[dict]:
@@ -629,6 +760,7 @@ def rows_from_episodes(episodes: list[dict]) -> list[dict]:
             out.append(normalize_row({
                 "a": AEGIS + n["name"], "kind": p.get("githubEventKind"), "at": p.get("occurredAt"),
                 "actor": p.get("githubActorLogin"), "sha": p.get("commitSha"), "state": p.get("githubState"),
+                "merge_sha": p.get("githubMergeCommitSha"),
                 "merged": p.get("githubMerged"), "draft": p.get("githubDraft"), "base": p.get("githubBaseRef"),
                 "mergeable": p.get("githubMergeable"), "mergeable_state": p.get("githubMergeableState"),
                 "base_sha": p.get("githubBaseSha"), "created": sp.get("githubCreatedAt"),
@@ -692,7 +824,7 @@ def triage_decision(repo_cfg: RepoConfig, sha: str, failed: list[dict], forge: s
         return None
     if not isinstance(sha, str) or not SHA.fullmatch(sha):
         raise ValueError("triage needs an exact commit")
-    etype = {"github": "GitHubWorkflowRun", "forgejo": "ForgejoWorkflowRun"}[forge]
+    etype = provider_for(forge).workflow_type
     qualifying = [r for r in failed if r.get("type") == etype
                   and r.get("name") in repo_cfg.required_checks
                   and r.get("conclusion") in {"failure", "timed_out"}]
@@ -939,10 +1071,9 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
             if flow["state"] == "conflicting":
                 facts = {**_pr_facts(repo, pr, ci, appr), "flow": flow}
                 put("conflict", subject, pr["head"], READY if flow["author_agent"] else WAIT, None, facts)
-            elif flow["state"] == "approved":
-                due = max(pr["head_since"], ci["green_at"], appr["approved_at"]) + repo_cfg.approved_after_s
-                put("merge-stalled", subject, pr["head"], READY if now >= due else WAIT,
-                    None if now >= due else due, {**_pr_facts(repo, pr, ci, appr), "flow": flow})
+            # An approved, green head lands through the PR lifecycle (merge
+            # lane or auto-merge). It is never a lead item, so no
+            # merge-stalled request is emitted; --brief still shows the state.
         if repo_cfg.stale_prs_enabled and flow["state"] == "conflicting":
             continue  # never schedule review/merge work for a known conflict
         # (a) review
@@ -985,7 +1116,8 @@ def evaluate_repo(cfg: Config, repo_cfg: RepoConfig, snap: Snapshot, lane: list[
                 per_name[k] = r
         red: dict[str, list[dict]] = {}
         for r in per_name.values():
-            if (r["etype"] == "GitHubWorkflowRun" and r["name"] in repo_cfg.required_checks
+            if (r["etype"] == "GitHubWorkflowRun" and r["kind"] == "workflow_run.completed"
+                    and r["name"] in repo_cfg.required_checks
                     and r["status"] == TERMINAL_RUN and r["conclusion"] in {"failure", "timed_out"}
                     and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])):
                 red.setdefault(r["sha"], []).append(r)
@@ -1121,7 +1253,11 @@ def record_for(cfg: Config, d: Decision) -> dict:
     rid = request_id(d.item)
     kind, repo, subject, revision = parse_item(d.item)
     direct = kind in ("outside-contribution", "conflict", "merge-stalled")
-    assignee = d.facts.get("flow", {}).get("author_agent") if kind == "conflict" else cfg.administrator
+    # Only a decision (an outside contribution) names the administrator, and a
+    # conflict names its declared author. Lifecycle work (review, merge, triage,
+    # release jobs) has no person as recipient: its receiver dispatches it.
+    assignee = (d.facts.get("flow", {}).get("author_agent") if kind == "conflict"
+                else cfg.administrator if kind == "outside-contribution" else None)
     request = {"schema": SCHEMA, "request_id": rid, "item": d.item, "kind": kind, "repo": repo,
                "subject": subject, "revision": revision,
                "route": ("crew" if kind == "review" and (cfg.raw.get("crew_reviews") or {}).get("enabled")
@@ -1129,8 +1265,7 @@ def record_for(cfg: Config, d: Decision) -> dict:
                "administrator": cfg.administrator, "facts": d.facts}
     if kind == "conflict":
         request["assignee"] = assignee
-    if d.item.startswith("forgejo:"):
-        request["forge"] = "forgejo"
+    request.update(provider_for(d.item.partition(":")[0]).action_fields)
     rec = {"item": d.item, "verdict": d.verdict, "work_kind": kind, "assignee": assignee,
            "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))}
     if d.verdict == READY:
@@ -1150,7 +1285,7 @@ class Adapter:
     def decisions(self, repo: str, now: float) -> dict[str, Decision]:
         if repo not in self._cache:
             rc = self.cfg.repos[repo]
-            snap = self.facts.snapshot(repo, now)
+            snap = self.facts.snapshot(repo, now, rc.enabled_kinds)
             self._cache[repo] = evaluate_repo(self.cfg, rc, snap, read_lane(self.cfg.ledger, repo), now)
         return self._cache[repo]
 
@@ -1221,7 +1356,7 @@ class FixtureFacts:
                 if e["relation"] == "inGitHubRepository":
                     self.activity_repo[AEGIS + e["source"]] = self.repo_iris.get(AEGIS + e["target"])
 
-    def snapshot(self, repo: str, now: float) -> Snapshot:
+    def snapshot(self, repo: str, now: float, kinds=None) -> Snapshot:
         iris = {i for i, n in self.repo_iris.items() if n == repo}
         mine = [r for r in self.rows if self.activity_repo.get(r["a"]) in (repo,) or r["e"] in iris]
         verdicts = [v for v in (normalize_verdict(r, repo) for r in self.raw_verdicts) if v]
@@ -1260,23 +1395,45 @@ def write_brief(path: Path, body: dict):
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="chaski GitHub routing adapter (incremental protocol v1)")
     add_version_argument(ap, "chaski-github-routes")
-    ap.add_argument("--config", required=True, type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path)
+    source.add_argument("--config-json", help="resolved routing policy from the reactor")
     ap.add_argument("--quipu", help="quipu base URL (live reads)")
     ap.add_argument("--fixture", type=Path, help="episodes JSON instead of quipu (offline dry run)")
     ap.add_argument("--brief-output", type=Path, help="atomically project --brief to an owned local file")
+    ap.add_argument("--quipu-timeout", type=float, default=QUIPU_TIMEOUT_S,
+                    help=f"client deadline per Quipu read, below the server's {QUIPU_SERVER_DEADLINE_S:g} s")
+    ap.add_argument("--operation", help="X-Quipu-Operation label (default: github-main-red for a"
+                    " triage-only config, else github-routes)")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--describe", action="store_true")
     mode.add_argument("--changes", action="store_true", help="read one request as JSON on stdin")
     mode.add_argument("--brief", action="store_true", help="read-only observed PR-state summary")
+    mode.add_argument("--render-reviewers", action="store_true",
+                      help="render crew_reviews using local crew JSON on stdin")
     args = ap.parse_args(argv)
     if args.brief_output and not args.brief:
         ap.error("--brief-output requires --brief")
-    cfg = load_config(args.config)
+    if args.config:
+        print("WARNING: file routing configuration is deprecated", file=sys.stderr)
+    try:
+        doc = (yaml.safe_load(args.config.read_text()) or {}) if args.config else json.loads(args.config_json)
+        if args.render_reviewers:
+            crew = render_reviewers(doc, json.load(sys.stdin))
+            yaml.safe_dump({"crew_reviews": crew}, sys.stdout)
+            return 0
+        cfg = parse_config(doc)
+    except (ConfigError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        ap.error(str(exc))
     if args.fixture:
         doc = json.loads(args.fixture.read_text())
         facts = FixtureFacts([e["episode"] for e in doc.get("episodes", [])], doc.get("verdicts"), doc.get("authors"))
     elif args.quipu:
-        facts = QuipuFacts(args.quipu, cfg.graph, cfg.window_days, predicate=cfg.review_predicate)
+        try:
+            facts = QuipuFacts(args.quipu, cfg.graph, cfg.window_days, timeout=args.quipu_timeout,
+                               predicate=cfg.review_predicate, operation=args.operation or operation_label(cfg))
+        except ValueError as exc:
+            ap.error(str(exc))
     else:
         ap.error("--quipu or --fixture is required")
     adapter = Adapter(cfg, facts)

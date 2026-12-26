@@ -15,7 +15,7 @@ from change_frames import (  # noqa: F401
     ASSEMBLY_SECONDS, DISK_FLOOR_BYTES, FRAME_BYTES, MAX_CURSOR,
     MAX_TRANSACTION_BYTES, MAX_TRANSACTION_PARTS, StagedRecords,
 )
-from change_frames import frames as decoded_frames, ProtocolError as FrameError
+from change_frames import frames as decoded_frames, ProtocolError as FrameError, RecordTooLarge
 
 LOG = logging.getLogger("chaski.changes.stream")
 BURST_PAGES = 64
@@ -25,15 +25,20 @@ BURST_SECONDS = 0.05
 def frames(response):
     try:
         yield from decoded_frames(response)
+    except RecordTooLarge:
+        raise  # permanent at this cursor; the reader must not reconnect on it
     except FrameError as exc:
         raise ProtocolError(str(exc)) from exc
 
 
 class ChangeStream:
     """One network reader, one queued frame; SQLite stays on the reactor thread."""
+    # The transaction Quipu refuses to send. Once set, this reader has ended.
+    refused_tx = None
+
     def __init__(self, quipu, cursor, budgeted=False):
         self.quipu, self.cursor = quipu, cursor
-        # aegis-ssvr C1: under the global request budget each (re)connect is one
+        # under the global request budget each (re)connect is one
         # request, reserved by the reactor thread (SQLite stays on that thread):
         # the reader asks with want_connect and waits for permit.
         self.budgeted = budgeted
@@ -84,6 +89,20 @@ class ChangeStream:
                             if isinstance(page.get('records'), StagedRecords):
                                 page['records'].close()
                 raise ProtocolError("change stream disconnected")
+            except RecordTooLarge as exc:
+                self.errors += 1
+                if exc.tx <= self.cursor:
+                    LOG.warning("change stream UNKNOWN; refusal of tx=%s is not after the applied cursor", exc.tx)
+                else:
+                    self.refused_tx = exc.tx
+                    LOG.error("change stream STOPPED; applied cursor %s retained: %s. Reconnecting cannot help."
+                              " Recovery: restart with --no-changes-stream until the cursor has passed tx=%s,"
+                              " then restart with the stream", self.cursor, exc, exc.tx)
+                    self.wakeup.set()
+                    return
+                if self.stop.wait(backoff):
+                    return
+                backoff = min(60, backoff * 2)
             except Exception as exc:
                 self.errors += 1
                 LOG.warning("change stream UNKNOWN; applied cursor retained: %s", exc)

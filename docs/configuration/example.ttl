@@ -1,0 +1,26 @@
+@prefix p: <urn:example:reaction-profile:> .
+@prefix q: <https://w3id.org/intigraph/quipu/ns#> .
+@prefix core: <https://w3id.org/intigraph/camayoc/core/ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ex: <https://example.org/config/> .
+
+ex:performer a p:AgentType .
+
+ex:rule p:recruitsAgentType ex:performer ;
+    a p:ReactionRule, q:Reaction ;
+    rdfs:label "review" ; q:owner "operator" ; core:enabled false ;
+    core:condition "SELECT ?focus WHERE { ?focus a <https://example.org/Review> }" ;
+    q:severity "info" ; core:action "alert" ;
+    core:triggerKind "event" ; core:eventTypes "review" .
+
+ex:source a p:Emitter ; rdfs:label "reviews" ; q:owner "operator" ;
+    p:trigger "changes" ; q:schedule "PT1H" ; p:adapter ex:reader ;
+    p:key "item" ; p:from "WAIT" ; p:to "READY" ; p:baselineEmits false ;
+    p:event "review" ; p:sink ex:output ; p:policy ex:policy .
+
+ex:policy a p:RoutingPolicy ; rdfs:label "project" ; q:owner "operator" ;
+    p:graph <https://example.org/events> ; p:repository "example/project" ;
+    p:administrator "operator" ; p:requiredCheck "test" ; p:windowDays 30 .
+
+ex:output a p:Sink ; rdfs:label "record" ; q:owner "operator" ;
+    p:kind "graph" ; p:binding "audit" ; p:reaction ex:rule .

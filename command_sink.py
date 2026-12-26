@@ -1,4 +1,10 @@
-"""Command sink — deliver an emitter event to an external command.
+"""Command sink (LEGACY) — deliver an emitter event to an external command.
+
+Legacy: this sink runs an operator-written argv, so its program is not a graph
+entity and its input and output have no shape. It stays for adapters that are
+not yet Camayoc commands. New reactions use the camayoc-command sink
+(camayoc_command_sink.py), which names a declared command and binds event
+fields to its parameters.
 
 The domain work some events need (classify, propose, write) belongs in the
 project that owns that domain, not in chaski. A verdict adapter is already an

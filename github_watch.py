@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""External-thread watch: one draft job per outside thread activity (aegis-za4f.7 item 3).
+"""External-thread watch: one draft job per outside thread activity.
 
 docs/github-watch.md. The notifier (github_notify.py) pushes each outside
-activity to Stiwi's phone. This adapter recruits the follow-up: an ephemeral
+activity to the operator's phone. This adapter recruits the follow-up: an ephemeral
 job that DRAFTS a reply or disposition as a comment on a work item, for
-Stiwi or hammond to act on. The job never posts on GitHub, and crew post
+the operator or administrator to act on. The job never posts on GitHub, and crew post
 nothing on outside-contributor threads.
 
 `chaski-github-watch --config C --quipu URL --changes` speaks chaski's
@@ -18,7 +18,7 @@ space), it judges the newest notifiable activity:
     a crew member's                                    -> nothing: answered
     only bot activity after the outside one            -> still READY
 
-Outside PRs are left out: they already go to hammond through the
+Outside PRs are left out: they already go to the administrator through the
 pr-lifecycle review jobs. An issue_comment whose link is a /pull/ URL is a
 PR comment and is left out too.
 
@@ -60,8 +60,8 @@ JOBS = ("triage", "task")
 ITEM = re.compile(r"^[a-z][a-z0-9]{0,15}-[a-z0-9]{2,12}(?:\.[0-9]+)*$")
 KEY = re.compile(r"^github-watch:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]{1,9}):(github\.activity\.[0-9a-f]{8,64})$")
 INSTRUCTIONS = ("Draft a reply or a disposition for this outside GitHub thread as ONE comment on the work "
-                "item, for Stiwi or hammond to act on. Never post, react, label or close on GitHub. If the "
-                "thread is a pull request, say so and leave it to hammond.")
+                "item, for the operator or administrator to act on. Never post, react, label or close on "
+                "GitHub. If the thread is a pull request, say so and leave it to the administrator.")
 
 
 class ConfigError(ValueError):
@@ -86,7 +86,7 @@ def parse_config(doc) -> WatchConfig:
         raise ConfigError("watch: {item} is required: the work item the drafts are posted on")
     item = watch.get("item")
     if not isinstance(item, str) or not ITEM.match(item):
-        raise ConfigError("watch.item must be a seed item id, e.g. aegis-za4f.7")
+        raise ConfigError("watch.item must be a seed item id, e.g. item-ab12.7")
     job = watch.get("job", JOB)
     if job not in JOBS:
         raise ConfigError(f"watch.job must be one of {list(JOBS)}")
@@ -239,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         doc = json.loads(args.fixture.read_text())
         facts = gr.FixtureFacts([e["episode"] for e in doc.get("episodes", [])])
     elif args.quipu:
-        facts = gr.QuipuFacts(args.quipu, cfg.notify.graph, cfg.notify.window_days)
+        facts = gr.QuipuFacts(args.quipu, cfg.notify.graph, cfg.notify.window_days, operation="github-watch")
     else:
         ap.error("--quipu or --fixture is required")
     adapter = Adapter(cfg, facts)
