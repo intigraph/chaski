@@ -86,7 +86,7 @@ class Settings:
     hold_start: dt.datetime | None = None
     freeze: frozenset[str] = frozenset()
     private_repos: frozenset[str] = frozenset()
-    hold_gate: str = "hold"
+    hold_gates: frozenset[str] = frozenset({"hold-gate", "hold-dequeue"})
 
     def __post_init__(self):
         """Key every repository table the way PRs and jobs are compared."""
@@ -104,8 +104,6 @@ class Settings:
 
         if self.hold_end not in ("off", "list"):
             raise pl.ConfigError("hold_end must be off or list")
-        if not isinstance(self.hold_gate, str) or not self.hold_gate.strip():
-            raise pl.ConfigError("hold_gate must name a check")
         if self.hold_start is not None and (
                 not isinstance(self.hold_start, dt.datetime) or self.hold_start.tzinfo is None):
             raise pl.ConfigError("hold_start needs a timezone")
@@ -130,7 +128,7 @@ def load_settings(path: Path | str) -> Settings:
     if not isinstance(doc, dict):
         raise pl.ConfigError("settings must be a mapping")
     known = {"enabled", "per_tick", "per_hour", "stale_days", "stale_hours", "held_labels", "holds",
-             "diff_bound_repos", "hold_end", "hold_start", "freeze", "private_repos", "hold_gate"}
+             "diff_bound_repos", "hold_end", "hold_start", "freeze", "private_repos", "hold_gates"}
     if set(doc) - known:
         raise pl.ConfigError(f"unknown settings: {sorted(set(doc) - known)}")
     enabled = doc.get("enabled", False)
@@ -174,7 +172,7 @@ def load_settings(path: Path | str) -> Settings:
     mode = doc.get("hold_end", "off")
     return Settings(hold_end="off" if mode is False else mode, hold_start=start,
                     freeze=names("freeze"), private_repos=names("private_repos"),
-                    hold_gate=doc.get("hold_gate", "hold"), enabled=enabled,
+                    hold_gates=names("hold_gates", Settings.hold_gates), enabled=enabled,
                     per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
                     stale_hours=hours, label_owners=tables["labels"],
                     stale_days=bounded("stale_days", 3, 90),

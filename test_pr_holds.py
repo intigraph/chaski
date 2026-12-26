@@ -56,14 +56,15 @@ def test_latest_trusted_after_label(forge):
     bad = dict(forged, author="writer", body="hold-v1 {")
     for comments, state, would in [
         ([forged, comment()], "overdue", "lift"), ([bad, comment()], "unknown", "notify"),
-        ([dict(comment(), at=LABEL)], "no-comment", "lift"),
+        ([dict(comment(), at=LABEL)], "overdue", "lift"),
+        ([dict(comment(), at="2026-12-16T05:59:59Z")], "no-comment", "lift"),
     ]:
         row = report(pull(forge=forge, comments=comments), cfg=cfg)[0]
         assert (row["hold_state"], row["would"]) == (state, would)
 
 
 @pytest.mark.parametrize("change", [
-    dict(draft=True), dict(mergeable="UNKNOWN"), dict(comments_complete=False),
+    dict(draft=True, comments=[]), dict(mergeable="UNKNOWN"), dict(comments_complete=False),
     dict(checks_complete=False), dict(labels=["hold", "desk"]), dict(reviews=[], review_mode="none"),
     dict(workflow_change=True, reviews=[dict(pull()["reviews"][0], commit=H2)]),
 ])
@@ -72,7 +73,7 @@ def test_no_lift(change):
 
 
 def test_gate_and_exceptions():
-    gate = [dict(RED[0], name="hold")]
+    gate = [dict(RED[0], name="hold-gate")]
     assert report(pull(checks=GREEN + gate, workflow_change=True))[0]["would"] == "lift"
     assert report(pull(), freeze={REPO})[0]["would"] == "notify"
     assert report(pull(), held_prs={REPO + "#7": "operator"})[0]["would"] == "notify"
@@ -102,8 +103,8 @@ def test_repairs(tmp_path):
         assert report(dict(p, checks=RED), jobs=jobs)[0]["would"] == "notify"
 
 
-@pytest.mark.parametrize("forge", ["github", "forgejo"])
-def test_bounded_reads_and_exact_target(monkeypatch, forge):
+@pytest.mark.parametrize("forge, count", [("github", 3), ("forgejo", 4)])
+def test_bounded_reads_and_exact_target(monkeypatch, forge, count):
     calls = []
 
     def get(cfg, path):
@@ -127,7 +128,7 @@ def test_bounded_reads_and_exact_target(monkeypatch, forge):
     p = pull(forge=forge, comments=[comment("order", {"pr": REPO + "#12"})])
     rows = report(p, pull(forge=forge, number=123, labels=[]), cfg=cfg, network=True)
     assert [r["would"] for r in rows] == ["lift", "nothing"]
-    assert len(calls) == (3 if forge == "github" else 4)
+    assert len(calls) == count
     monkeypatch.setattr(pl, "_merge_get", lambda *_: {"number": 123})
     assert report(p, cfg=cfg, network=True)[0]["hold_state"] == "unknown"
 
@@ -147,6 +148,11 @@ def test_settings(tmp_path):
     assert bs.load_settings(path) == bs.Settings()
     path.write_text(f"hold_end: list\nhold_start: {LABEL}\nfreeze: [{REPO}]\n")
     assert bs.load_settings(path).freeze == {"github:" + REPO}
+    path.write_text("hold_gates: [custom]\n")
+    assert bs.load_settings(path).hold_gates == {"custom"}
+    path.write_text("hold_gates: custom\n")
+    with pytest.raises(pl.ConfigError):
+        bs.load_settings(path)
     path.write_text("hold_end: execute\n")
     with pytest.raises(pl.ConfigError):
         bs.load_settings(path)
@@ -186,3 +192,36 @@ def test_label_reset_and_head_movement(monkeypatch):
     assert report(pull(), network=True)[0]["hold_state"] == "unknown"
     row = report(pull(hold_since="2026-12-16T08:00Z"))[0]
     assert (row["hold_state"], row["would"]) == ("no-comment", "notify")
+
+
+@pytest.mark.parametrize("forge, context", [
+    ("github", "{}"), ("forgejo", "workflow / {} (pull_request)"),
+])
+def test_draft_replay_and_gates(tmp_path, forge, context):
+    cfg = replace(CFG, forge=forge)
+    jobs = tmp_path / "jobs"
+    jobs.write_text(snapshot())
+
+    def failed(name):
+        return dict(RED[0], name=context.format(name))
+
+    checks = GREEN + [failed("hold-gate"), failed("hold-dequeue")]
+    draft = pull(forge=forge, draft=True, hold_since=AT, checks=checks)
+    rows = report(*(dict(draft, number=n, reviews=draft["reviews"] if n <= 7 else [])
+                    for n in range(1, 23)), cfg=cfg, jobs=jobs)
+    assert [r["would"] for r in rows] == ["lift"] * 7 + ["notify"] * 15
+    assert all("also mark ready" in r["would_reason"] for r in rows[:7])
+
+    def action(p, **options):
+        return report(p, cfg=cfg, jobs=jobs, **options)[0]["would"]
+
+    for name in ("hold", "hold-gate-extra", "pre-hold-dequeue"):
+        assert action(dict(draft, checks=checks + [failed(name)])) == "repair"
+    assert action(dict(draft, labels=[])) == "notify"
+    assert action(dict(draft, draft=False, labels=[])) == "repair"
+    assert action(dict(draft, mergeable=False)) == "repair"
+    for comments in ([], [dict(comment(), author="stranger")], [dict(comment(), body="hold-v1 {")]):
+        for suite in (GREEN, RED):
+            assert action(dict(draft, comments=comments, checks=suite, hold_since=LABEL)) == "notify"
+    assert action(draft, hold_gates=["custom"]) == "repair"
+    assert action(dict(draft, checks=GREEN + [failed("custom")]), hold_gates=["custom"]) == "lift"

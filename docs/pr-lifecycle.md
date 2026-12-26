@@ -846,15 +846,17 @@ writes no ledger entries. It leaves the scheduled tick unchanged.
 ```yaml
 hold_end: list
 hold_start: "2026-01-01T00:00:00Z"
-hold_gate: hold
+hold_gates: [hold-gate, hold-dequeue]
 freeze: []
 private_repos: []
 ```
 
 Use the actual rollout instant for `hold_start`. An undated rollout treats
-all uncommented holds as legacy. The two lists use `owner/name` for GitHub
-and `forgejo:owner/name` for Forgejo. Set `hold_gate` to the exact check
-name that fails while the label is present.
+all uncommented holds as legacy. The freeze and private repository lists use `owner/name` for GitHub
+and `forgejo:owner/name` for Forgejo. Only PRs carrying the `hold` label
+exclude checks named in `hold_gates` (defaults shown above). Names match
+exactly. For a Forgejo context like `workflow / hold-gate (pull_request)`,
+the reader compares the job name `hold-gate`.
 
 After applying the `hold` label, a trusted author can put this on the
 **first line** of a PR comment.
@@ -878,8 +880,9 @@ Each field must occur exactly once. Use one line of JSON.
   24 hours even if still open. Renew with a fresh comment and reason.
   Only `decision` can use `{"decision":true}`.
 
-The newest trusted marker strictly after the latest label application
-wins. A malformed newest marker, tied times, incomplete history or an
+The newest trusted marker at or after the latest label application
+wins, including the same second. A malformed newest marker, a tie between
+newest comments, incomplete history or an
 exhausted read budget gives `unknown`. The reader reuses lifecycle
 comments and checks the label history only for held PRs. Supplemental
 reads share the lifecycle `merge_budget_s` time allowance across rows,
@@ -894,8 +897,10 @@ States are `running`, `overdue`, `no-comment` and `unknown`. Review
 strictly after rollout gets a 12-hour deadline. Older ones stay listed.
 
 * `lift` requires an elapsed deadline, approval on the exact head, green
-  required checks excluding the hold gate, and a mergeable, current PR.
-  Drafts stay listed because the reader cannot prove why they are drafts.
+  required checks excluding the configured hold gates, and a mergeable, current PR.
+  A draft qualifies for `lift` or `repair` only with a valid trusted
+  `hold-v1` comment for the current hold. A draft lift includes “also mark ready”
+  in the reason. Drafts without that evidence get `notify`.
 * `repair` covers conflicts and red required checks even during a hold.
   Supply `--jobs` for a fresh snapshot of running and queued work. Missing
   job evidence prevents a repair. Supply `--ledger` to count previous

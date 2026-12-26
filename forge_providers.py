@@ -68,6 +68,22 @@ class GitHub:
         inventory = list_open(cfg)
         return inventory, details(cfg, inventory)
 
+    def hold_label_time(self, cfg, root, get, pages, timestamp):
+        events = get(cfg, root + "/events?per_page=100&page=1")
+        if not isinstance(events, list) or len(events) >= 100:
+            raise ValueError
+        stamp, action = max((timestamp(e["created_at"]), e["event"]) for e in events
+                            if e["event"] in ("labeled", "unlabeled") and e["label"]["name"] == "hold")
+        if action != "labeled":
+            raise ValueError
+        return stamp
+
+    def hold_workflow(self, cfg, pr, read_files):
+        return pr.get("workflow_change")
+
+    def check_job(self, context):
+        return context
+
     def census(self, cfg, github, forgejo):
         return github(cfg)
 
@@ -139,6 +155,19 @@ class Forgejo:
 
     def inventory(self, cfg, list_open, details, forgejo):
         return None, forgejo(cfg)
+
+    def hold_label_time(self, cfg, root, get, pages, timestamp):
+        # The current label set establishes the direction of the last timeline change.
+        events = pages(cfg, root + "/timeline", get, stable=True)
+        return max(timestamp(e["created_at"]) for e in events
+                   if e["type"] == "label" and e["label"]["name"] == "hold")
+
+    def hold_workflow(self, cfg, pr, read_files):
+        return read_files(cfg, pr)
+
+    def check_job(self, context):
+        match = re.fullmatch(r".+? / (.+) \([a-zA-Z0-9_]+\)", context)
+        return match[1] if match else context
 
     def census(self, cfg, github, forgejo):
         return forgejo(cfg)

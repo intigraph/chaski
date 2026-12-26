@@ -67,21 +67,7 @@ def parse(cfg, line, private):
 
 def label_time(cfg, pr):
     root = f"repos/{pr['repo']}/issues/{pr['number']}"
-    if cfg.forge == "github":
-        events = pl._merge_get(cfg, root + "/events?per_page=100&page=1")
-        if not isinstance(events, list) or len(events) >= 100:
-            raise ValueError
-        changes = [(pl.timestamp(e["created_at"]), e["event"]) for e in events
-                   if e["event"] in ("labeled", "unlabeled") and e["label"]["name"] == "hold"]
-        stamp, action = max(changes)
-        if action != "labeled":
-            raise ValueError
-        return stamp
-    # The timeline records both additions and removals as label changes.
-    # The current label set establishes the direction of the last change.
-    events = pl._forgejo_pages(cfg, root + "/timeline", pl._forgejo_get, stable=True)
-    return max(pl.timestamp(e["created_at"]) for e in events
-               if e["type"] == "label" and e["label"]["name"] == "hold")
+    return cfg.provider.hold_label_time(cfg, root, pl._merge_get, pl._forgejo_pages, pl.timestamp)
 
 
 def target_closed(cfg, key, value):
@@ -114,7 +100,7 @@ def describe(cfg, settings, pr, now, online):
         at = pl.timestamp(c["at"])
         if at > now:
             raise ValueError
-        if at > since:
+        if at >= since:
             candidates.append((at, line))
     if not candidates:
         if not settings.hold_start or since <= settings.hold_start:
@@ -155,8 +141,12 @@ def confirm(cfg, pr):
 
 
 def workflow(cfg, pr, online):
-    if cfg.forge != "forgejo" or not online:
+    if not online:
         return pr.get("workflow_change")
+    return cfg.provider.hold_workflow(cfg, pr, workflow_files)
+
+
+def workflow_files(cfg, pr):
     root = f"repos/{pr['repo']}/pulls/{pr['number']}"
     files = pl._forgejo_get(cfg, root + "/files?limit=50&page=1")
     current = confirm(cfg, pr)
@@ -210,9 +200,13 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
         if verdicts is None:
             return unknown("incomplete verdicts")
         approved = bool(verdicts and verdicts[-1] == "approve")
+        draft = pr.get("draft")
+        if type(draft) is not bool or (draft and hold.state not in ("running", "overdue")):
+            return result("notify", "draft without a valid hold comment")
         checks = pr["checks"]
         required = [c for c in checks if c.get("required")] or checks
-        pool = [c for c in required if not held or c["name"] != settings.hold_gate]
+        pool = [c for c in required if "hold" not in labels
+                or cfg.provider.check_job(c["name"]) not in settings.hold_gates]
         state = pl.check_state({**pr, "checks": pool})
         conflict = pr.get("mergeable") in (False, "CONFLICTING") or pr.get("merge_state") == "DIRTY"
         if not conflict and pr.get("mergeable") not in (True, "MERGEABLE"):
@@ -243,13 +237,11 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
             if hold.kind == "workflow" or pr.get("workflow_change") is True:
                 return result("notify", "workflow approval required")
             return result("notify", "head approval missing")
-        if pr.get("draft") is not False:
-            return result("notify", "draft")
         if state != "green" or pr.get("merge_state") == "BEHIND":
             return result("notify", "checks pending or behind")
         if online:
             confirm(cfg, pr)
-        return result("lift", "end reached and approved")
+        return result("lift", "end reached and approved" + (", also mark ready" if draft else ""))
     except pl.ReadDeadline:
         return unknown("read budget exhausted")
     except (ValueError, TypeError, KeyError, AttributeError, RuntimeError, OSError,
