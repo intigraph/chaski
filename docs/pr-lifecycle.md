@@ -21,7 +21,7 @@ line into `st agent spawn --ephemeral`, lives in shantytown
 
 ```text
 chaski emitter pr-lifecycle (PT2M)
-  -> chaski-pr-lifecycle --config C        (verdict adapter, read-only GitHub GraphQL)
+  -> chaski-pr-lifecycle --config C        (verdict adapter, GitHub GraphQL reads and optional REST warnings)
   -> sink jsonl {path, project: action}    (one contract line per event_id, ever)
   -> st agent spawn --drain-events <jsonl> (half B, shantytown)
 ```
@@ -1016,9 +1016,26 @@ the age of its cursor.
 The tick verifies closed and merged detail, head and merge commits, trusted
 author and matching head and base repositories. It skips drafts, held PRs,
 unreadable labels and excluded authors or branches. Distinct item references
-come from the branch and body. One to five distinct items qualify. More than
-five items or a linked delivery at the 20,000-character body cutoff are logged
-and retained before any tracker access. A title alone
+come from the branch and body. Keep **at most 5 items in the text**, counting
+the branch too. Repeated references count once. Keep the body under 20,000
+characters. The reader counts only the first 20,000 characters of the body.
+
+With a merge inbox, a live tick warns once per eligible open PR on either
+forge if either limit is exceeded. The comment gives the count and the rule
+without naming items. It requires permission to post issue comments. It does
+not block merging. A corrected description needs no further comment.
+
+An over-limit merge is **settled**. The tick records the forge, repository,
+number, head, reason, count, time and notice outcome in a private
+`receipts/*.settled` file and removes the delivery without touching the tracker.
+The same head on that PR stays settled even if the description changes.
+The repository's mapped lead receives one inbox notice to close finished
+items by hand. Without a mapped lead the notice goes to the log. The tick
+reserves each notice or warning before sending. A failed or uncertain send
+stays in the receipt and is never retried, even after a crash. Settlements
+do not contribute to the unresolved count or age.
+
+A title alone
 cannot close an item. When no explicit reference exists, the same optional
 private lookup can supply up to five merge targets under the same closure rules.
 
@@ -1163,6 +1180,7 @@ needs write access to that directory. Each tick replaces the file, with
 
 | Metric | Value |
 | --- | --- |
+| `chaski_merge_settled` | private settlement receipts by forge, graph and reason, with no alert |
 | `chaski_merge_unresolved` | merged PRs that still need a pass, and scans that are not finished |
 | `chaski_merge_unresolved_new` | those merged over an hour ago and first seen in the last 24 hours, and scans over an hour behind |
 | `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged or the cursor moved, 0 when there are none |
