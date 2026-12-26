@@ -55,7 +55,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: 'A merged pull request on github has not updated its items for over an hour'
-              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines. Reads are retried every pass. An uncertain write needs a review of the item.'
+              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines, or the repository and reason on its merge scan lines. Reads are retried every pass. An uncertain write needs a review of the item.'
   - interval: 1m
     input_series:
       - series: 'chaski_merge_last_pass_timestamp_seconds{forge="github",graph="demo"}'
@@ -74,3 +74,59 @@ tests:
             exp_annotations:
               summary: 'Merges on github have not been processed for over an hour'
               description: 'The PR lifecycle has not completed a merge pass, so the unresolved merge values are old. Check the lifecycle service.'
+  # test_run_streak.py proves that the runner writes this sequence.
+  - interval: 1m
+    input_series:
+      - series: 'chaski_run_consecutive_failures{run="tick"}'
+        values: '0 1 2 3 4 0 1 2 3 0'
+      - series: 'chaski_run_consecutive_failures{run="other"}'
+        values: '0 1 0 1 2 0 1 0 2 0'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ChaskiRunFailing
+        exp_alerts:
+          - exp_labels:
+              run: tick
+              severity: warning
+            exp_annotations:
+              summary: 'The scheduled run tick has failed 3 times in a row'
+              description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'
+      - eval_time: 4m
+        alertname: ChaskiRunFailing
+        exp_alerts:
+          - exp_labels:
+              run: tick
+              severity: warning
+            exp_annotations:
+              summary: 'The scheduled run tick has failed 4 times in a row'
+              description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'
+      - eval_time: 5m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ChaskiRunFailing
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ChaskiRunFailing
+        exp_alerts:
+          - exp_labels:
+              run: tick
+              severity: warning
+            exp_annotations:
+              summary: 'The scheduled run tick has failed 3 times in a row'
+              description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'
+      - eval_time: 9m
+        alertname: ChaskiRunFailing
+        exp_alerts: []

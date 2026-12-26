@@ -54,6 +54,9 @@ sd: [sd]
 # keep_open_labels: [post-merge-acceptance]
 # Seconds of tracker reads per tick for merges. Keep it well below the tick's own timeout.
 # merge_budget_s: 30
+# Forgejo with merge_inbox only: seconds until a run stops reading and leaves the
+# rest to the next one. Keep it below the timeout of the caller.
+# tick_budget_s: 75
 # Optional node_exporter textfile with the unresolved merges and the age of the oldest.
 # merge_metrics: /var/lib/node_exporter/textfile/chaski-merges.prom
 # Optional, off by default: route each PR by its signed st-code-change-v1
