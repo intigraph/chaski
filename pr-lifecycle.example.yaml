@@ -52,6 +52,8 @@ sd: [sd]
 # Item labels that mean work continues after the merge. The merge is recorded
 # as a comment and the item stays open. Empty by default.
 # keep_open_labels: [post-merge-acceptance]
+# Leave matching items untouched, including comments. Type ask is always protected.
+# no_touch_labels: []
 # Seconds of tracker reads per tick for merges. Keep it well below the tick's own timeout.
 # merge_budget_s: 30
 # Forgejo with merge_inbox only: seconds until a run stops reading and leaves the
