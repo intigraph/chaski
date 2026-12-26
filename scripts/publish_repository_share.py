@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 
-REPOSITORY = "scbrown/chaski"
+REPOSITORY = "intigraph/chaski"
 MEMBERS = {"export.nt", "export.ttl", "payload.nq", "manifest.json", "manifest.ttl", "shapes.ttl", "queries.ttl"}
 
 
@@ -92,6 +92,39 @@ def held():
     return True
 
 
+def _build_share(revision, source, stage):
+    binary = Path(os.environ["QUIPU_SHARE_ENGINE_BIN"]).resolve(strict=True)
+    tooling = Path(os.environ["QUIPU_SHARE_ENGINE_SOURCE"]).resolve(strict=True)
+    bobbin = Path(os.environ["QUIPU_SHARE_BOBBIN"]).resolve(strict=True)
+    engine_revision = os.environ["QUIPU_SHARE_ENGINE_REVISION"]
+    if (
+        not re.fullmatch("[0-9a-f]{40}", engine_revision)
+        or command(["git", "-C", tooling, "rev-parse", "HEAD"]).strip() != engine_revision
+        or command(["git", "-C", tooling, "status", "--porcelain"]).strip()
+        or digest(binary) != os.environ["QUIPU_SHARE_ENGINE_BIN_SHA256"]
+        or digest(binary.with_name("quipu-server")) != os.environ["QUIPU_SHARE_ENGINE_SERVER_SHA256"]
+        or digest(bobbin) != os.environ["QUIPU_SHARE_BOBBIN_SHA256"]
+    ):
+        raise ValueError("trusted engine/source/indexer pin mismatch")
+    spec = importlib.util.spec_from_file_location(
+        "bobbin_share_build", source / "scripts/build-repository-share.py"
+    )
+    builder = importlib.util.module_from_spec(spec)
+    _previous_bytecode = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(builder)
+    finally:
+        sys.dont_write_bytecode = _previous_bytecode
+    builder.build(revision, source, tooling, binary, bobbin, stage)
+    return {
+        "quipu_sha256": digest(binary),
+        "engine_source_revision": engine_revision,
+        "bobbin_sha256": digest(bobbin),
+        "quipu_server_sha256": digest(binary.with_name("quipu-server")),
+    }
+
+
 def publish(tag, revision, output):
     if held():
         raise ValueError("publication held before any lookup/build")
@@ -109,34 +142,11 @@ def publish(tag, revision, output):
     output = Path(output)
     if output.exists():
         raise ValueError("retained output exists; reconcile before retrying")
-    binary = Path(os.environ["QUIPU_SHARE_ENGINE_BIN"]).resolve(strict=True)
-    tooling = Path(os.environ["QUIPU_SHARE_ENGINE_SOURCE"]).resolve(strict=True)
-    bobbin = Path(os.environ["QUIPU_SHARE_BOBBIN"]).resolve(strict=True)
-    engine_revision = os.environ["QUIPU_SHARE_ENGINE_REVISION"]
-    if (
-        not re.fullmatch("[0-9a-f]{40}", engine_revision)
-        or command(["git", "-C", tooling, "rev-parse", "HEAD"]).strip() != engine_revision
-        or command(["git", "-C", tooling, "status", "--porcelain"]).strip()
-        or digest(binary) != os.environ["QUIPU_SHARE_ENGINE_BIN_SHA256"]
-        or digest(binary.with_name("quipu-server")) != os.environ["QUIPU_SHARE_ENGINE_SERVER_SHA256"]
-        or digest(bobbin) != os.environ["QUIPU_SHARE_BOBBIN_SHA256"]
-    ):
-        raise ValueError("trusted engine/source/indexer pin mismatch")
     output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix="prepare-", dir=output.parent) as temp:
         private = Path(temp)
         stage = private / "share"
-        spec = importlib.util.spec_from_file_location(
-            "bobbin_share_build", source / "scripts/build-repository-share.py"
-        )
-        builder = importlib.util.module_from_spec(spec)
-        _previous_bytecode = sys.dont_write_bytecode
-        try:
-            sys.dont_write_bytecode = True
-            spec.loader.exec_module(builder)
-        finally:
-            sys.dont_write_bytecode = _previous_bytecode
-        builder.build(revision, source, tooling, binary, bobbin, stage)
+        pins = _build_share(revision, source, stage)
         archive_name = "chaski-" + tag + "-repository.pendant.tar.gz"
         prepared = private / "assets"
         prepared.mkdir(mode=0o700)
@@ -149,10 +159,7 @@ def publish(tag, revision, output):
             "source_revision": revision,
             "release_tag": tag,
             "archive_sha256": digest(archive),
-            "quipu_sha256": digest(binary),
-            "engine_source_revision": engine_revision,
-            "bobbin_sha256": digest(bobbin),
-            "quipu_server_sha256": digest(binary.with_name("quipu-server")),
+            **pins,
             "destination": "outward",
         }
         (prepared / (archive_name + ".provenance.json")).write_text(json.dumps(proof, sort_keys=True, indent=2) + "\n")

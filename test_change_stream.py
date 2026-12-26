@@ -3,6 +3,7 @@ import json
 import queue
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -243,7 +244,7 @@ def test_a_stopped_stream_never_reports_its_last_lag(tmp_path, refused, known):
     reactor = Reactor(SimpleNamespace(), [], tmp_path / 'cursor.json', 60)
     feed = ChangeFeed(None, [], conn=sqlite3.connect(':memory:'))
     feed.lag, feed.cursor_tx = 0, 11
-    feed.note_head(11, 1.0)
+    feed.note_head(11, time.time())
     reactor.change_feed = feed
     reactor.change_stream = SimpleNamespace(errors=0, received=1, refused_tx=refused)
     text = reactor.metrics()

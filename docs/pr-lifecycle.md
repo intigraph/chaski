@@ -59,7 +59,7 @@ each once.
 | --- | --- |
 | `version`, `forge` | Integer `1` and string `github` |
 | `repo`, `pr`, `branch`, `head` | Observed repository, positive integer PR number, exact branch and full lowercase 40-hex head |
-| `owner_job`, `publisher_job` | Valid `eph-task-` job names for the branch owner and final publisher |
+| `owner_job`, `publisher_job` | Valid job names for the branch owner and final publisher: `<word>-<6 hex>` such as `raptor-3f9a1c`, or `eph-task-<token>` |
 | `items` | Ordered array of one to five distinct item IDs matching configured prefixes |
 | `verified`, `final` | Both JSON `true` |
 
@@ -72,8 +72,13 @@ Only a missing sidecar allows lookup of the legacy `<owner_job>.json`.
 The completed task must name one valid item. Its verified final `publication`,
 `publication_binding` and published `end_publication` must agree with the
 observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
-unbound even if the legacy record matches. The reader never enumerates jobs
-or searches the board to infer a binding.
+unbound even if the legacy record matches. An open PR needs the exact published
+head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs.
+
+The record can stand in this file or, with exactly the same fields, in the notes
+of an item on the board. For an open PR the reader uses only the file and never
+searches the board. For a merged one it makes an exact search when this host has
+no record of the job, see **Jobs of another host**.
 
 ### GitHub PRs without a visible work item
 
@@ -452,12 +457,64 @@ an empty terminal page. Overlapping pages are deduplicated by PR number or
 record ID. Issue comments are read once under the response size cap because
 the endpoint repeats the thread for page parameters. Conflicting verdict or
 status IDs skip that PR. A missing terminal page skips the affected repository
-for open lists or the affected PR for details. Other read failures abort the run.
+for open lists or the affected PR for details. Any other failed read of an open
+list aborts the run, and so does one of a detail unless the run can
+[resume](#time-limit-of-a-forgejo-run).
 
-The reader sorts the full open inventory by PR number and rotates through
-groups of at most `max_prs_per_repo` per repository every two minutes
-(UTC epoch time). Run on the two-minute schedule to visit every group.
+The reader sorts the full open inventory by PR number and reads at most
+`max_prs_per_repo` of them per repository and run. With a `merge_inbox` it
+saves the last PR it finished in the hidden file `.open-pulls` there, and the
+next run continues after that one and wraps around. Without a `merge_inbox` it
+rotates through groups every two minutes (UTC epoch time), so run it on the
+two-minute schedule to visit every group.
 A final PR read rejects closed, merged, changed-head or changed-draft PRs.
+
+### Time limit of a Forgejo run
+
+One PR takes about eight requests, one after the other, so a slow forge can
+make a run longer than its caller allows. A killed run prints nothing. A
+Forgejo source with a `merge_inbox` therefore ends its own reads:
+
+```yaml
+tick_budget_s: 75   # default. 10 to 600, below the timeout of the caller
+```
+
+- Merges get the first `merge_budget_s`, at most half of the run. The scan of
+  closed PRs gets half of that and tracker reads the rest.
+- Open PRs get five sixths of the time that is left, review policy included. The
+  rest is for the second read before each landing request. The run then prints the
+  records of the PRs it read completely. A half-read PR is dropped and is the
+  first one of the next run.
+- A landing request whose second read did not fit is not printed. Its PR does not
+  count as done, so the next run starts with it. Requests that were confirmed are
+  kept.
+- Each run starts with another repository, so a large one cannot starve the rest.
+- The place is saved after the records are printed. If that fails, the next run
+  offers the same PRs again under the same event IDs.
+- A tracker write can start only in the first half and ends with the run. The
+  pending receipt then settles its outcome as usual.
+
+A PR that cannot be read does not stop the others. The run names it, goes on
+and tries it again in the next round. After three such PRs the run stops
+reading and prints what it has.
+
+Each PR without a final answer has a `WAIT` record in the output, with the key
+`forgejo:owner/repo#number:read` and one of these as `evidence`:
+
+| Evidence | Meaning |
+| --- | --- |
+| `landing-postponed` | no time for the second read, first in the next run |
+| `landing-unreadable` | the second read failed, tried again in the next round |
+| `pull-unreadable` | the PR could not be read, tried again in the next round |
+
+A run exits with an error and prints nothing when it could not read a single PR,
+when it could not confirm any landing request and finished no other PR, or when
+an open list could not be read. The next run then starts after the PR that
+failed. An unreadable open list fails every run until that repository can be read
+or is removed from `repos`. Use `chaski-run-streak` below to get an alert when
+runs keep failing.
+
+GitHub sources have no such budget, because their reader cannot resume.
 
 Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
 Instead, a head whose every reported status context is terminal success (none
@@ -783,6 +840,87 @@ against the hourly tick cap. Raise `max_prs_per_repo` in the forge configs
 for a backlog run so the census covers every open PR; a truncated list is
 reported on stderr.
 
+### Preview hold endings
+
+Set these keys in the backstop settings and run `--backlog`. Leave
+`hold_end` at its default `off` to retain the original seven columns.
+List mode refuses `--execute`. It sends no notices, changes no labels and
+writes no ledger entries. It leaves the scheduled tick unchanged.
+
+```yaml
+hold_end: list
+hold_start: "2026-01-01T00:00:00Z"
+hold_gates: [hold-gate, hold-dequeue]
+freeze: []
+private_repos: []
+```
+
+Use the actual rollout instant for `hold_start`. An undated rollout treats
+all uncommented holds as legacy. The freeze and private repository lists use `owner/name` for GitHub
+and `forgejo:owner/name` for Forgejo. Only PRs carrying the `hold` label
+exclude checks named in `hold_gates` (defaults shown above). Names match
+exactly. For a Forgejo context like `workflow / hold-gate (pull_request)`,
+the reader compares the job name `hold-gate`. With multiple ` / ` separators,
+only the complete context (including the event suffix) can match. If the
+context ends in a configured gate name before the event suffix, the reader
+reports `hold check name ambiguous` unless the complete context is configured.
+
+After applying the `hold` label, a trusted author can put this on the
+**first line** of a PR comment.
+
+```text
+hold-v1 {"owner":"lead","kind":"order","reason":"Land the prerequisite first.","until":{"pr":"example/widget#12"}}
+```
+
+Each field must occur exactly once. Use one line of JSON.
+
+* `owner` is a role, one of `author`, `lead` or `administrator`.
+* `kind` is `order`, `window`, `review`, `workflow`, `security`, `permissions`,
+  `credentials` or `decision`. Deployment stops are separate.
+* `reason` is one sentence of at most 200 characters. Keep tracker IDs,
+  hosts and personal names out of it. The reader checks configured names
+  and prefixes and never copies the sentence into the report.
+* `until` has one key. Use `{"time":"2026-01-02T10:00Z"}` within 24 hours
+  of posting, `{"pr":"example/widget#12"}` for a merge on the same forge,
+  or `{"item":"ID"}` for closure in the configured tracker, only in a
+  repository listed in `private_repos`. PR and item waits expire after
+  24 hours even if still open. Renew with a fresh comment and reason.
+  Only `decision` can use `{"decision":true}`.
+
+The newest trusted marker at or after the latest label application
+wins, including the same second. A malformed newest marker, a tie between
+newest comments, incomplete history or an
+exhausted read budget gives `unknown`. The reader reuses lifecycle
+comments and checks the label history only for held PRs. Supplemental
+reads share the lifecycle `merge_budget_s` time allowance across rows,
+bounded by any earlier read or tick deadline. Each call has at most 20
+seconds. A full 100-event GitHub page or an incomplete Forgejo timeline
+cannot establish the latest label change.
+
+The extra TSV columns are `hold_owner`, `hold_kind`, `hold_until`,
+`hold_state`, `would` and `would_reason`. A dash means inapplicable.
+States are `running`, `overdue`, `no-comment` and `unknown`. Review
+`notify` and `no-comment` rows immediately. Only an uncommented hold set
+strictly after rollout gets a 12-hour deadline. Older ones stay listed.
+
+* `lift` requires an elapsed deadline, approval on the exact head, green
+  required checks excluding the configured hold gates, and a mergeable, current PR.
+  A draft qualifies for `lift` or `repair` only with a valid trusted
+  `hold-v1` comment for the current hold. A draft lift includes “also mark ready”
+  in the reason. Drafts without that evidence get `notify`.
+* `repair` covers conflicts and red required checks even during a hold.
+  Supply `--jobs` for a fresh snapshot of running and queued work. Missing
+  job evidence prevents a repair. Supply `--ledger` to count previous
+  fixes and rebases against the three per repository per UTC day. Without
+  a ledger the cap applies to the preview alone. Online previews reread
+  each repair candidate once before counting it, even without a hold.
+  A conflict that has cleared consumes no repair slot.
+* Security, permissions, credentials, decisions, frozen repositories,
+  operator holds and other hold labels require attention. Workflow holds
+  and workflow changes need exact-head approval. Unreadable evidence
+  cannot authorize a lift or repair. `nothing` includes ordinary running
+  holds, occupied jobs and exhausted repair slots.
+
 ## Close tracked work on merge
 
 ### Deployment admission contract
@@ -799,6 +937,7 @@ quipu_url: https://tracker.example
 graph: https://tracker.example/project/demo
 sd: [sd]
 merge_inbox: /var/lib/chaski/merges/github/demo
+merge_metrics: /var/lib/node_exporter/textfile/chaski-merges-github.prom
 item_prefixes: [demo]
 trusted_logins: [maintainer]
 hold_labels: [hold]
@@ -827,11 +966,13 @@ Admit the existing tracker command with the configured endpoint and graph,
 using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
 reads are `show ITEM`, `list --id ITEM --deferred --limit 1` for the reverse
 edge count, and `search ITEM --full --deferred --limit 100` for implicit
-dotted descendants. Remote search requires a ready substring index. Each
+dotted descendants. With `publication_dir` set, also admit
+`list --all --notes-contains KEY --limit 20`, see **Jobs of another host**. Remote search requires a ready substring index. Each
 linked item uses at most two exact reads and one indexed search. Across
 five items this uses ten of the 25 allowed exact reads and all five searches.
+An uncertain earlier write needs one `show ITEM --all-comments` instead.
 A timeout, unavailable index, partial or paged response, or 100 search hits
-even with `has_more=false` leaves the delivery unresolved. The exact list
+even with `has_more=false` leaves that item unresolved until a later tick. The exact list
 must return one matching row. Writes are `close ITEM --reason TEXT`
 and `comments add ITEM TEXT`. Require a successful result for that graph
 with no stderr diagnostics. The sole exception is one successful read-stream
@@ -848,12 +989,29 @@ two-minute overlap bounded by that starting point. The actual merge time
 must be after enrollment and no later than tick start. Each scan requests
 at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
 repository. Allow for these calls in the tick timeout and API budget.
-A failed, inconsistent or incomplete scan keeps its previous cursor and
-logs `unresolved merge scan`. Existing deliveries and open PRs still run.
-Investigate repeated warnings, especially gaps exceeding the page or
-detail bounds. Resolve the read error or raise the detail budget (up to
-100) where applicable. A gap beyond the page bound needs manual review.
-Deleting a cursor would discard coverage of the gap.
+A scan that reaches the detail bound or the time limit of the run delivers the
+merges it verified, lists their numbers in the cursor file and logs `merge scan
+... continues in the next run`. The next tick reads only the others. The
+starting point moves once the whole gap is covered.
+The same happens when the list changed while it was read or exceeds the page
+bound. A gap beyond the page bound needs manual review.
+If the list itself cannot be read, the scan keeps its previous cursor, delivers
+nothing and logs `unresolved merge scan`. Existing deliveries and open PRs still
+run. Deleting a cursor would discard coverage of the gap.
+
+One bad PR never stops the scan. When its detail cannot be read or verified, the
+tick logs `unresolved merge OWNER/REPO#NUMBER` with the reason, keeps the number
+under `unresolved` and the time under `first_seen` in the cursor file and goes
+on. Every tick tries up to three of them again per repository until they verify.
+
+A forge writes the merge time and the update time one after the other, so a merge
+up to 60 seconds later than the last update is normal. A larger difference
+is unresolved. Any later change of that PR, such as a comment, gives it a new
+update time, and the next tick delivers the merge. A PR whose update time is
+so old that the scan ends before its page is not seen at all.
+
+Unresolved merges and unfinished scans count in the metrics below, a scan with
+the age of its cursor.
 
 The tick verifies closed and merged detail, head and merge commits, trusted
 author and matching head and base repositories. It skips drafts, held PRs,
@@ -863,34 +1021,187 @@ five items or a linked delivery at the 20,000-character body cutoff are logged
 and retained before any tracker access. A title alone
 cannot close an item. When no explicit reference exists, the same optional
 private lookup can supply up to five merge targets under the same closure rules.
+
+For a merge, the published head in the record must be the merged head or an
+ancestor of it, so a commit pushed after the job ended does not lose the item.
+When the two differ, the tick reads
+`repos/OWNER/REPO/compare/PUBLISHED...MERGED` once per pass, within
+`merge_budget_s`. Only `ahead` or `identical` with the published head as merge
+base is a match. Admit that read on the same origin.
+
+#### Jobs of another host
+
+The record file of a job stays on the host that ran it. So a controller can also
+keep the record on the board, in the `notes` of a closed item that it writes under
+the name of the publisher job. The notes hold two lines and nothing else:
+
+```text
+binding-v1 github:OWNER/REPO#NUMBER;
+{"version":1,"forge":"github","repo":"OWNER/REPO","pr":NUMBER,"branch":"wt/<owner_job>","head":"<40 hex>","owner_job":"<owner_job>","publisher_job":"<publisher_job>","items":["demo-12"],"verified":true,"final":true}
+```
+
+Line 1 is the search key. Its semicolon keeps `#24` from finding `#245`. Line 2 is
+the record of **Private publication records** as one line of JSON, with the same
+fields and the same check.
+
+The tick reads the board only when both `<job>.binding-v1.json` and `<job>.json`
+are missing here. Any record on this host, also one that does not match, is used
+instead. The search is `sd list --all --notes-contains KEY --limit 20` with the
+configured `sd` reader, within `merge_budget_s`. Only items whose first line is
+exactly the key count, and a full page is no answer. Each matching item must
+have status `closed`. An open, unknown or missing status leaves the merge unresolved. The author (`created_by`) of
+each must be the `publisher_job` of its record.
+
+A repair job publishes a newer head of the same branch, so there can be several
+records. They must name the same items. Then only the newest one counts, by the
+`created_at` of its item, and the merged head must fit it by the rule above. An
+older record is never used, also when it would fit. One bad record among them
+leaves the merge unresolved.
+
+A merge without a match is searched at most four times, in its first pass
+and then after pauses of 1, 6 and 24 hours. In between and afterwards each pass
+logs the last reason, with the time of the next search or `no more board searches`.
+The delivery keeps only the failed search count, last search time and reason
+under `record_search`. These survive a restart. A new delivery or invalid state
+starts the search schedule over.
+
+A match uses none of the four failed searches. If a read or write leaves closure
+unfinished, the next pass searches again, then once an hour while matches continue.
+Only a fresh match in the current pass can supply items for closure, so a newer
+publication always counts. The usual checks still decide whether each item closes.
+
+A merge from a job branch (`wt/<job>`) that names no item in its branch or body
+and has no match is never dropped. It stays in the inbox as an unresolved merge,
+counts in the metrics below, and every pass looks for a record on this host again.
+No item is written. The log line gives the reason:
+
+| Reason | What settles it |
+| --- | --- |
+| `the publication record is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the job has no publication record here or on the board` | a record on this host, or one on the board by the next search |
+| `the board cannot be read: ...` | the next readable search |
+| `a record on the board is unreadable`, `... was not written by its publisher`, `the records on the board name different items`, `the newest records on the board name different heads` | a person |
+| `the publication folder does not exist` | a correct `publication_dir`. No record can be read until then |
+| `the branch does not name a job` | a person. The branch starts with `wt/eph-task-`, but the rest is not a valid job name |
+| `cannot compare the merged head with the published head ...` | the next readable comparison |
+| `the merged head does not contain the published head ...` | the branch was rewritten: a record of the new head, or a person |
+| `only the title names an item` | a person |
+| `the branch and body name no item, and there are no publication records` | a person. This includes every such merge on Forgejo, which has no record lookup |
+
+To settle one by hand, finish the item in the tracker and then remove the
+`*-<number>.json` delivery of that pull request from the inbox, and its
+`webhook-*.json` if the webhook command is in use. Merges from other branches
+without an item are ignored, as are held ones. A job branch is `wt/eph-task-...` or
+`wt/<word>-<6 hex>` with one of the known job words. Any other `wt/` branch without
+an item is ignored without a log line.
+
 The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base
 repository names and a complete labels array.
 
-Held or blocked items and parents with active children stay open. Epics
-stay unresolved because the bounded reads cannot prove eligibility. An acceptance or after line, or explicit
-post-merge proof, gets a comment. The close reason or comment records the
-PR, head and merge commit.
+Epics, held, deferred or blocked items and parents with active children stay
+open. So do items with an acceptance or after line or explicit post-merge
+proof. Each of these gets one comment per merge that says why, for example
+`Left open because child demo-ab.1 is open`. The close reason or comment
+records the PR, head and merge commit. An item that is already closed gets
+no write.
 
-All linked items must finish their eligibility checks before the first
-write. An incomplete read leaves the whole delivery unresolved. Writes
-have separate receipts, so a later write failure preserves completed
-siblings and leaves the uncertain write pending for reconciliation.
+An open `blocks` dependency holds the item that waits, and an open
+`parent-child` dependency holds the parent. `related`, `discovered-from` and
+`in-haul`, the membership of a haul, hold nothing. An item with any other
+dependency type stays unresolved, and each pass logs the item once with
+`unknown dependency type` and the names.
+
+Set `keep_open_labels` to the item labels that mean work continues after the
+merge, for example `[post-merge-acceptance]`. The list is empty by default and
+names match exactly. An item with such a label gets the comment `Left open
+because it has the label post-merge-acceptance`, keeps its status and owner,
+and counts as resolved. These are labels on the tracker item. `hold_labels`
+also covers labels on the pull request. The labels are read again on every
+pass until the merge is resolved. If they cannot be read in full, the item
+stays unresolved and nothing is closed.
+
+Each linked item is handled for itself. An ID the tracker reports as absent
+is logged as `skipped merge reference` and does not stop the others. Only a
+complete `NOT_FOUND` result for that exact item and graph proves absence. A
+timeout, refusal or unreadable result is unknown and is read again.
 
 Successful processing removes the delivery. Keep the receipts directory
 across restarts to suppress redelivery even if an item is reopened.
-An unresolved delivery stays in the inbox and logs to stderr while other
-items continue. A `.read` receipt reserves the merge budget before the first
-read, across duplicate deliveries, changed references and restarts. Keep it
-even after a timeout. Forgejo can resume a legacy reservation once when the
-ordered targets and merge evidence match exactly. It skips verified completed
-receipts and creates an exclusive `.started` receipt before any tracker lookup.
-Keep this receipt alongside `.read`. If processing stops after that claim,
-reconcile unresolved reads manually. A pending receipt
-means the write outcome needs review.
-Check the item's history against the receipt before marking it complete
-by removing the pending suffix. A pending receipt alone never authorizes replay.
+
+Reads reserve nothing. An unresolved delivery stays in the inbox and every
+tick tries its unfinished items again. New merges go first. The backlog then
+resumes after the last delivery attempted, whose name is in `.last-delivery`.
+One tick spends at most `merge_budget_s` (default 30) on tracker reads, so a
+slow tracker cannot keep it from the open PRs. Keep the budget well below the
+timeout of the whole tick. Writes keep the full `timeout_s`, except that a
+Forgejo run with a `tick_budget_s` ends them with the run. `.read` and
+`.started` files from earlier versions have no effect.
+
+An exclusive `.pending` receipt is made only around a write and becomes the
+finished receipt after a verified result. When a tick finds one, the outcome
+of that write is uncertain, so it reads the item. A closed item, or a comment
+starting with this merge's evidence, proves the write and finishes the
+receipt. Otherwise the item stays unresolved, because a crash before the write
+looks the same as a lost write. The write is never sent again. Check the
+item's history, close or comment by hand as needed, and the next tick
+finishes the receipt once the item is closed or has that comment.
+
+Log lines name the repository, PR number, item and reason:
+
+```text
+pr-lifecycle: unresolved merge example/project#12 demo-ab: TrackerReadError: tracker show failed, ...
+pr-lifecycle: skipped merge reference example/project#12 demo-exec: not in the tracker
+pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record here or on the board (next board search after 2026-01-01T10:00Z)
+```
+
+Set the optional `merge_metrics` to an absolute `.prom` path in the
+node_exporter textfile directory, a different file per config. The service
+needs write access to that directory. Each tick replaces the file, with
+`forge` and `graph` labels:
+
+| Metric | Value |
+| --- | --- |
+| `chaski_merge_unresolved` | merged PRs that still need a pass, and scans that are not finished |
+| `chaski_merge_unresolved_new` | those merged over an hour ago and first seen in the last 24 hours, and scans over an hour behind |
+| `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged or the cursor moved, 0 when there are none |
+| `chaski_merge_last_pass_timestamp_seconds` | end of the last completed pass |
+
+`monitoring/chaski-alerts.yml` alerts when `chaski_merge_unresolved_new` is not 0
+and when passes stop, since the file keeps its last values then. The total and
+the oldest age are for display. So an old merge that waits for a person does not
+keep the alert on and hide a new one. A scan that is behind counts as new for as
+long as it lasts, because it hides merges that nobody has seen.
+
+The scan writes the time it first saw a merge into the delivery as `first_seen`,
+and later passes keep it. A delivery without that field, from the webhook or an
+earlier version, uses the time its file was written. Install the program before
+this alert rule, because an earlier version does not write the new metric.
+
+### Alert when runs keep failing
+
+`chaski-run-streak` runs any scheduled command and counts its failed runs in a
+row. Put it around the whole tick, inside the lock that keeps ticks apart:
+
+```sh
+flock --nonblock --no-fork /var/lib/chaski/merges/forgejo/demo \
+  chaski-run-streak --metrics /var/lib/node_exporter/textfile/chaski-run-forgejo.prom \
+  --name forgejo-pr-lifecycle -- TICK_COMMAND
+```
+
+The command keeps its output and exit code. Any exit code but 0 is a failure,
+and so is a command that cannot start. A run that was killed together with the
+counter is counted when the next one starts. Use one file per name.
+
+| Metric | Value |
+| --- | --- |
+| `chaski_run_consecutive_failures{run}` | failed runs since the last success, 0 after a success |
+| `chaski_run_in_progress{run}` | 1 while the command runs |
+
+`ChaskiRunFailing` in `monitoring/chaski-alerts.yml` fires at three failures in
+a row and clears after the next success. A timer that no longer starts keeps the
+last value, so watch the timer itself separately.
 
 ### Provision the optional merge webhook command
 
@@ -941,7 +1252,7 @@ python -I -m merge_webhook --forge forgejo --config /etc/chaski/forgejo.yaml --s
 ```
 
 Require `pull_request`, a closed merged PR matching the tick's targeting
-policy and a signed `pull_request.merged_at` within five minutes past or
+policy (an item in the branch or body, or a job branch) and a signed `pull_request.merged_at` within five minutes past or
 30 seconds future. Keep clocks synchronized. No backfill. Confirm actual
 header and payload shapes before activation. Never substitute compatibility
 headers or relax signature verification. Suppress request, header, body,

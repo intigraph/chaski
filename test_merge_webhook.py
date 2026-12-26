@@ -79,12 +79,13 @@ def test_delivery_tick(route, monkeypatch):
 
     scans = []
 
-    def scan(cfg, repo, since, until):
+    def scan(cfg, repo, since, until, known):
         scans.append(repo)
-        yield r.event
+        yield r.pr
 
     monkeypatch.setattr(pl.subprocess, "run", fake_sd)
-    monkeypatch.setattr(pl, "_recent_merges", scan)
+    monkeypatch.setattr(pl, "_merged_rows", scan)
+    monkeypatch.setattr(pl, "_merge_event", lambda cfg, repo, number, row: r.event)
     monkeypatch.setattr(pl, "list_open", lambda cfg: [])
     monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
     assert r.send() == 0
@@ -158,7 +159,7 @@ def test_ineligible_merge_is_rejected(route, change):
 
 def test_wrong_route_stops_before_observation(route, monkeypatch):
     (route.inbox / ".merge-route").write_text(f"{route.forge}\nwrong\n")
-    monkeypatch.setattr(pl, "_recent_merges", pytest.fail)
+    monkeypatch.setattr(pl, "_merged_rows", pytest.fail)
     assert pl.main(["--config", str(route.config)]) == 1
     assert list(route.inbox.iterdir()) == [route.inbox / ".merge-route"]
 
@@ -210,3 +211,12 @@ def test_lost_binding_preserves_queued_event(route):
     with pytest.raises(FileNotFoundError):
         pl.drain_merges(pl.load_config(route.config))
     assert len(list(route.inbox.glob("*.json"))) == 1
+
+
+def test_job_branch_without_an_item_is_admitted_without_forge_access(route, monkeypatch):
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: pytest.fail("unexpected forge access"))
+    route.pr["head"]["ref"] = "fix/no-item"
+    assert route.send() == 1
+    route.pr["head"]["ref"] = "wt/eph-task-test-12"
+    assert route.send() == 0
+    assert len(list(route.inbox.glob("webhook-*.json"))) == 1

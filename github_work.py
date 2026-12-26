@@ -61,6 +61,10 @@ CREATE TABLE IF NOT EXISTS requests (
   subject TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL, work_item TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL, detail TEXT,
   claimed_until REAL);
+CREATE TABLE IF NOT EXISTS repo_names (
+  origin TEXT NOT NULL, repo TEXT NOT NULL, full_name TEXT NOT NULL, expires REAL NOT NULL,
+  PRIMARY KEY(origin, repo));
+CREATE TABLE IF NOT EXISTS unlabeled_items (work_item TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS lane (
   request_id TEXT PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL,
   acquired_at REAL NOT NULL, lease_until REAL NOT NULL, released_at REAL, outcome TEXT);
@@ -503,18 +507,53 @@ def dedupe_label(rid: str) -> str:
     return f"chaski-req:{rid[:16]}"
 
 
+# Seeds rejects all-dot names and requires an alphanumeric initial for owners.
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?![.]+$)[A-Za-z0-9._-]+")
+
+
+def canonical_repo(repo: str, forgejo_url: str | None, ledger: Ledger, now: float) -> str | None:
+    """Cache forge-confirmed names across the receiver's one-event processes."""
+    origin = forgejo_url or "https://github.com"
+    if any(part in (".", "..") for part in repo.split("/")):
+        return None
+    try:
+        cached = ledger.conn.execute(
+            "SELECT full_name FROM repo_names WHERE origin=? AND repo=? AND expires>?",
+            (origin, repo, now)).fetchone()
+        if cached:
+            return cached[0] if REPO_NAME.fullmatch(cached[0]) else None
+        if forgejo_url:
+            reader = pl.Config(repos=(repo,), forge="forgejo", forgejo_url=origin, timeout_s=5)
+            data = pl._forgejo_get(reader, f"repos/{repo}")
+        else:
+            response = _run(["gh", "api", "--hostname", "github.com", f"repos/{repo}"], timeout=5)
+            if response.returncode:
+                return None
+            data = json.loads(response.stdout)
+        name = data.get("full_name") if isinstance(data, dict) else None
+        if not isinstance(name, str) or not REPO_NAME.fullmatch(name):
+            return None
+        ledger.conn.execute("INSERT OR REPLACE INTO repo_names VALUES (?,?,?,?)", (origin, repo, name, now + 300))
+        return name
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, sqlite3.Error):
+        return None
+
+
 class SeedsItems:
     """Work items as seeds, found again by a per-request label on replay."""
 
     def __init__(self, conf: dict, administrator: str):
         self.prefix = list(conf.get("argv_prefix") or ["sd"])
-        self.labels = list(conf.get("labels") or ["chaski-github"])
+        # Seeds splits -l on commas. Static defaults may name an old owner.
+        defaults = conf.get("labels") or ["chaski-github"]
+        self.labels = [label for label in map(str.strip, ",".join(defaults).split(","))
+                       if label and not label.startswith("repo:")]
         self.priority = str(conf.get("priority", 1))
         self.parent = conf.get("parent")
         self.env = dict(conf.get("env") or {})
         self.administrator = administrator
 
-    def find(self, req: dict) -> str | None:
+    def _lookup(self, req: dict) -> dict | None:
         p = _run([*self.prefix, "list", "-l", dedupe_label(req["request_id"]), "--all", "--json", "--limit", "0"],
                  self.env)
         if p.returncode:
@@ -527,10 +566,32 @@ class SeedsItems:
                 raise ValueError("invalid issue id")
         except (ValueError, KeyError, TypeError) as exc:
             raise Refused("sd list returned an incomplete or invalid page") from exc
-        return issues[0]["id"] if issues else None
+        return issues[0] if issues else None
 
-    def create(self, req: dict) -> str:
-        labels = [*self.labels, dedupe_label(req["request_id"]), f"job:{req['kind']}"]
+    def find(self, req: dict) -> str | None:
+        row = self._lookup(req)
+        return row["id"] if row else None
+
+    def file(self, req, cfg, ledger, now):
+        row = self._lookup(req)
+        if row:
+            wid = row["id"]
+            labels = row.get("labels")
+        else:
+            ledger.upsert(req, "filing", now)
+            labels = [*self.labels, dedupe_label(req["request_id"]), f"job:{req['kind']}"]
+            repo = req["repo"]
+            provider = provider_for(req.get("forge", "github"))
+            origin = cfg.repos[repo].forgejo_url if provider.requires_origin else None
+            name = canonical_repo(repo, origin, ledger, now)
+            if name:
+                labels.append(f"repo:{name}")
+            wid = self._create(req, labels)
+        if isinstance(labels, list) and not any(label.startswith("repo:") for label in labels):
+            ledger.conn.execute("INSERT OR IGNORE INTO unlabeled_items VALUES (?)", (wid,))
+        return wid
+
+    def _create(self, req: dict, labels: list[str]) -> str:
         url = req["facts"].get("url")
         argv = [*self.prefix, "create", "--title", item_title(req), "-d", item_body(req), "-l", ",".join(labels),
                 "-p", self.priority, "-a", req.get("assignee", self.administrator), "--silent"]
@@ -549,6 +610,13 @@ class JsonlItems:
 
     def __init__(self, conf: dict, administrator: str):
         self.path = Path(conf["path"]).expanduser()
+
+    def file(self, req, cfg, ledger, now):
+        existing = self.find(req)
+        if existing:
+            return existing
+        ledger.upsert(req, "filing", now)
+        return self.create(req)
 
     def _lines(self):
         if not self.path.exists():
@@ -757,10 +825,7 @@ def _deliver_claimed(req, row, cfg, ledger, items, spawner, now) -> tuple[int, s
                 # later busy snapshot cannot reroute the same request.
                 recipient = ledger.recipient(rid, recipient)
             req = {**req, "assignee": recipient}
-        work_item = (row or {}).get("work_item") or items.find(req)
-        if not work_item:
-            ledger.upsert(req, "filing", now)
-            work_item = items.create(req)
+        work_item = (row or {}).get("work_item") or items.file(req, cfg, ledger, now)
         ledger.upsert(req, "filed", now, work_item=work_item)
         if req["route"] in ("administrator", "crew"):
             assignee = req.get("assignee", cfg.administrator)

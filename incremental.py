@@ -859,6 +859,12 @@ def init_stream_inbox(conn, cursor, identity=None):
         raise
 
 
+# One head read per interval, failures included. An observation that outlives
+# several intervals no longer says how far behind this consumer is.
+HEAD_SAMPLE_S = 60.0
+HEAD_FRESH_S = 300.0
+
+
 class ChangeFeed:
     def __init__(self, quipu, runners, *, conn=None):
         self.quipu, self.runners = quipu, runners
@@ -868,10 +874,13 @@ class ChangeFeed:
         self.ready = False
         self.cursor_tx = -1  # UNKNOWN until a durable page commit is observed
         # The newest Quipu watermark this consumer has OBSERVED (a page, the
-        # reconcile pin or a paused head sample); -1 = never observed. Kept apart
+        # reconcile pin or a head sample); -1 = never observed. Kept apart
         # from `lag`, which drives reconcile entry and is unchanged.
         self.head_tx = -1
         self.head_observed_at = None
+        self.head_attempted_at = None   # last head read, answered or not
+        self.head_due = 0.0             # when sample_head next has work
+        self.head_unknown = 0
         self.poll_events_received = 0
         self.dirty = set()
         self.request_budget = None   # each polled page costs one request
@@ -891,10 +900,52 @@ class ChangeFeed:
         if type(tx) is int and tx >= 0 and tx >= self.head_tx:
             self.head_tx, self.head_observed_at = tx, at
 
-    def lag_report(self):
+    def sample_head(self, now, *, head=None, budget=None):
+        """Read the committed head when nothing observed it for HEAD_SAMPLE_S.
+
+        A stream that delivers no page observes no watermark, so without this a
+        stuck consumer looks the same as an idle one. Owner thread only; it never
+        moves the cursor. Each read is one FEED request from the shared budget.
+        True: observed. False: not due or not admitted. None: UNKNOWN; the last
+        observation is kept and ages out of lag_report.
+        """
+        recent = [at for at in (self.head_attempted_at, self.head_observed_at)
+                  if at is not None and at - HEAD_SAMPLE_S < now < at + HEAD_SAMPLE_S]
+        if recent:
+            self.head_due = max(recent) + HEAD_SAMPLE_S
+            return False
+        budget = self.request_budget if budget is None else budget
+        if budget is not None:
+            from reconcile import FEED
+            if not budget.try_reserve(FEED, 1, now):
+                self.head_due = max(now + 1, budget.due(1, now, FEED))
+                return False
+        self.head_attempted_at, self.head_due = now, now + HEAD_SAMPLE_S
+        try:
+            tx = head() if head is not None else observe_change_head(self.quipu, self._bound_source())
+            if tx < max(self.head_tx, self.cursor_tx):
+                raise ProtocolError("change head is behind an observed transaction")
+        except Exception as exc:  # noqa: BLE001
+            self.head_unknown += 1
+            LOG.warning("change head UNKNOWN (cursor retained): %s", exc)
+            return None
+        self.note_head(tx, now)
+        return True
+
+    def _bound_source(self):
+        """The source this inbox is bound to, or None for an unbound polling inbox."""
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'"
+                                 " AND name='change_source'").fetchone():
+            return None
+        return dict(zip(("store_id", "log_epoch"), require_stream_source(self.conn)))
+
+    def lag_report(self, now=None, fresh_s=HEAD_FRESH_S):
         """Transactions between the durable cursor and the newest observed
-        watermark, or None (UNKNOWN) when either is unknown. Never -1."""
+        watermark, or None (UNKNOWN) when either is unknown. Never -1.
+        With `now`, an observation older than `fresh_s` is UNKNOWN too."""
         if self.head_tx < 0 or self.cursor_tx < 0:
+            return None
+        if now is not None and (self.head_observed_at is None or abs(now - self.head_observed_at) > fresh_s):
             return None
         return max(0, self.head_tx - self.cursor_tx)
 

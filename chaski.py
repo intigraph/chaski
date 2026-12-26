@@ -309,8 +309,8 @@ class Reactor:
                     self.evaluate(rule, now)
                     self.due_evaluations += 1
                     self.deadlines.set((kind, label), now + max(1, rule.interval_s))
-                elif kind == 'definitions':
-                    continue
+                elif kind in ('definitions', 'head'):
+                    continue  # the wake itself is enough; tick checks both below
                 elif kind == 'runner':
                     runners_due.add(label)
                 elif kind == 'reconcile':
@@ -333,8 +333,6 @@ class Reactor:
                 runners_due.update(self.reconciler.take_dirty())
                 self.deadlines.set(('reconcile', ''), self.reconciler.next_wakeup(now))
             paused = self.reconciler.paused
-            if paused:
-                self.reconciler.sample_head(now)
             if paused and self.change_stream is not None:
                 # No open server stream while discovering against a pinned watermark.
                 self.change_stream.close()
@@ -353,6 +351,7 @@ class Reactor:
             if self.request_budget is not None:
                 self.change_stream.grant(self.request_budget, now)
             self.change_stream.pump(self.change_feed)
+        self._sample_head(now, paused)
         if self.change_feed is not None:
             runners_due.update(self.change_feed.take_dirty() & self._runner_by_label.keys())
             if self.definitions is not None and self.change_feed.definition_changed:
@@ -377,6 +376,21 @@ class Reactor:
             else:
                 # Bootstrap failed; poll transport owns retry, not a fast runner tick.
                 self.deadlines.set(('runner', label), now + self.event_poll_s)
+
+    def _sample_head(self, now, paused):
+        """Keep the change lag measurable when no page arrives to carry a watermark.
+
+        The deadline matters as much as the read: an idle stream has no other
+        reason to wake this thread. Runs after the pump and the reconnect grant,
+        so a page just applied counts and a sample never takes a reconnect's token.
+        A stream stopped at a refused record stays UNKNOWN and is not sampled.
+        """
+        streaming = self.change_stream is not None and getattr(self.change_stream, "refused_tx", None) is None
+        if not (paused or streaming) or getattr(self.change_feed, "sample_head", None) is None:
+            self.deadlines.cancel(('head', ''))
+            return
+        (self.reconciler if paused else self.change_feed).sample_head(now)
+        self.deadlines.set(('head', ''), self.change_feed.head_due)
 
     def _resume_after_jump(self):
         """Restart the transport at the new durable cursor (the pinned watermark)."""
@@ -420,24 +434,35 @@ class Reactor:
                 lines.append(f'chaski_transitions_total{{rule="{_esc(r.label)}"}} {self.states[r.label].transitions}')
             # A stopped stream observes no new head: its last lag is not a measurement.
             refused_tx = getattr(self.change_stream, "refused_tx", None)
-            feed_lag = max(self.event_lag, self.change_feed.lag if self.change_feed and refused_tx is None else -1)
+            change_lag = None
+            if self.change_feed is not None and refused_tx is None:
+                from incremental import HEAD_FRESH_S
+                # Polling observes the head only as often as it polls.
+                fresh_s = HEAD_FRESH_S if self.change_stream else max(HEAD_FRESH_S, 3 * self.event_poll_s)
+                change_lag = self.change_feed.lag_report(time.time(), fresh_s)
+            feed_lag = max(self.event_lag, -1 if change_lag is None else change_lag)
+            if self.change_feed is not None and change_lag is None and feed_lag == 0:
+                feed_lag = -1  # caught up on events says nothing about the unknown change feed
             feed_errors = (self.event_errors + (self.change_feed.errors if self.change_feed else 0)
                            + (self.change_stream.errors if self.change_stream else 0))
-            lines += ["# HELP chaski_events_lag Events behind the feed head at the last poll; -1 = not yet known.",
+            lines += ["# HELP chaski_events_lag Events or change transactions behind the feed head, "
+                      "whichever is larger; -1 = not known.",
                       "# TYPE chaski_events_lag gauge", f"chaski_events_lag {feed_lag}",
                       "# TYPE chaski_event_poll_errors_total counter",
                       f"chaski_event_poll_errors_total {feed_errors}"]
             if self.change_feed is not None:
-                lag = self.change_feed.lag_report() if refused_tx is None else None
                 seen = self.change_feed.head_observed_at
                 lines += ["# HELP chaski_changes_lag_transactions Newest observed Quipu watermark "
                           "minus the durable cursor; absent while UNKNOWN (see chaski_changes_lag_known).",
                           "# TYPE chaski_changes_lag_transactions gauge"]
-                if lag is not None:
-                    lines.append(f"chaski_changes_lag_transactions {lag}")
-                lines += ["# HELP chaski_changes_lag_known 1 when the lag is measured, 0 when UNKNOWN.",
+                if change_lag is not None:
+                    lines.append(f"chaski_changes_lag_transactions {change_lag}")
+                lines += ["# HELP chaski_changes_lag_known 1 when the lag is measured, 0 when UNKNOWN or too old.",
                           "# TYPE chaski_changes_lag_known gauge",
-                          f"chaski_changes_lag_known {int(lag is not None)}"]
+                          f"chaski_changes_lag_known {int(change_lag is not None)}",
+                          "# HELP chaski_changes_head_unknown_total Head samples that got no usable watermark.",
+                          "# TYPE chaski_changes_head_unknown_total counter",
+                          f"chaski_changes_head_unknown_total {self.change_feed.head_unknown}"]
                 if seen is not None:
                     lines += ["# HELP chaski_changes_head_observed_timestamp_seconds When the watermark "
                               "behind the reported lag was observed.",

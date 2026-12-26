@@ -16,7 +16,6 @@ import os
 import sys
 import shutil
 import subprocess
-from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
@@ -53,7 +52,7 @@ class Publication(unittest.TestCase):
         self.archive.with_name(self.archive.name + ".sha256").write_text(sha + "  " + self.archive.name + "\n")
         self.proof = {
             "schema": "quipu.repository-share-producer/v1",
-            "source_repository": "scbrown/chaski",
+            "source_repository": "intigraph/chaski",
             "source_revision": self.revision,
             "release_tag": "v1.2.3",
             "archive_sha256": sha,
@@ -98,6 +97,7 @@ class Publication(unittest.TestCase):
         self.prepare()
         for field, value in [
             ("source_repository", "scbrown/quipu"),
+            ("source_repository", "scbrown/chaski"),
             ("source_revision", "f" * 40),
             ("release_tag", "v9.9.9"),
             ("archive_sha256", "f" * 64),
@@ -174,14 +174,18 @@ class Publication(unittest.TestCase):
 
         class Result:
             returncode = 1
+            stderr = "no matches found for pattern: private detail"
 
         def run(args, **kwargs):
             calls.append(args)
             return Result()
 
-        with self.assertRaisesRegex(ValueError, "bounded"):
+        with self.assertRaisesRegex(ValueError, "bounded.*no matches") as failure:
             verifier.wait("v1.2.3", self.revision, attempts=2, pause=pauses.append, run=run)
+        self.assertNotIn("private detail", str(failure.exception))
         self.assertEqual(len(calls), 2)
+        for args in calls:
+            self.assertEqual(args[args.index("--repo") + 1], "intigraph/chaski")
         self.assertEqual(pauses, [30])
 
     def assets(self):
@@ -305,11 +309,10 @@ def no_process_or_network():
 
 
 class PublisherRefusal(unittest.TestCase):
-    """publish() with every command, pin and build synthetic."""
+    """publish() with synthetic commands and a local build double."""
 
     TAG = "v1.2.3"
     REVISION = "1" * 40
-    ENGINE = "4" * 40
     STEM = "chaski-v1.2.3-repository.pendant.tar.gz"
     NAMES = [STEM, STEM + ".provenance.json", STEM + ".sha256"]
 
@@ -318,10 +321,6 @@ class PublisherRefusal(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         self.output = root / "state" / "output"
-        tooling = root / "tooling"
-        tooling.mkdir()
-        for name in ("quipu", "quipu-server", "bobbin"):
-            (root / name).write_text("synthetic " + name)
         if hold:
             (root / "hold").touch()
         self.commands = []
@@ -332,38 +331,24 @@ class PublisherRefusal(unittest.TestCase):
             if args[0] == "git":
                 if args[3] == "status":
                     return ""
-                return (self.ENGINE if args[2] == str(tooling) else self.REVISION) + "\n"
+                return self.REVISION + "\n"
             if args[:3] == ["gh", "release", "view"]:
                 return json.dumps({"assets": [{"name": name} for name in present]})
             raise AssertionError("unexpected command: " + " ".join(args[:3]))
 
-        def build(revision, source, tooling, binary, bobbin, stage):
+        def build(revision, source, stage):
             stage.mkdir()
             recipe = {"model": "model.onnx", "model_sha256": "a" * 64, "tokenizer_sha256": "b" * 64, "dimension": 384}
             (stage / "manifest.json").write_text(json.dumps({"embedding": recipe}))
             for name in ("export.nt", "manifest.ttl", "shapes.ttl", "queries.ttl"):
                 (stage / name).write_text("# synthetic fixture only\n")
+            return {}
 
-        def load_builder(builder):
-            builder.build = build
-
-        loader = SimpleNamespace(loader=SimpleNamespace(exec_module=load_builder))
-        environment = {
-            "QUIPU_SHARE_HOLD_FILE": str(root / "hold"),
-            "QUIPU_SHARE_ENGINE_BIN": str(root / "quipu"),
-            "QUIPU_SHARE_ENGINE_SOURCE": str(tooling),
-            "QUIPU_SHARE_BOBBIN": str(root / "bobbin"),
-            "QUIPU_SHARE_ENGINE_REVISION": self.ENGINE,
-            "QUIPU_SHARE_ENGINE_BIN_SHA256": publisher.digest(root / "quipu"),
-            "QUIPU_SHARE_ENGINE_SERVER_SHA256": publisher.digest(root / "quipu-server"),
-            "QUIPU_SHARE_BOBBIN_SHA256": publisher.digest(root / "bobbin"),
-        }
         with (
             no_process_or_network(),
-            patch.dict(os.environ, environment),
+            patch.dict(os.environ, {"QUIPU_SHARE_HOLD_FILE": str(root / "hold")}),
             patch.object(publisher, "command", command),
-            patch.object(importlib.util, "spec_from_file_location", return_value=loader),
-            patch.object(importlib.util, "module_from_spec", return_value=SimpleNamespace()),
+            patch.object(publisher, "_build_share", build),
         ):
             return publisher.publish(self.TAG, self.REVISION, self.output)
 
