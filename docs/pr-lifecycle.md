@@ -73,8 +73,12 @@ The completed task must name one valid item. Its verified final `publication`,
 `publication_binding` and published `end_publication` must agree with the
 observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
 unbound even if the legacy record matches. An open PR needs the exact published
-head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs
-or searches the board to infer a binding.
+head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs.
+
+The record can stand in this file or, with exactly the same fields, in the notes
+of an item on the board. For an open PR the reader uses only the file and never
+searches the board. For a merged one it makes an exact search when this host has
+no record of the job, see **Jobs of another host**.
 
 ### GitHub PRs without a visible work item
 
@@ -881,7 +885,8 @@ Admit the existing tracker command with the configured endpoint and graph,
 using `sd --quipu URL --graph GRAPH <operation> --result-json`. Required
 reads are `show ITEM`, `list --id ITEM --deferred --limit 1` for the reverse
 edge count, and `search ITEM --full --deferred --limit 100` for implicit
-dotted descendants. Remote search requires a ready substring index. Each
+dotted descendants. With `publication_dir` set, also admit
+`list --all --notes-contains KEY --limit 20`, see **Jobs of another host**. Remote search requires a ready substring index. Each
 linked item uses at most two exact reads and one indexed search. Across
 five items this uses ten of the 25 allowed exact reads and all five searches.
 An uncertain earlier write needs one `show ITEM --all-comments` instead.
@@ -943,14 +948,58 @@ When the two differ, the tick reads
 `merge_budget_s`. Only `ahead` or `identical` with the published head as merge
 base is a match. Admit that read on the same origin.
 
+#### Jobs of another host
+
+The record file of a job stays on the host that ran it. So a controller can also
+keep the record on the board, in the `notes` of a closed item that it writes under
+the name of the publisher job. The notes hold two lines and nothing else:
+
+```text
+binding-v1 github:OWNER/REPO#NUMBER;
+{"version":1,"forge":"github","repo":"OWNER/REPO","pr":NUMBER,"branch":"wt/<owner_job>","head":"<40 hex>","owner_job":"<owner_job>","publisher_job":"<publisher_job>","items":["demo-12"],"verified":true,"final":true}
+```
+
+Line 1 is the search key. Its semicolon keeps `#24` from finding `#245`. Line 2 is
+the record of **Private publication records** as one line of JSON, with the same
+fields and the same check.
+
+The tick reads the board only when both `<job>.binding-v1.json` and `<job>.json`
+are missing here. Any record on this host, also one that does not match, is used
+instead. The search is `sd list --all --notes-contains KEY --limit 20` with the
+configured `sd` reader, within `merge_budget_s`. Only items whose first line is
+exactly the key count, and a full page is no answer. Each matching item must
+have status `closed`. An open, unknown or missing status leaves the merge unresolved. The author (`created_by`) of
+each must be the `publisher_job` of its record.
+
+A repair job publishes a newer head of the same branch, so there can be several
+records. They must name the same items. Then only the newest one counts, by the
+`created_at` of its item, and the merged head must fit it by the rule above. An
+older record is never used, also when it would fit. One bad record among them
+leaves the merge unresolved.
+
+A merge without a match is searched at most four times, in its first pass
+and then after pauses of 1, 6 and 24 hours. In between and afterwards each pass
+logs the last reason, with the time of the next search or `no more board searches`.
+The delivery keeps only the failed search count, last search time and reason
+under `record_search`. These survive a restart. A new delivery or invalid state
+starts the search schedule over.
+
+A match uses none of the four failed searches. If a read or write leaves closure
+unfinished, the next pass searches again, then once an hour while matches continue.
+Only a fresh match in the current pass can supply items for closure, so a newer
+publication always counts. The usual checks still decide whether each item closes.
+
 A merge from a job branch (`wt/<job>`) that names no item in its branch or body
 and has no match is never dropped. It stays in the inbox as an unresolved merge,
-counts in the metrics below, and every pass looks again. No item is written. The
-log line gives the reason:
+counts in the metrics below, and every pass looks for a record on this host again.
+No item is written. The log line gives the reason:
 
 | Reason | What settles it |
 | --- | --- |
-| `the job has no publication record`, `... is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the publication record is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the job has no publication record here or on the board` | a record on this host, or one on the board by the next search |
+| `the board cannot be read: ...` | the next readable search |
+| `a record on the board is unreadable`, `... was not written by its publisher`, `the records on the board name different items`, `the newest records on the board name different heads` | a person |
 | `the publication folder does not exist` | a correct `publication_dir`. No record can be read until then |
 | `the branch does not name a job` | a person. The branch starts with `wt/eph-task-`, but the rest is not a valid job name |
 | `cannot compare the merged head with the published head ...` | the next readable comparison |
@@ -1023,7 +1072,7 @@ Log lines name the repository, PR number, item and reason:
 ```text
 pr-lifecycle: unresolved merge example/project#12 demo-ab: TrackerReadError: tracker show failed, ...
 pr-lifecycle: skipped merge reference example/project#12 demo-exec: not in the tracker
-pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record
+pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record here or on the board (next board search after 2026-01-01T10:00Z)
 ```
 
 Set the optional `merge_metrics` to an absolute `.prom` path in the
