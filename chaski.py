@@ -579,6 +579,7 @@ def parse_emitters(doc):
                                                and kinds <= {"graph", "camayoc-command", "alertmanager"}):
             # A declared Camayoc command; the legacy argv command sink is exclusive with it.
             try:
+                camayoc_command_sink.check_reaction(d["label"])
                 binding = camayoc_command_sink.parse_binding(d["sink"]["camayoc-command"], declared)
             except ValueError as exc:
                 raise RuleError(f"emitter {d['label']}: {exc}") from None

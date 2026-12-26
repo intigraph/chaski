@@ -61,6 +61,22 @@ from adapter_process import run as run_process
 
 LOG = logging.getLogger("chaski.emitter")
 
+# The ids Camayoc can name as the cause of a command.
+CALLER_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/#@?&=+,~%-]{0,255}")
+SHOWN_CHARS = 32
+
+
+def shown_id(value) -> str:
+    """An event id to log or store. A plain one stays as it is. Any other value is
+    shortened, escaped and quoted, so it is one ASCII line and never reads as a plain id."""
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    if CALLER_TOKEN.fullmatch(value):
+        return value
+    text = value[:SHOWN_CHARS].encode("unicode_escape").decode("ascii").replace('"', '\\"')
+    return f'"{text}"' + ("..." if len(value) > SHOWN_CHARS else "")
+
+
 BLOCKED, UNBLOCKED, UNKNOWN = "BLOCKED", "UNBLOCKED", "UNKNOWN"
 MAX_BACKOFF_S = 3600
 BASE_BACKOFF_S = 30
@@ -722,7 +738,7 @@ def deliver_pending(conn: sqlite3.Connection, sink: Sink, now: float, emitter: s
             conn.execute(f"UPDATE {table} SET attempts=attempts+1, next_attempt=?, last_error=?"
                          " WHERE event_id=? AND emitter=?",
                          (now + backoff, str(exc)[:300], event_id, emitter))
-            LOG.warning("delivery of %s failed (attempt %d): %s", event_id, attempts + 1, exc)
+            LOG.warning("delivery of %s failed (attempt %d): %s", shown_id(event_id), attempts + 1, exc)
             continue
         # Only now, after the sink returned on a receipt. A crash before this
         # line re-sends the same id next time; the receiver deduplicates.
