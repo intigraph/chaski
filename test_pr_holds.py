@@ -240,7 +240,7 @@ def test_final_mergeability(monkeypatch, fresh, reason):
     mock_confirmation(monkeypatch, lambda: fresh)
     row = report(pull(), network=True)[0]
     assert row["would_reason"] == reason
-    assert row["would"] == ("lift" if fresh == {"mergeable": True} else "notify")
+    assert row["would"] == ("lift" if reason == "end reached and approved" else "notify")
 
 
 def mock_confirmation(monkeypatch, fresh):
@@ -291,6 +291,8 @@ def test_ambiguous_gate_context(tmp_path):
     rows = report(p, *(dict(p, number=n, labels=[]) for n in range(8, 11)), cfg=cfg, jobs=jobs)
     assert (rows[0]["hold_state"], rows[0]["would_reason"]) == ("unknown", "hold check name ambiguous")
     assert [r["would"] for r in rows] == ["notify", "repair", "repair", "repair"]
+    green = dict(p, checks=GREEN + [dict(GREEN[0], name=context)])
+    assert report(green, cfg=cfg, jobs=jobs)[0]["would_reason"] == "hold check name ambiguous"
     assert report(p, cfg=cfg, jobs=jobs, hold_gates=[context])[0]["would"] == "lift"
     assert report(p, cfg=cfg, jobs=jobs, hold_gates=["Linux / hold-gate"])[0]["would"] == "notify"
     assert report(p, cfg=cfg, jobs=jobs, hold_gates=["other"])[0]["would"] == "repair"
