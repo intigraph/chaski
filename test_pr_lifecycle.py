@@ -1794,18 +1794,28 @@ def test_tracker_rejects_bad_output(monkeypatch, rc, stderr, error):
         pl.tracker(CFG, "show", "demo-aa")
 
 
-@pytest.mark.parametrize("body", ["demo-bb demo-cc demo-dd demo-ee demo-ff", "x" * 20000 + " demo-bb"])
-def test_merge_ambiguous_retained(tmp_path, monkeypatch, capsys, body):
-    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
-    event = merged_event()
-    event["pull_request"]["body"] = body
-    delivery = tmp_path / "event.json"
-    delivery.write_text(json.dumps(event))
-    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
-    pl.drain_merges(cfg)
-    assert json.loads(delivery.read_text()) == event
-    assert "ambiguous" in capsys.readouterr().err
-    assert not list((tmp_path / "receipts").iterdir())
+def extra_items(count):
+    return " ".join(f"demo-{n:02d}" for n in range(count))
+
+
+@pytest.mark.parametrize("body,reason,count", [(extra_items(5), "too many items", 6),
+                                               ("x" * 20000, "text too long", 1)], ids=["six", "long"])
+def test_settled_merge(merge_drain, capsys, body, reason, count):
+    cfg, delivery, drain = merge_drain
+    drain(lambda *args: pytest.fail("unexpected tracker access"), body, passes=3)
+    assert not delivery.exists()
+    assert metric(cfg, "unresolved") == metric(cfg, "oldest_unresolved_age_seconds") == 0
+    receipt, = (delivery.parent / "receipts").glob("*.settled")
+    row = json.loads(receipt.read_bytes())
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert row == dict(repo=cfg.repos[0], number=12, head=H1, forge=cfg.forge, reason=reason,
+                       count=count, time=row["time"], notice="logged")
+    assert row["time"] > 0
+    assert f'reason="{reason}"}} 1' in Path(cfg.merge_metrics).read_text()
+    drain(lambda *args: pytest.fail("unexpected tracker access"), body)
+    assert not delivery.exists()
+    assert capsys.readouterr().err.count("close the finished items by hand") == 1
+
 
 
 @pytest.mark.parametrize("count", [2, 5])

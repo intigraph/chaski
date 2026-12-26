@@ -71,6 +71,7 @@ import datetime as dt
 import fcntl
 import functools
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -309,7 +310,7 @@ def event_id(repo: str, pr: int, head: str, job: str) -> str:
 
 def explicit_item(cfg: Config, pr: dict) -> str | None:
     """The seed id from the PR title, then branch, then body, or None."""
-    for text in (pr.get("title"), pr.get("head_ref"), (pr.get("body") or "")[:20000]):
+    for text in (pr.get("title"), pr.get("head_ref"), (pr.get("body") or "")[:_BODY_LIMIT]):
         m = cfg.item_re.search(text or "")
         if m:
             return m.group(1)
@@ -330,6 +331,17 @@ _PLAIN_JOB = (r"(?:rex|raptor|trike|brachio|dilo|galli|compy|para|stego|ptera|sp
 _JOB = re.compile(rf"{_PLAIN_JOB}|eph-task-(?:[0-9a-f]{{6}}|[a-z][a-z0-9]{{1,15}}(?:-[0-9]{{1,20}})?)")
 _JOB_BRANCH = re.compile(rf"wt/(?:eph-task-.*|{_PLAIN_JOB})", re.S)
 _MAX_TARGETS = 5
+_BODY_LIMIT = 20_000
+_TOO_MANY = "too many items"
+_TOO_LONG = "text too long"
+
+
+def _references(cfg, branch, body):
+    refs = "\n".join((branch, body[:_BODY_LIMIT]))
+    items = tuple(dict.fromkeys(cfg.item_re.findall(refs)))
+    if len(body) >= _BODY_LIMIT:
+        return items, _TOO_LONG
+    return items, _TOO_MANY if len(items) > _MAX_TARGETS else None
 
 
 def _read_publication(directory, name):
@@ -1780,7 +1792,7 @@ def _github_merge_get(cfg: Config, path: str):
     return json.loads(result.stdout)
 
 
-def _publish_json(path: Path, value: dict):
+def _publish_json(path: Path, value: dict, *, exclusive=False):
     # Temporary files must never match the delivery glob.
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temp = Path(stream.name)
@@ -1788,7 +1800,10 @@ def _publish_json(path: Path, value: dict):
             stream.write(json.dumps(value).encode())
             stream.flush()
             os.fsync(stream.fileno())
-            temp.replace(path)
+            if exclusive:
+                os.link(temp, path)
+            else:
+                temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
     _sync_dir(path.parent)
@@ -1879,7 +1894,7 @@ def _merge_event(cfg: Config, repo: str, number: int, row: dict | None):
                    base={"repo": {"full_name": repo}},
                    head={"sha": pr["head"]["sha"], "ref": pr["head"]["ref"],
                          "repo": {"full_name": (pr["head"]["repo"] or {}).get("full_name")}},
-                   body=(pr["body"] or "")[:20000])
+                   body=(pr["body"] or "")[:_BODY_LIMIT])
     if cfg.publication_dir and cfg.item_re.search(pr.get("title") or ""):
         payload["title_has_item"] = True
     return {"action": "closed", "repository": {"full_name": repo}, "pull_request": payload}
@@ -1893,7 +1908,8 @@ def _verified_merges(cfg: Config, repo: str, rows, unresolved: dict, now: dt.dat
     for number, row in rows:
         try:
             event = _merge_event(cfg, repo, number, row)
-            wanted = merge_references(cfg, event) is not None
+            wanted = (merge_references(cfg, event) is not None
+                      and not _settlement(cfg, repo, number, event["pull_request"]["head"]["sha"]).exists())
         except ReadDeadline:
             raise
         except _MERGE_ERRORS as exc:
@@ -1994,9 +2010,14 @@ POST_MERGE = re.compile(
 def merge_references(cfg: Config, event: dict):
     """Return the items a merge names in its branch and body, or None if it owes no work.
 
-    Empty means a job branch that names none, so its publication record has to.
+    Empty means a job branch without references or a body at the cutoff.
     This makes no external read.
     """
+    result = _merge_references(cfg, event)
+    return result[0] if result is not None else None
+
+
+def _merge_references(cfg, event):
     if event.get("action") != "closed" or "pull_request" not in event:
         return None
     pr = event["pull_request"]
@@ -2016,9 +2037,8 @@ def merge_references(cfg: Config, event: dict):
     if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
         return None
-    refs = "\n".join((branch, (pr.get("body") or "")[:20000]))
-    items = tuple(dict.fromkeys(cfg.item_re.findall(refs)))
-    return items if items or _JOB_BRANCH.fullmatch(branch) else None
+    items, reason = _references(cfg, branch, pr.get("body") or "")
+    return (items, reason) if items or reason or _JOB_BRANCH.fullmatch(branch) else None
 
 
 _RECORD_LIMIT = 20
@@ -2528,6 +2548,82 @@ def _new_unresolved(waiting, now):
     return sum(now - merged > MERGE_SETTLE_S and now - seen <= MERGE_NEW_S for merged, seen in waiting.values())
 
 
+def _settlement(cfg, repo, number, head):
+    key = event_id(repo, number, head, f"{cfg.forge}:settled")
+    return Path(cfg.merge_inbox) / "receipts" / f"{key}.settled"
+
+
+def _send_once(path, record, send):
+    """Claim durably before sending. Even a crash before the call consumes the attempt."""
+    try:
+        _publish_json(path, dict(record, notice="uncertain"), exclusive=True)
+    except FileExistsError:
+        return
+    try:
+        status = send()
+    except (*_MERGE_ERRORS, subprocess.SubprocessError, http.client.HTTPException) as exc:
+        status = f"failed or uncertain ({type(exc).__name__})"
+        print(f"pr-lifecycle: {record['repo']}#{record['number']} notice {status}", file=sys.stderr)
+    try:
+        _publish_json(path, dict(record, notice=status))
+    except OSError:
+        print("pr-lifecycle: notice outcome remains uncertain", file=sys.stderr)
+
+
+def _notify_lead(cfg, repo, number, count, key):
+    origin = (cfg.forgejo_url or "").rstrip("/") if cfg.forge == "forgejo" else "https://github.com"
+    segment = "pulls" if cfg.forge == "forgejo" else "pull"
+    line = (f"{repo}#{number} {origin}/{repo}/{segment}/{number} names {count} items, "
+            "close the finished items by hand")
+    lead = cfg.lane_leads.get(cfg.repo_lanes.get(repo))
+    if not lead:
+        print(line, file=sys.stderr)
+        return "logged"
+    subprocess.run(["st", "inbox", "broadcast", "--to", lead, "--delivery-key", key, "--json", "-"],
+                   input=line, text=True, capture_output=True, check=True, timeout=_time_left(cfg, 10))
+    return "sent"
+
+
+def _post_warning(cfg, repo, number, message, timeout):
+    path = f"repos/{repo}/issues/{number}/comments"
+    if cfg.forge == "github":
+        subprocess.run([*cfg.gh, "api", "--hostname", "github.com", "--method", "POST", path,
+                        "-f", f"body={message}"], capture_output=True, check=True, timeout=timeout)
+    else:
+        headers = {"Authorization": f"token {os.environ[cfg.forgejo_token_env]}", "Content-Type": "application/json"}
+        req = urllib.request.Request(cfg.forgejo_url.rstrip("/") + "/api/v1/" + path,
+                                     data=json.dumps({"body": message}).encode(), headers=headers)
+        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout):
+            pass
+    return "sent"
+
+
+def warn_open(cfg, prs):
+    """Only the live tick with a private merge inbox may comment."""
+    if not cfg.merge_inbox:
+        return
+    for pr in prs:
+        try:
+            repo, number = pr["repo"], pr["number"]
+            if repo not in cfg.repos or type(number) is not int or number <= 0 or skipped(cfg, pr):
+                continue
+            items, reason = _references(cfg, pr["head_ref"], pr.get("body") or "")
+            if not reason:
+                continue
+            key = event_id(repo, number, "", f"{cfg.forge}:warning")
+            path = Path(cfg.merge_inbox) / "receipts" / f"{key}.warning"
+            if path.exists():
+                continue
+            timeout = _time_left(cfg, min(cfg.timeout_s, 10))
+            message = (f"Found {len(items)} distinct items in the branch and description. "
+                       f"At most {_MAX_TARGETS} are allowed. The description must be under {_BODY_LIMIT:,} characters. "
+                       "Otherwise nothing will be closed automatically. Keep only the items this change finishes.")
+            record = dict(repo=repo, number=number, reason=reason, count=len(items), time=time.time())
+            _send_once(path, record, lambda: _post_warning(cfg, repo, number, message, timeout))
+        except _MERGE_ERRORS as exc:
+            print(f"pr-lifecycle: warning unavailable ({type(exc).__name__})", file=sys.stderr)
+
+
 def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now):
     graph = (cfg.graph or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
@@ -2540,6 +2636,17 @@ def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now):
              "Time since the oldest of them merged or advanced.", oldest_age),
             ("chaski_merge_last_pass_timestamp_seconds", "End of the last completed pass.", now)):
         lines += [f"# HELP {name} {text}", f"# TYPE {name} gauge", f"{name}{labels} {value:.0f}"]
+    counts = {_TOO_MANY: 0, _TOO_LONG: 0}
+    for receipt in (Path(cfg.merge_inbox) / "receipts").glob("*.settled"):
+        try:
+            row = json.loads(receipt.read_bytes())
+            if row["forge"] == cfg.forge:
+                counts[row["reason"]] += 1
+        except _MERGE_ERRORS:
+            print("pr-lifecycle: unreadable settlement receipt", file=sys.stderr)
+    lines += ["# HELP chaski_merge_settled Merges left for manual closure.", "# TYPE chaski_merge_settled gauge"]
+    for reason, total in counts.items():
+        lines.append(f'chaski_merge_settled{labels[:-1]},reason="{reason}"}} {total}')
     path = Path(cfg.merge_metrics)
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -2587,12 +2694,24 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
             payload = path.read_bytes()
             event = json.loads(payload)
             first_seen = event.get("first_seen")
-            if merge_references(cfg, event) is not None:
+            references = _merge_references(cfg, event)
+            if references is not None:
+                items, reason = references
                 pr = event["pull_request"]
                 repo, number = event["repository"]["full_name"], pr["number"]
                 name, merged_at = f"{repo}#{number}", pr.get("merged_at")
+                head = pr["head"]["sha"]
+                receipt = _settlement(cfg, repo, number, head)
+                if receipt.exists():
+                    path.unlink()
+                    continue
                 complete = False
-                if time.monotonic() >= cfg.read_deadline:
+                if reason:
+                    record = dict(repo=repo, number=number, head=head, forge=cfg.forge,
+                                  reason=reason, count=len(items), time=time.time())
+                    _send_once(receipt, record, lambda: _notify_lead(cfg, repo, number, len(items), receipt.stem))
+                    complete = True
+                elif time.monotonic() >= cfg.read_deadline:
                     postponed += 1
                 else:
                     if path not in fresh:
@@ -2603,9 +2722,6 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
                     finally:
                         if event.get("record_search") != searched:
                             _keep_search(path, event)
-                    if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
-                        raise ValueError("ambiguous or incomplete references: "
-                                         + " ".join(item for item, _, _ in targets))
                     is_new = fresh.get(path) == hashlib.sha256(payload).digest()
                     complete = apply_merge(
                         cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
@@ -2687,6 +2803,7 @@ def main(argv: list[str] | None = None) -> int:
         out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory, runs=runs)
         if not args.fixture:
             out = confirm_landings(cfg, prs, out) + _unsettled_rows(cfg)
+            warn_open(cfg, inventory if inventory is not None else prs)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.TimeoutExpired) as exc:
         print(f"pr-lifecycle: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)
