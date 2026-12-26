@@ -126,6 +126,7 @@ class Config:
     skip_authors: frozenset[str] = frozenset()
     skip_branch_prefixes: tuple[str, ...] = ("release-please--",)
     hold_labels: frozenset[str] = frozenset({"hold"})
+    no_touch_labels: frozenset[str] = frozenset()
     keep_open_labels: frozenset[str] = frozenset()  # on the item, not on the PR
     max_prs_per_repo: int = 30
     gh: tuple[str, ...] = ("gh",)
@@ -294,6 +295,7 @@ def load_config(path: Path | str) -> Config:
                   item_prefixes=tuple(prefixes), skip_authors=frozenset(strings("skip_authors")),
                   skip_branch_prefixes=tuple(strings("skip_branch_prefixes", ("release-please--",))),
                   hold_labels=frozenset(strings("hold_labels", ("hold",))),
+                  no_touch_labels=frozenset(strings("no_touch_labels")),
                   keep_open_labels=frozenset(strings("keep_open_labels")),
                   stale_drafts=drafts, draft_jobs=snapshot, max_per_tick=tick, max_per_hour=hour,
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
@@ -2151,9 +2153,6 @@ def _open_reason(cfg: Config, row):
         return "it is an epic"
     if row["status"] not in ("open", "in_progress", "in_review"):
         return f"its status is {row['status']}"
-    if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
-            or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
-        raise ValueError("invalid target labels")
     kept = sorted(cfg.keep_open_labels.intersection(row["labels"]))
     if kept:
         return f"it has the label {kept[0]}"
@@ -2178,11 +2177,21 @@ def _open_reason(cfg: Config, row):
     return _open_relation(cfg, row)
 
 
+_NO_TOUCH = object()
+
+
 def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int]):
-    """The one write this merge owes the item. None means it is already closed."""
+    """Return a tracker command, None for closed items, or _NO_TOUCH for protected items."""
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row):
         return None
+    if row["issue_type"] == "ask":
+        return _NO_TOUCH
+    if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)
+            or not all(isinstance(v, str) and v.strip() for v in row["labels"])):
+        raise ValueError("invalid target labels")
+    if cfg.no_touch_labels.intersection(row["labels"]):
+        return _NO_TOUCH
     why = _open_reason(cfg, row)
     if why:
         return ("comments", "add", item, f"{evidence}. Left open because {why}.")
@@ -2281,6 +2290,10 @@ def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, ob
         return
     # Reads reserve nothing, so any failure up to here is simply retried.
     action = merge_action(cfg, item, evidence, merged)
+    if action is _NO_TOUCH:
+        # No tracker write can be in flight, so record completion directly.
+        _reserve_receipt(done, item, evidence)
+        return _NO_TOUCH
     _reserve_receipt(pending, item, evidence)
     ran = action and not done.exists()
     if ran:
@@ -2301,18 +2314,22 @@ def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, ob
 
 
 def apply_merge(cfg: Config, receipts: Path, event: str, targets, *, merged: tuple[str, int], observed=None):
-    """Handle each item for itself. True when no item needs another pass."""
+    """Handle each item for itself. Return completion and the number of newly protected targets."""
     complete = True
+    protected = 0
     for target in targets:
         name = f"{merged[0]}#{merged[1]} {target[0]}"
         try:
-            _apply_target(cfg, receipts, event, target, merged=merged, observed=observed)
+            result = _apply_target(cfg, receipts, event, target, merged=merged, observed=observed)
+            if result is _NO_TOUCH:
+                protected += 1
+                print(f"pr-lifecycle: left protected merge target untouched: {name}", file=sys.stderr)
         except TrackerNotFound as exc:
             print(f"pr-lifecycle: skipped merge reference {name}: {exc}", file=sys.stderr)
         except _MERGE_ERRORS as exc:
             complete = False
             print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
-    return complete
+    return complete, protected
 
 
 def _drain_order(deliveries, fresh, last):

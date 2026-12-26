@@ -952,6 +952,11 @@ An open `blocks` dependency holds the item that waits, and an open
 dependency type stays unresolved, and each pass logs the item once with
 `unknown dependency type` and the names.
 
+A merge leaves items of type `ask` untouched. Set `no_touch_labels` to
+extend this protection to items with any exact matching label (default `[]`).
+This takes precedence over `keep_open_labels`. The handler logs the skip and
+records a completion receipt without closing or commenting on the item.
+
 Set `keep_open_labels` to the item labels that mean work continues after the
 merge, for example `[post-merge-acceptance]`. The list is empty by default and
 names match exactly. An item with such a label gets the comment `Left open
