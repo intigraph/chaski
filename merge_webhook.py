@@ -70,8 +70,9 @@ def verify(cfg, secret, headers, raw):
     age = dt.datetime.now(dt.UTC) - lifecycle.timestamp(pr["merged_at"])
     if not dt.timedelta(seconds=-30) <= age <= dt.timedelta(minutes=5):
         raise ValueError
-    # Share the consumer's repo, base, author, commit and item policy.
-    if next(lifecycle.merge_targets(cfg, event), None) is None:
+    # Share the consumer's repo, base, author, commit and item policy. The tick
+    # resolves a job branch without an item, so this needs no forge access.
+    if lifecycle.merge_references(cfg, event) is None:
         raise ValueError
     identity = f'{event["repository"]["full_name"]}#{number}'
     return delivery, hashlib.sha256(identity.encode()).hexdigest()

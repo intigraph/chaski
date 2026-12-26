@@ -1,6 +1,6 @@
-"""Main-red triage adapter (aegis-dja, docs/main-red.md).
+"""Main-red triage adapter (docs/main-red.md).
 
-The PR-lifecycle emitter (pr_lifecycle.py, aegis-za4f.21) already recruits
+The PR-lifecycle emitter (pr_lifecycle.py) already recruits
 review, fix and merge jobs for open PRs. A red default branch has no PR, so
 nothing recruited a triage job for it: a crew member had to notice. This
 adapter closes that gap with the same drain contract.

@@ -49,7 +49,7 @@ class Publication(unittest.TestCase):
         self.archive.with_name(self.archive.name + ".sha256").write_text(sha + "  " + self.archive.name + "\n")
         self.proof = {
             "schema": "quipu.repository-share-producer/v1",
-            "source_repository": "scbrown/chaski",
+            "source_repository": "intigraph/chaski",
             "source_revision": self.revision,
             "release_tag": "v1.2.3",
             "archive_sha256": sha,
@@ -94,6 +94,7 @@ class Publication(unittest.TestCase):
         self.prepare()
         for field, value in [
             ("source_repository", "scbrown/quipu"),
+            ("source_repository", "scbrown/chaski"),
             ("source_revision", "f" * 40),
             ("release_tag", "v9.9.9"),
             ("archive_sha256", "f" * 64),
@@ -170,14 +171,18 @@ class Publication(unittest.TestCase):
 
         class Result:
             returncode = 1
+            stderr = "no matches found for pattern: private detail"
 
         def run(args, **kwargs):
             calls.append(args)
             return Result()
 
-        with self.assertRaisesRegex(ValueError, "bounded"):
+        with self.assertRaisesRegex(ValueError, "bounded.*no matches") as failure:
             verifier.wait("v1.2.3", self.revision, attempts=2, pause=pauses.append, run=run)
+        self.assertNotIn("private detail", str(failure.exception))
         self.assertEqual(len(calls), 2)
+        for args in calls:
+            self.assertEqual(args[args.index("--repo") + 1], "intigraph/chaski")
         self.assertEqual(pauses, [30])
 
 

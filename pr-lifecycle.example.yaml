@@ -49,6 +49,23 @@ timeout_s: 60
 sd: [sd]
 # Optional persistent directory for merge polling and tracker writes (see docs/pr-lifecycle.md).
 # merge_inbox: /var/lib/chaski/merge-events
+# Item labels that mean work continues after the merge. The merge is recorded
+# as a comment and the item stays open. Empty by default.
+# keep_open_labels: [post-merge-acceptance]
+# Seconds of tracker reads per tick for merges. Keep it well below the tick's own timeout.
+# merge_budget_s: 30
+# Forgejo with merge_inbox only: seconds until a run stops reading and leaves the
+# rest to the next one. Keep it below the timeout of the caller.
+# tick_budget_s: 75
+# Optional node_exporter textfile with the unresolved merges, the new ones and the age of the oldest.
+# merge_metrics: /var/lib/node_exporter/textfile/chaski-merges.prom
+# Optional, off by default: route each PR by its signed st-code-change-v1
+# Shuttle transition (see docs/pr-lifecycle.md, "Code-change transitions").
+# code_change:
+#   enabled: true
+#   shuttle: [shuttle]
+#   ledger_dir: /var/lib/st/ephemeral/code-change
+#   timeout_s: 20
 graph: https://seeds.example/project/demo
 focus_epics: [demo-launch, demo-tools]
 # --- emitter ---

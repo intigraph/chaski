@@ -11,6 +11,9 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# Internal hosts, home paths and tracker references. The one permitted match is
+# the version tag of the legacy vocabulary, which stored rows carry.
+PRIVATE = re.compile(rb"\b[\w-]+\.(?:svc|lan)\b|/home/|\baegis-(?!legacy/v)[A-Za-z0-9]")
 
 
 def source_version(root, tag):
@@ -33,6 +36,14 @@ def check_metadata(data, version):
         raise ValueError("distribution metadata differs from the tagged project")
 
 
+def check_public(name, data):
+    """A published version cannot be taken back, so refuse private references first."""
+    match = PRIVATE.search(data)
+    if match:
+        line = data.count(b"\n", 0, match.start()) + 1
+        raise ValueError(f"{name}:{line} carries a private reference")
+
+
 def distributions(directory, version):
     expected = {
         f"chaski_reactor-{version}-py3-none-any.whl",
@@ -51,6 +62,8 @@ def distributions(directory, version):
         if len(paths) != 1:
             raise ValueError("wheel must contain exactly one metadata record")
         check_metadata(archive.read(paths[0]), version)
+        for name in archive.namelist():
+            check_public(name, archive.read(name))
     source = directory / f"chaski_reactor-{version}.tar.gz"
     with tarfile.open(source, "r:gz") as archive:
         paths = [p for p in archive.getmembers() if p.name.count("/") == 1
@@ -58,6 +71,9 @@ def distributions(directory, version):
         if len(paths) != 1:
             raise ValueError("source archive must contain one top-level metadata record")
         check_metadata(archive.extractfile(paths[0]).read(), version)
+        for member in archive.getmembers():
+            if member.isfile():
+                check_public(member.name, archive.extractfile(member).read())
     checksums = "".join(f"{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n"
                         for name in sorted(expected))
     (directory / "checksums.txt").write_text(checksums)

@@ -17,13 +17,13 @@ class GitHub:
     closed_sort = "sort=updated&direction=desc&per_page=50"
     landing_lane = "pr-risk-arm"
     supports_publications = True
+    tick_budget_s = None  # its reader cannot resume a partial inventory
     supports_deadlines = True
     supports_diff_bound = True
     supports_release_bot = True
     trusts_change_comments = True
     requires_complete_thread = False
     requires_workflow_proof = True
-    batch_reservation = False
     requires_origin = False
     action_fields = {}
     webhook_prefix = "HTTP_X_GITHUB_"
@@ -77,6 +77,9 @@ class GitHub:
     def landing(self, cfg, pr, verdicts, checks, jobs, direct):
         return jobs
 
+    def landing_facts(self, cfg, prs, github, forgejo):
+        return github(cfg, prs)
+
 
 class Forgejo:
     name = "forgejo"
@@ -87,13 +90,13 @@ class Forgejo:
     closed_sort = "sort=recentupdate&limit=50"
     landing_lane = "pr-risk-merge"
     supports_publications = False
+    tick_budget_s = 75
     supports_deadlines = False
     supports_diff_bound = False
     supports_release_bot = False
     trusts_change_comments = False
     requires_complete_thread = True
     requires_workflow_proof = False
-    batch_reservation = True
     requires_origin = True
     action_fields = {"forge": name}
     webhook_prefix = "HTTP_X_FORGEJO_"
@@ -145,6 +148,9 @@ class Forgejo:
 
     def landing(self, cfg, pr, verdicts, checks, jobs, direct):
         return direct(cfg, pr, verdicts, checks, jobs)
+
+    def landing_facts(self, cfg, prs, github, forgejo):
+        return forgejo(cfg, prs)
 
 
 _GITHUB = GitHub()

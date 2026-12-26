@@ -16,3 +16,28 @@ groups:
         annotations:
           summary: 'Emitter {{ $labels.emitter }} is suspended: --describe failed ({{ $labels.reason }})'
           description: 'The adapter failed its startup --describe probe, so chaski runs without this emitter while every other emitter continues. Fix the adapter and restart chaski to resume it.'
+  - name: chaski-merges
+    rules:
+      - alert: ChaskiMergeUnresolved
+        expr: chaski_merge_unresolved_new > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'A merged pull request on {{ $labels.forge }} has not updated its items for over an hour'
+          description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines, or the repository and reason on its merge scan lines. Reads are retried every pass. An uncertain write needs a review of the item. This alert ends 24 hours after a merge was first seen. chaski_merge_unresolved still counts it.'
+      - alert: ChaskiMergePassStale
+        expr: time() - chaski_merge_last_pass_timestamp_seconds > 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Merges on {{ $labels.forge }} have not been processed for over an hour'
+          description: 'The PR lifecycle has not completed a merge pass, so the unresolved merge values are old. Check the lifecycle service.'
+  - name: chaski-runs
+    rules:
+      - alert: ChaskiRunFailing
+        expr: chaski_run_consecutive_failures >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The scheduled run {{ $labels.run }} has failed {{ $value }} times in a row'
+          description: 'Every run since the last success exited with an error or was killed. Work stays queued and the next successful run continues it and clears this alert. The log of the scheduled service names the error.'

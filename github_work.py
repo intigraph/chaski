@@ -16,7 +16,7 @@ event never files a second item or spawns a second job.
     5. route=spawn: `st agent spawn --ephemeral --job <job> --item <id>`
        through a SpawnPort. Refused / cannot tell -> exit 75, lane released.
 
-release-assets requests (aegis-7zkl) first run the release asset checker
+release-assets requests first run the release asset checker
 (camayoc release_asset_check.py --post) on the release object read once:
 exit 0 complete -> receipt, nothing filed; exit 3 incomplete -> steps 3 and 5
 (ONE item, ONE ephemeral fix job); exit 4 too early -> retry later; exit 2
@@ -729,7 +729,7 @@ def make_ports(cfg: gr.Config):
     if items is None:
         raise gr.ConfigError("work_items.kind must be seeds or jsonl")
     if spawner is None:
-        raise gr.ConfigError("spawner.kind must be st (the stub spawner was removed, aegis-dja)")
+        raise gr.ConfigError("spawner.kind must be st (the stub spawner was removed)")
     if items is JsonlItems and not items_conf.get("path"):
         raise gr.ConfigError("work_items.path is required for kind jsonl")
     return items(items_conf, cfg.administrator), spawner(spawn_conf, cfg.administrator)

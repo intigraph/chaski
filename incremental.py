@@ -176,7 +176,7 @@ def strings(value):
 
 
 class AdapterBudget:
-    """aegis-ssvr: ONE drain budget shared by every change-driven emitter in the
+    """ONE drain budget shared by every change-driven emitter in the
     process. Each emitter's own drain_interval_s bounds that emitter only; with
     several change emitters the per-emitter bounds add up. This budget admits at
     most one adapter drain tick per `interval_s` across all of them, and a failed
@@ -219,7 +219,7 @@ class ChangeRunner(Runner):
     _measured_cost: dict = {}  # rebound, never mutated, so the class default stays empty
     not_admitted: dict = {}   # rebound, never mutated, so the class default stays empty
     _started_at = 0.0
-    # aegis-g68w.14: after this many consecutive live evaluations while reconcile
+    # after this many consecutive live evaluations while reconcile
     # work is due, one reconcile batch runs (a bounded share, not strict priority).
     RECONCILE_EVERY = 4
 
@@ -227,7 +227,7 @@ class ChangeRunner(Runner):
                  request_budget=None, call_requests=40, max_batch=50, *, stage=False):
         self.emitter = emitter
         self.adapter_budget = adapter_budget
-        # aegis-ssvr C1: with a global request budget every adapter call pre-reserves
+        # with a global request budget every adapter call pre-reserves
         # `call_requests` tokens and passes that hard cap to the adapter; the bucket,
         # not the per-emitter drain interval, bounds the load.
         self.request_budget = request_budget
@@ -246,7 +246,7 @@ class ChangeRunner(Runner):
         # Only a one-item SUCCESS measures; a failure infers "at least" (see _call).
         self._measured_cost = {}
         self._live_streak = 0     # consecutive live evaluations with reconcile work due
-        # aegis-exe6.1: refusals were silent, so "0 crashes" read as healthy while no
+        # refusals were silent, so "0 crashes" read as healthy while no
         # emitter ran. Count them by reason, and remember when the current wait began.
         self.not_admitted = {}
         self._waiting_since = {}
@@ -287,7 +287,7 @@ class ChangeRunner(Runner):
 
         Changes to an attribute the OLD subscription did not include were
         consumed while the old adapter ran and the cursor moved past them, so
-        nothing routes them again. Measured 2026-10-08 (aegis-z1epad): 68
+        nothing routes them again. Measured 2026-10-08: 68
         WorkItems gained a newly subscribed attribute, 20 of them due, and
         chaski saw none of them for most of a day. Forgetting the last
         reconcile makes the next tick rediscover every candidate; the
@@ -318,7 +318,7 @@ class ChangeRunner(Runner):
 
     def _cap(self, now):
         """The hard cap for one call: call_requests, but never more than the bucket
-        can actually reach (aegis-exe6.1). FEED/SINK traffic held the bucket at
+        can actually reach. FEED/SINK traffic held the bucket at
         <= 20 tokens while a first call reserved 40, so it was never admitted."""
         rb = self.request_budget
         if rb is None or now is None:
@@ -341,7 +341,7 @@ class ChangeRunner(Runner):
             return 1
         cap = self._cap(now)
         if self._min_cost.get(kind, 0) >= cap:
-            return 1   # one item already needs the whole cap (aegis-exe6.2)
+            return 1   # one item already needs the whole cap
         if kind == "evaluate" and self.cost_per_item is not None:
             return max(1, min(base, int(cap * 0.8 // self.cost_per_item)))
         if self._kind_cost.get(kind) is None and cap < self.call_requests:
@@ -355,7 +355,7 @@ class ChangeRunner(Runner):
             floor > self.request_budget.burst for floor in self._min_cost.values())
 
     def _reservation(self, kind, items=None, now=None, *, reconcile_retry=False):
-        """Requests to pre-reserve for one call of this kind (aegis-g68w.14).
+        """Requests to pre-reserve for one call of this kind.
 
         The reservation is also the hard cap passed to the adapter, so the bucket
         still never pays for more than it reserved. Sized from the measured cost
@@ -381,7 +381,7 @@ class ChangeRunner(Runner):
         return max(1, min(cap, math.ceil(ewma * 1.25)))
 
     def _floored(self, kind, reserve):
-        """aegis-exe6.2: never reserve below a measured one-item cost. The cap
+        """Never reserve below a measured one-item cost. The cap
         bounds what a call is SIZED to; it can not make one item cheaper, and a
         call capped below its item's cost fails on every retry (a livelock that
         burns its reservation each time). Clamped to the burst for due()."""
@@ -498,7 +498,7 @@ class ChangeRunner(Runner):
 
     def reconcile(self, now):
         if self.request_budget is not None:
-            return  # the Reconciler owns discovery under the global budget (aegis-ssvr C1)
+            return  # the Reconciler owns discovery under the global budget
         row = self.conn.execute("SELECT last_success FROM adapter_reconcile WHERE emitter=?",
                                 (self.emitter.label,)).fetchone()
         if row and now - row[0] < self.emitter.interval_s:
@@ -570,7 +570,7 @@ class ChangeRunner(Runner):
                 "SELECT 1 FROM adapter_deadlines WHERE emitter=? AND due<=? AND priority=2 LIMIT 1",
                 (label, now)).fetchone() is not None
             if reconcile_due and self._live_streak >= self.RECONCILE_EVERY:
-                # Bounded share (aegis-g68w.14): strict live-first priority let a live
+                # Bounded share: strict live-first priority let a live
                 # backlog starve reconcile work indefinitely. Same budget, reordered.
                 selected = self.conn.execute(
                     "SELECT item,priority FROM adapter_deadlines WHERE emitter=? AND due<=? AND priority=2"
@@ -688,7 +688,7 @@ class ChangeRunner(Runner):
                                     (label,)).fetchone()
         if pending:
             source_due = now
-        # aegis-ssvr: a backlog or past-due deadline must not mean back-to-back
+        # a backlog or past-due deadline must not mean back-to-back
         # adapter runs; bound the drain cadence so quipu load stays bounded.
         if self.request_budget is not None:
             from reconcile import LIVE
@@ -743,11 +743,11 @@ class ChangeRunner(Runner):
         if self.request_budget is not None:
             label = esc(self.emitter.label)
             lines.append(f'chaski_emitter_stranded{{emitter="{label}"}} {int(s.get("stranded", False))}')
-            # aegis-exe6.1: refusals are not failures, but they are not health either.
+            # refusals are not failures, but they are not health either.
             for reason in ("priority", "tokens", "cost_exceeds_cap"):
                 lines.append(f'chaski_emitter_not_admitted_total{{emitter="{label}",reason="{reason}"}} '
                              f'{s.get("not_admitted", {}).get(reason, 0)}')
-            # aegis-exe6.2: the measured cost of one item, per call kind; above
+            # the measured cost of one item, per call kind; above
             # call_requests is a configuration error (0 = unmeasured).
             for kind in ("evaluate", "route"):
                 lines.append(f'chaski_emitter_min_call_cost{{emitter="{label}",kind="{kind}"}} '
@@ -874,7 +874,7 @@ class ChangeFeed:
         self.head_observed_at = None
         self.poll_events_received = 0
         self.dirty = set()
-        self.request_budget = None   # aegis-ssvr C1: each polled page costs one request
+        self.request_budget = None   # each polled page costs one request
         # Graphs whose committed writes wake a non-runner consumer (Quipu
         # ScheduledJobs); seen only, never routed into the inbox.
         self.definition_graph = None
@@ -981,7 +981,8 @@ class ChangeFeed:
             self.conn.execute("INSERT OR REPLACE INTO change_cursor VALUES (1,?)", (cursor,))
             self.conn.execute("COMMIT")
         except BaseException:
-            self.conn.execute("ROLLBACK")
+            if self.conn.in_transaction:  # on a full disk SQLite has already ended it
+                self.conn.execute("ROLLBACK")
             raise
         self.lag = watermark - cursor
         self.cursor_tx = cursor
