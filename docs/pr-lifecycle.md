@@ -888,8 +888,9 @@ log line gives the reason:
 | `the branch and body name no item, and there are no publication records` | a person. This includes every such merge on Forgejo, which has no record lookup |
 
 To settle one by hand, finish the item in the tracker and then remove the
-`*-<number>.json` delivery of that pull request from the inbox. Merges from
-other branches without an item are ignored, as are held ones.
+`*-<number>.json` delivery of that pull request from the inbox, and its
+`webhook-*.json` if the webhook command is in use. Merges from other branches
+without an item are ignored, as are held ones.
 
 The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing

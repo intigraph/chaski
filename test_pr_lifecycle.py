@@ -2382,7 +2382,7 @@ publication_dir: {tmp_path}
     return cfg, opened, event, path
 
 
-def assert_unmatched(cfg, event, reason=""):
+def assert_unmatched(cfg, event, reason=None):
     with pytest.raises(pl.UnmatchedMerge, match=reason):
         list(pl.merge_targets(cfg, event))
 
