@@ -2185,6 +2185,8 @@ def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int])
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row):
         return None
+    if not isinstance(row["issue_type"], str) or not row["issue_type"].strip():
+        raise ValueError("invalid target type")  # it could be an ask
     if row["issue_type"] == "ask":
         return _NO_TOUCH
     if (row.get("labels_complete", True) is not True or not isinstance(row["labels"], list)

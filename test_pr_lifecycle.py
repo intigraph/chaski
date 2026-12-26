@@ -2690,6 +2690,20 @@ def test_merge_leaves_protected_items_untouched(merge_drain, tmp_path, monkeypat
         assert capsys.readouterr().err.count("left protected merge target untouched") == expected
 
 
+@pytest.mark.parametrize("kind", [None, "", " ", 7])
+def test_merge_never_writes_to_an_item_without_a_readable_type(merge_drain, capsys, kind):
+    # It could be a question that waits for a person. A blocked one would get a comment.
+    cfg, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa", issue_type=kind, status="blocked"))
+    target, = drain(tracker, passes=2)
+    assert not tracker.writes and delivery.exists()
+    assert metric(cfg, "unresolved") == 1 and "invalid target type" in capsys.readouterr().err
+    assert not list((delivery.parent / "receipts").glob(target[1] + "*"))
+    tracker.rows["demo-aa"].update(issue_type="ask", status="open")
+    drain(tracker)
+    assert not tracker.writes and not delivery.exists() and metric(cfg, "protected") == 1
+
+
 
 def test_failed_merge_read_then_success(merge_drain, capsys):
     cfg, delivery, drain = merge_drain
