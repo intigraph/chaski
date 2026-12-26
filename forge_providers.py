@@ -8,7 +8,16 @@ import re
 from urllib.parse import urlsplit
 
 
-class GitHub:
+class PullRequests:
+    def pull_url(self, cfg, repo, number):
+        origin = (self.origin(cfg.forgejo_url) or "").rstrip("/")
+        return f"{origin}/{repo}/{self.pull_route}/{number}"
+
+    def comment_path(self, repo, number):
+        return f"repos/{repo}/issues/{number}/comments"
+
+
+class GitHub(PullRequests):
     name = "github"
     label = "GitHub"
     workflow_type = "GitHubWorkflowRun"
@@ -51,6 +60,9 @@ class GitHub:
 
     def association(self, pr):
         return pr.get("author_association")
+
+    def post_comment(self, cfg, repo, number, message, timeout, github, forgejo):
+        return github(cfg, self.comment_path(repo, number), message, timeout)
 
     def merge_read(self, cfg, path, github, forgejo):
         return github(cfg, path)
@@ -100,7 +112,7 @@ class GitHub:
         return github(cfg, prs)
 
 
-class Forgejo:
+class Forgejo(PullRequests):
     name = "forgejo"
     label = "Forgejo"
     workflow_type = "ForgejoWorkflowRun"
@@ -141,6 +153,9 @@ class Forgejo:
 
     def association(self, pr):
         return None
+
+    def post_comment(self, cfg, repo, number, message, timeout, github, forgejo):
+        return forgejo(cfg, self.comment_path(repo, number), message, timeout)
 
     def merge_read(self, cfg, path, github, forgejo):
         if not os.environ.get(cfg.forgejo_token_env, "").strip():

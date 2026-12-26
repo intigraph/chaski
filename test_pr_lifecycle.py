@@ -3547,7 +3547,7 @@ def test_settlement_survives_interrupted_notice(merge_drain, monkeypatch, phase)
     assert "uncertain" in json.loads(receipt.read_bytes())["notice"]
     assert len(sends) == int(phase != "before")
     if sends:
-        segment = "pulls" if cfg.forge == "forgejo" else "pull"
+        segment = cfg.provider.pull_route
         assert f"/{segment}/12 names 6 items, close the finished items by hand" in sends[0]
 
 
@@ -3612,3 +3612,48 @@ def test_open_reference_warning(merge_drain, monkeypatch):
     assert "6 distinct items" in message and "5" in message
     assert "nothing will be closed automatically" in message and "Keep only" in message
     assert not cfg.item_re.search(message)
+
+
+@pytest.mark.parametrize("branch,prefix,count", [
+    ("release", "", None),
+    ("release", "demo-aa ", 1),
+    ("wt/eph-task-example", "", 0),
+])
+def test_long_description(merge_drain, monkeypatch, capsys, branch, prefix, count):
+    cfg, delivery, _ = merge_drain
+    body = prefix.ljust(20_000, "x")
+    messages = []
+    monkeypatch.setattr(cfg.provider, "post_comment", lambda *args: messages.append(args[3]) or "sent")
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    pull = pr(repo=cfg.repos[0], number=12, author="dev", head_ref=branch, body=body)
+    event = merged_event()
+    event["pull_request"]["head"]["ref"] = branch
+    event["pull_request"]["body"] = body
+    for _ in range(2):
+        pl.warn_open(cfg, [pull])
+        delivery.write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        assert not delivery.exists()
+        assert metric(cfg, "unresolved") == metric(cfg, "oldest_unresolved_age_seconds") == 0
+    receipts = list((delivery.parent / "receipts").glob("*.settled"))
+    notices = capsys.readouterr().err.count("close the finished items by hand")
+    assert len(receipts) == len(messages) == notices == int(count is not None)
+    if count is not None:
+        record = json.loads(receipts[0].read_bytes())
+        assert (record["reason"], record["count"]) == ("text too long", count)
+        assert f"{count} distinct items" in messages[0]
+
+
+@pytest.mark.parametrize("changes", [
+    dict(labels=["hold"]), dict(labels_complete=False), dict(draft=True),
+    dict(author="outside", author_association="NONE"), dict(cross_repository=True),
+])
+def test_skip_open_warning(merge_drain, monkeypatch, changes):
+    cfg, delivery, _ = merge_drain
+    pl.drain_merges(cfg)
+    monkeypatch.setattr(cfg.provider, "post_comment", lambda *args: pytest.fail("unexpected comment"))
+    pull = pr(repo=cfg.repos[0], head_ref="release", body=extra_items(6))
+    pull.update(author="dev")
+    pull.update(changes)
+    pl.warn_open(cfg, [pull])
+    assert not list((delivery.parent / "receipts").glob("*.warning"))
