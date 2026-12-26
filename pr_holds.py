@@ -75,7 +75,7 @@ def target_closed(cfg, key, value):
         if not cfg.graph or not cfg.quipu_url:
             raise ValueError
         status = pl._single_issue(pl.tracker(cfg, "show", value), value)["status"]
-        if status not in ("open", "in_progress", "blocked", "deferred", "closed"):
+        if status not in ("open", "in_progress", "in_review", "blocked", "deferred", "closed"):
             raise ValueError
         return status == "closed"
     repo, number = value.split("#")
@@ -228,7 +228,7 @@ def project(cfg, settings, pr, row, now, online, live, repairs, clock):
                 return result("nothing", "job in progress")
             if repairs[repo] >= 3:
                 return result("nothing", "daily repair cap")
-            if online and held:
+            if online:
                 current = confirm(cfg, pr)
                 if conflict and current.get("mergeable") is not False:
                     return unknown("mergeability unknown")

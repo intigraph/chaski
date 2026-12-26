@@ -908,7 +908,9 @@ strictly after rollout gets a 12-hour deadline. Older ones stay listed.
   Supply `--jobs` for a fresh snapshot of running and queued work. Missing
   job evidence prevents a repair. Supply `--ledger` to count previous
   fixes and rebases against the three per repository per UTC day. Without
-  a ledger the cap applies to the preview alone.
+  a ledger the cap applies to the preview alone. Online previews reread
+  each repair candidate once before counting it, even without a hold.
+  A conflict that has cleared consumes no repair slot.
 * Security, permissions, credentials, decisions, frozen repositories,
   operator holds and other hold labels require attention. Workflow holds
   and workflow changes need exact-head approval. Unreadable evidence

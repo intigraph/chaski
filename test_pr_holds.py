@@ -253,12 +253,30 @@ def mock_confirmation(monkeypatch, fresh):
     monkeypatch.setattr(pl, "_github_merge_get", get)
 
 
-def test_conflict_resolved_before_repair(monkeypatch, tmp_path):
+@pytest.mark.parametrize("status, state, action", [
+    ("in_review", "running", "repair"),
+    ("closed", "overdue", "repair"),
+    ("unrecognized", "unknown", "notify"),
+])
+def test_online_item_wait(monkeypatch, tmp_path, status, state, action):
+    jobs = tmp_path / "jobs"
+    jobs.write_text(snapshot())
+    cfg = replace(CFG, graph="example", quipu_url="https://example.org", item_prefixes=("example",))
+    token = cfg.item_prefixes[0] + "-" + "ab"
+    monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, item: [{"id": item, "status": status}])
+    mock_confirmation(monkeypatch, lambda: {"mergeable": True})
+    p = pull(comments=[comment("order", {"item": token})], checks=RED)
+    row = report(p, cfg=cfg, private_repos={REPO}, network=True, jobs=jobs)[0]
+    assert (row["hold_state"], row["would"]) == (state, action)
+
+
+@pytest.mark.parametrize("labels", [["hold"], []])
+def test_conflict_resolved_before_repair(monkeypatch, tmp_path, labels):
     jobs = tmp_path / "jobs"
     jobs.write_text(snapshot())
     answers = iter([True, False, False, False])
-    mock_confirmation(monkeypatch, lambda: {"mergeable": next(answers)})
-    rows = report(*(pull(number=n, mergeable=False) for n in range(1, 5)), network=True, jobs=jobs)
+    mock_confirmation(monkeypatch, lambda: {"mergeable": next(answers), "labels": [{"name": x} for x in labels]})
+    rows = report(*(pull(number=n, mergeable=False, labels=labels) for n in range(1, 5)), network=True, jobs=jobs)
     assert rows[0]["hold_state"] == "unknown"
     assert [r["would"] for r in rows] == ["notify", "repair", "repair", "repair"]
 
