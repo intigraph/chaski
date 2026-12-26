@@ -72,7 +72,8 @@ Only a missing sidecar allows lookup of the legacy `<owner_job>.json`.
 The completed task must name one valid item. Its verified final `publication`,
 `publication_binding` and published `end_publication` must agree with the
 observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
-unbound even if the legacy record matches. The reader never enumerates jobs
+unbound even if the legacy record matches. An open PR needs the exact published
+head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs
 or searches the board to infer a binding.
 
 ### GitHub PRs without a visible work item
@@ -914,8 +915,8 @@ run. Deleting a cursor would discard coverage of the gap.
 
 One bad PR never stops the scan. When its detail cannot be read or verified, the
 tick logs `unresolved merge OWNER/REPO#NUMBER` with the reason, keeps the number
-under `unresolved` in the cursor file and goes on. Every tick tries up to three
-of them again per repository until they verify.
+under `unresolved` and the time under `first_seen` in the cursor file and goes
+on. Every tick tries up to three of them again per repository until they verify.
 
 A forge writes the merge time and the update time one after the other, so a merge
 up to 60 seconds later than the last update is normal. A larger difference
@@ -934,6 +935,36 @@ five items or a linked delivery at the 20,000-character body cutoff are logged
 and retained before any tracker access. A title alone
 cannot close an item. When no explicit reference exists, the same optional
 private lookup can supply up to five merge targets under the same closure rules.
+
+For a merge, the published head in the record must be the merged head or an
+ancestor of it, so a commit pushed after the job ended does not lose the item.
+When the two differ, the tick reads
+`repos/OWNER/REPO/compare/PUBLISHED...MERGED` once per pass, within
+`merge_budget_s`. Only `ahead` or `identical` with the published head as merge
+base is a match. Admit that read on the same origin.
+
+A merge from a job branch (`wt/<job>`) that names no item in its branch or body
+and has no match is never dropped. It stays in the inbox as an unresolved merge,
+counts in the metrics below, and every pass looks again. No item is written. The
+log line gives the reason:
+
+| Reason | What settles it |
+| --- | --- |
+| `the job has no publication record`, `... is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `the publication folder does not exist` | a correct `publication_dir`. No record can be read until then |
+| `the branch does not name a job` | a person. The branch starts with `wt/eph-task-`, but the rest is not a valid job name |
+| `cannot compare the merged head with the published head ...` | the next readable comparison |
+| `the merged head does not contain the published head ...` | the branch was rewritten: a record of the new head, or a person |
+| `only the title names an item` | a person |
+| `the branch and body name no item, and there are no publication records` | a person. This includes every such merge on Forgejo, which has no record lookup |
+
+To settle one by hand, finish the item in the tracker and then remove the
+`*-<number>.json` delivery of that pull request from the inbox, and its
+`webhook-*.json` if the webhook command is in use. Merges from other branches
+without an item are ignored, as are held ones. A job branch is `wt/eph-task-...` or
+`wt/<word>-<6 hex>` with one of the known job words. Any other `wt/` branch without
+an item is ignored without a log line.
+
 The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base
@@ -992,6 +1023,7 @@ Log lines name the repository, PR number, item and reason:
 ```text
 pr-lifecycle: unresolved merge example/project#12 demo-ab: TrackerReadError: tracker show failed, ...
 pr-lifecycle: skipped merge reference example/project#12 demo-exec: not in the tracker
+pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record
 ```
 
 Set the optional `merge_metrics` to an absolute `.prom` path in the
@@ -1002,11 +1034,20 @@ needs write access to that directory. Each tick replaces the file, with
 | Metric | Value |
 | --- | --- |
 | `chaski_merge_unresolved` | merged PRs that still need a pass, and scans that are not finished |
+| `chaski_merge_unresolved_new` | those merged over an hour ago and first seen in the last 24 hours, and scans over an hour behind |
 | `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged or the cursor moved, 0 when there are none |
 | `chaski_merge_last_pass_timestamp_seconds` | end of the last completed pass |
 
-`monitoring/chaski-alerts.yml` alerts when the oldest is over an hour old and
-when passes stop, since the file keeps its last values then.
+`monitoring/chaski-alerts.yml` alerts when `chaski_merge_unresolved_new` is not 0
+and when passes stop, since the file keeps its last values then. The total and
+the oldest age are for display. So an old merge that waits for a person does not
+keep the alert on and hide a new one. A scan that is behind counts as new for as
+long as it lasts, because it hides merges that nobody has seen.
+
+The scan writes the time it first saw a merge into the delivery as `first_seen`,
+and later passes keep it. A delivery without that field, from the webhook or an
+earlier version, uses the time its file was written. Install the program before
+this alert rule, because an earlier version does not write the new metric.
 
 ### Alert when runs keep failing
 
@@ -1081,7 +1122,7 @@ python -I -m merge_webhook --forge forgejo --config /etc/chaski/forgejo.yaml --s
 ```
 
 Require `pull_request`, a closed merged PR matching the tick's targeting
-policy and a signed `pull_request.merged_at` within five minutes past or
+policy (an item in the branch or body, or a job branch) and a signed `pull_request.merged_at` within five minutes past or
 30 seconds future. Keep clocks synchronized. No backfill. Confirm actual
 header and payload shapes before activation. Never substitute compatibility
 headers or relax signature verification. Suppress request, header, body,

@@ -38,10 +38,15 @@ tests:
               description: 'The adapter failed its startup --describe probe, so chaski runs without this emitter while every other emitter continues. Fix the adapter and restart chaski to resume it.'
   - interval: 1m
     input_series:
-      - series: 'chaski_merge_oldest_unresolved_age_seconds{forge="github",graph="demo"}'
-        values: '3500+60x5'
-      - series: 'chaski_merge_oldest_unresolved_age_seconds{forge="forgejo",graph="demo"}'
+      - series: 'chaski_merge_unresolved_new{forge="github",graph="demo"}'
+        values: '0 0 1 1 0 0'
+      # Known ones stay in the total and do not alert.
+      - series: 'chaski_merge_unresolved_new{forge="forgejo",graph="demo"}'
         values: '0x5'
+      - series: 'chaski_merge_unresolved{forge="forgejo",graph="demo"}'
+        values: '7x5'
+      - series: 'chaski_merge_oldest_unresolved_age_seconds{forge="forgejo",graph="demo"}'
+        values: '900000+60x5'
     alert_rule_test:
       - eval_time: 1m
         alertname: ChaskiMergeUnresolved
@@ -55,7 +60,10 @@ tests:
               severity: warning
             exp_annotations:
               summary: 'A merged pull request on github has not updated its items for over an hour'
-              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines, or the repository and reason on its merge scan lines. Reads are retried every pass. An uncertain write needs a review of the item.'
+              description: 'The PR lifecycle log names the repository, pull request, item and reason on its unresolved merge lines, or the repository and reason on its merge scan lines. Reads are retried every pass. An uncertain write needs a review of the item. This alert ends 24 hours after a merge was first seen. chaski_merge_unresolved still counts it.'
+      - eval_time: 4m
+        alertname: ChaskiMergeUnresolved
+        exp_alerts: []
   - interval: 1m
     input_series:
       - series: 'chaski_merge_last_pass_timestamp_seconds{forge="github",graph="demo"}'

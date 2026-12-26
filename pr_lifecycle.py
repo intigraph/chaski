@@ -339,7 +339,10 @@ def _read_publication(directory, name):
     parent = os.open(root, flags | os.O_DIRECTORY)
     try:
         for part in parts:
-            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            try:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            except FileNotFoundError:
+                raise UnmatchedMerge("the publication folder does not exist") from None
             os.close(parent)
             parent = child
         info = os.fstat(parent)
@@ -365,38 +368,51 @@ def _read_publication(directory, name):
     return sidecar, json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
 
 
-def _publication(cfg, repo, number, branch, head):
-    """Return ordered items from the controller's final record for this exact publication."""
-    if not cfg.publication_dir or not cfg.provider.supports_publications:
-        return None
+class UnmatchedMerge(RuntimeError):
+    """A job branch merged, but nothing names its items yet. Every pass looks again."""
+
+
+def _published(cfg, repo, number, branch):
+    """Return the ordered items and the head of the controller's final record for this PR."""
     name = branch.removeprefix("wt/")
     if not branch.startswith("wt/") or not _JOB.fullmatch(name):
-        return None
+        raise UnmatchedMerge("the branch does not name a job")
     try:
         sidecar, row = _read_publication(cfg.publication_dir, name)
+    except FileNotFoundError:
+        raise UnmatchedMerge("the job has no publication record") from None
     except (OSError, ValueError, RecursionError):
-        return None
+        raise UnmatchedMerge("the publication record is unreadable") from None
+    mismatch = UnmatchedMerge("the publication record is not final or does not agree with this pull request")
     if not isinstance(row, dict):
-        return None
+        raise mismatch
     if sidecar:
+        head = row.get("head")
         publisher, items = row.get("publisher_job"), row.get("items")
         if (type(row.get("version")) is not int or type(row.get("pr")) is not int
                 or row.get("verified") is not True or row.get("final") is not True
+                or not isinstance(head, str) or not SHA_RE.fullmatch(head)
                 or not isinstance(publisher, str) or not _JOB.fullmatch(publisher)
                 or not isinstance(items, list) or not 1 <= len(items) <= _MAX_TARGETS
                 or not all(isinstance(item, str) and cfg.item_re.fullmatch(item) for item in items)
                 or len(set(items)) != len(items)):
-            return None
+            raise mismatch
         expected = dict(version=1, forge="github", repo=repo, pr=number, branch=branch, head=head,
                         owner_job=name, publisher_job=publisher, items=items, verified=True, final=True)
-        return tuple(items) if row == expected else None
+        if row != expected:
+            raise mismatch
+        return tuple(items), head
 
     receipt = row.get("publication")
     binding = row.get("publication_binding")
     outcome = row.get("end_publication")
     item = row.get("item")
+    if row.get("publication_refusal"):
+        raise UnmatchedMerge("the publication was refused")
+    head = outcome.get("head") if isinstance(outcome, dict) else None
     if (row.get("name") != name or row.get("job") != "task" or row.get("state") != "done"
-            or row.get("forge") != cfg.forge or row.get("repo") != repo or row.get("publication_refusal")
+            or row.get("forge") != cfg.forge or row.get("repo") != repo
+            or not isinstance(head, str) or not SHA_RE.fullmatch(head)
             or not isinstance(item, str) or not cfg.item_re.fullmatch(item)
             or not all(isinstance(r, dict) and type(r.get("pr")) is int and r["pr"] == number
                        for r in (row, receipt, binding, outcome))
@@ -404,8 +420,19 @@ def _publication(cfg, repo, number, branch, head):
             or any(r.get("branch") != branch or r.get("repo") != repo for r in (receipt, binding))
             or receipt.get("verified") is not True or receipt.get("final") is not True
             or outcome.get("state") != "published" or outcome.get("final") is not True):
+        raise mismatch
+    return (item,), head
+
+
+def _publication(cfg, repo, number, branch, head):
+    """Return the recorded items of an open PR only when this exact head was published."""
+    if not cfg.publication_dir or not cfg.provider.supports_publications:
         return None
-    return (item,)
+    try:
+        items, published = _published(cfg, repo, number, branch)
+    except UnmatchedMerge:
+        return None
+    return items if published == head else None
 
 
 def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
@@ -1722,9 +1749,10 @@ def _merge_get(cfg: Config, path: str):
 
 
 def _github_merge_get(cfg: Config, path: str):
+    timeout = _time_left(cfg, cfg.timeout_s)
     try:
         result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
-                                capture_output=True, timeout=cfg.timeout_s, check=False)
+                                capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise RuntimeError("GitHub merge read timed out") from None
     if result.returncode or len(result.stdout) > 4_000_000:
@@ -1845,7 +1873,7 @@ def _verified_merges(cfg: Config, repo: str, rows, unresolved: dict, now: dt.dat
     for number, row in rows:
         try:
             event = _merge_event(cfg, repo, number, row)
-            wanted = any(True for _ in merge_targets(cfg, event))
+            wanted = merge_references(cfg, event) is not None
         except ReadDeadline:
             raise
         except _MERGE_ERRORS as exc:
@@ -1868,8 +1896,10 @@ def observe_merges(cfg: Config, now: dt.datetime):
     `unresolved` names the merges that could not be verified. They do not hold the
     watermark, and every run tries a few of them again.
 
-    Returns the new deliveries, and since when each unresolved merge or unfinished
-    scan waits.
+    `first_seen` says when each of those failed first. Its delivery keeps that time.
+
+    Returns the new deliveries, and for each unresolved merge or unfinished scan
+    since when it waits and when it was first seen.
     """
     inbox = Path(cfg.merge_inbox)
     # Never publish into an inbox bound to a different forge or graph.
@@ -1879,7 +1909,7 @@ def observe_merges(cfg: Config, now: dt.datetime):
         source = [cfg.forge, cfg.provider.cursor_host(cfg), cfg.graph, repo]
         key = hashlib.sha256(json.dumps(source).encode()).hexdigest()
         cursor = inbox / f".{key}.cursor"
-        unresolved, position, complete = {}, None, False
+        unresolved, first_seen, position, complete = {}, {}, None, False
         try:
             if not cursor.exists():
                 _publish_json(cursor, {"start": now.isoformat(), "through": now.isoformat()})
@@ -1892,6 +1922,8 @@ def observe_merges(cfg: Config, now: dt.datetime):
             since = max(start + dt.timedelta(microseconds=1), through - dt.timedelta(minutes=2))
             delivered = set(state.get("delivered", ()))
             unresolved = {str(int(n)): timestamp(at).isoformat() for n, at in state.get("unresolved", {}).items()}
+            # A cursor from an earlier version has only the time of the merge.
+            first_seen = {**unresolved, **state.get("first_seen", {})}
             again = [(int(n), None) for n in list(unresolved)[:MAX_FAILED_READS]]
             known = delivered | {int(n) for n in unresolved}
             listed = ((row["number"], row) for row in _merged_rows(cfg, repo, since, now, known))
@@ -1900,6 +1932,7 @@ def observe_merges(cfg: Config, now: dt.datetime):
                 try:
                     for number, event in _verified_merges(cfg, repo, rows, unresolved, now):
                         if event:
+                            event["first_seen"] = first_seen.get(str(number), now.isoformat())
                             deliveries.append((inbox / f"{key}-{number}.json", event))
                         delivered.add(number)
                 except (ScanPaused, ReadDeadline) as exc:
@@ -1915,15 +1948,18 @@ def observe_merges(cfg: Config, now: dt.datetime):
             if paused:
                 place.update(through=through.isoformat(), delivered=sorted(delivered))
                 print(f"pr-lifecycle: merge scan {repo} continues in the next run: {paused[0]}", file=sys.stderr)
+            first_seen = {n: first_seen.get(n, now.isoformat()) for n in unresolved}
             if unresolved:
-                place["unresolved"] = unresolved
+                place.update(unresolved=unresolved, first_seen=first_seen)
             _publish_json(cursor, place)
             complete = not paused
         except _MERGE_ERRORS as exc:
             print(f"pr-lifecycle: unresolved merge scan {repo}: {_failure(exc)}", file=sys.stderr)
         if not complete:
-            behind[f"merge scan {repo}"] = _merged_time(cursor, position)
-        behind.update({f"{repo}#{n}": _merged_time(cursor, at) for n, at in unresolved.items()})
+            # It hides merges that nobody has seen, so it is new for as long as it lasts.
+            behind[f"merge scan {repo}"] = _merged_time(cursor, position), now.timestamp()
+        behind.update({f"{repo}#{n}": (_merged_time(cursor, at), _merged_time(cursor, first_seen.get(n, at)))
+                       for n, at in unresolved.items()})
     return fresh, behind
 
 
@@ -1935,14 +1971,18 @@ POST_MERGE = re.compile(
 )
 
 
-def merge_targets(cfg: Config, event: dict):
-    """Consume authenticated pull_request deliveries from the configured forge."""
+def merge_references(cfg: Config, event: dict):
+    """Return the items a merge names in its branch and body, or None if it owes no work.
+
+    Empty means a job branch that names none, so its publication record has to.
+    This makes no external read.
+    """
     if event.get("action") != "closed" or "pull_request" not in event:
-        return
+        return None
     pr = event["pull_request"]
     repo = event["repository"]["full_name"]
     if repo not in cfg.repos or pr.get("merged") is not True or pr.get("state") != "closed":
-        return
+        return None
     number, head, merge = pr["number"], pr["head"]["sha"], pr["merge_commit_sha"]
     if (type(number) is not int or number <= 0 or not SHA_RE.fullmatch(head)
             or not SHA_RE.fullmatch(merge) or pr["base"]["repo"]["full_name"] != repo):
@@ -1951,18 +1991,50 @@ def merge_targets(cfg: Config, event: dict):
     if skipped(cfg, {"author": author["login"], "head_ref": branch,
                      "author_is_bot": author.get("type", "").lower() == "bot",
                      "author_association": cfg.provider.association(pr)}):
-        return
+        return None
     labels = _rest_labels(pr)
     if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
-        return
+        return None
     refs = "\n".join((branch, (pr.get("body") or "")[:20000]))
-    items = dict.fromkeys(cfg.item_re.findall(refs))
+    items = tuple(dict.fromkeys(cfg.item_re.findall(refs)))
+    return items if items or _JOB_BRANCH.fullmatch(branch) else None
+
+
+def _recorded_items(cfg: Config, repo: str, pr: dict):
+    """The items of the job record when the merged head contains the published one."""
+    if not cfg.publication_dir or not cfg.provider.supports_publications:
+        raise UnmatchedMerge("the branch and body name no item, and there are no publication records")
     # A title alone cannot authorize closure or be displaced by a private item.
-    if (not items and cfg.publication_dir and not pr.get("title_has_item")
-            and not cfg.item_re.search(pr.get("title") or "")):
-        items = _publication(cfg, repo, number, branch, head) or ()
-    for item in items:
+    if pr.get("title_has_item") or cfg.item_re.search(pr.get("title") or ""):
+        raise UnmatchedMerge("only the title names an item")
+    head = pr["head"]["sha"]
+    items, published = _published(cfg, repo, pr["number"], pr["head"]["ref"])
+    if published == head:
+        return items
+    try:
+        found = _merge_get(cfg, f"repos/{repo}/compare/{published}...{head}?per_page=1")
+        status, base = found["status"], found["merge_base_commit"]["sha"]
+        if status not in ("ahead", "identical", "behind", "diverged") or not SHA_RE.fullmatch(base):
+            raise ValueError("invalid comparison")
+    except _MERGE_ERRORS:
+        raise UnmatchedMerge(f"cannot compare the merged head with the published head {published}") from None
+    if status not in ("ahead", "identical") or base != published:
+        raise UnmatchedMerge(f"the merged head does not contain the published head {published}")
+    return items
+
+
+def merge_targets(cfg: Config, event: dict):
+    """Consume authenticated pull_request deliveries from the configured forge.
+
+    Raises UnmatchedMerge for a job branch whose items cannot be established.
+    """
+    items = merge_references(cfg, event)
+    if items is None:
+        return
+    pr, repo = event["pull_request"], event["repository"]["full_name"]
+    number, head, merge = pr["number"], pr["head"]["sha"], pr["merge_commit_sha"]
+    for item in items or _recorded_items(cfg, repo, pr):
         key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
 
@@ -2320,12 +2392,23 @@ def _drain_order(deliveries, fresh, last):
     return sorted(deliveries, key=lambda path: (path not in fresh, path.name <= last, path.name))
 
 
-def _publish_merge_metrics(cfg: Config, oldest_age, count, now):
+# An unresolved merge gets an hour to settle. It counts as new for a day after it was first
+# seen. After that it is known, and only the total shows it.
+MERGE_SETTLE_S, MERGE_NEW_S = 3600, 24 * 3600
+
+
+def _new_unresolved(waiting, now):
+    return sum(now - merged > MERGE_SETTLE_S and now - seen <= MERGE_NEW_S for merged, seen in waiting.values())
+
+
+def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now):
     graph = (cfg.graph or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     labels = f'{{forge="{cfg.forge}",graph="{graph}"}}'
     lines = []
     for name, text, value in (
             ("chaski_merge_unresolved", "Merged pull requests and merge scans that still need a pass.", count),
+            ("chaski_merge_unresolved_new",
+             "Those over an hour old and first seen in the last 24 hours, and scans over an hour behind.", new),
             ("chaski_merge_oldest_unresolved_age_seconds",
              "Time since the oldest of them merged or advanced.", oldest_age),
             ("chaski_merge_last_pass_timestamp_seconds", "End of the last completed pass.", now)):
@@ -2344,6 +2427,10 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
     """One trusted inbox per forge and graph. Never replay an uncertain write.
 
     `behind` holds what the scan could not deliver. It is unresolved as well."""
+    def wait(name, merged, seen):
+        # The scan and the webhook can both hold the same merge.
+        waiting[name] = tuple(map(min, waiting.get(name, (merged, seen)), (merged, seen)))
+
     inbox = Path(cfg.merge_inbox)
     fresh = fresh or {}
     deliveries = list(inbox.glob("*.json"))
@@ -2361,49 +2448,50 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
         cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
     waiting, postponed = dict(behind or {}), 0
     for path in _drain_order(deliveries, fresh, last):
-        name, merged_at = path.name, None
+        name, merged_at, first_seen = path.name, None, None
         try:
             payload = path.read_bytes()
             event = json.loads(payload)
-            targets = list(merge_targets(cfg, event))
-            if targets:
+            first_seen = event.get("first_seen")
+            if merge_references(cfg, event) is not None:
                 pr = event["pull_request"]
                 repo, number = event["repository"]["full_name"], pr["number"]
                 name, merged_at = f"{repo}#{number}", pr.get("merged_at")
-                if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
-                    raise ValueError("ambiguous or incomplete references: "
-                                     + " ".join(item for item, _, _ in targets))
                 complete = False
                 if time.monotonic() >= cfg.read_deadline:
                     postponed += 1
                 else:
                     if path not in fresh:
                         position.write_text(path.name)
+                    targets = list(merge_targets(cfg, event))
+                    if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
+                        raise ValueError("ambiguous or incomplete references: "
+                                         + " ".join(item for item, _, _ in targets))
                     is_new = fresh.get(path) == hashlib.sha256(payload).digest()
                     complete = apply_merge(
                         cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
                         targets, merged=(repo, number), observed=merged_at if is_new else None)
                 if not complete:
-                    waiting[name] = _merged_time(path, merged_at)
+                    wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
                     continue
             path.unlink()
         except _MERGE_ERRORS as exc:
-            waiting[name] = _merged_time(path, merged_at)
+            wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
             print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
     now = time.time()
-    oldest = max(0, now - min(waiting.values(), default=now))
+    oldest = max(0, now - min((merged for merged, _ in waiting.values()), default=now))
     if waiting:
         print(f"pr-lifecycle: {len(waiting)} unresolved merges, oldest {oldest:.0f}s, "
               f"{postponed} deliveries left for the next pass", file=sys.stderr)
     if cfg.merge_metrics:
         try:
-            _publish_merge_metrics(cfg, oldest, len(waiting), now)
+            _publish_merge_metrics(cfg, oldest, len(waiting), _new_unresolved(waiting, now), now)
         except OSError as exc:
             print(f"pr-lifecycle: merge metrics unavailable: {_failure(exc)}", file=sys.stderr)
 
 
 def _merged_time(path: Path, merged_at):
-    """When the merge happened, else when its delivery arrived."""
+    """The given time, else when the delivery arrived."""
     try:
         return timestamp(merged_at).timestamp()
     except (ValueError, TypeError, AttributeError):
