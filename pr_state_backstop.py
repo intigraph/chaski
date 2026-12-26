@@ -40,11 +40,14 @@ import json
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+import time
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
 
+import pr_holds
 import pr_lifecycle as pl
 from forge_providers import configured_repository_key, provider_for, repository_key
 from chaski_version import add_version_argument
@@ -79,6 +82,12 @@ class Settings:
     held_prs: dict = field(default_factory=dict)
     diff_bound_repos: frozenset[str] = frozenset()
 
+    hold_end: str = "off"
+    hold_start: dt.datetime | None = None
+    freeze: frozenset[str] = frozenset()
+    private_repos: frozenset[str] = frozenset()
+    hold_gate: str = "hold"
+
     def __post_init__(self):
         """Key every repository table the way PRs and jobs are compared."""
         def rekey(name, table, key):
@@ -93,6 +102,16 @@ class Settings:
                 out[canonical] = value
             return out
 
+        if self.hold_end not in ("off", "list"):
+            raise pl.ConfigError("hold_end must be off or list")
+        if not isinstance(self.hold_gate, str) or not self.hold_gate.strip():
+            raise pl.ConfigError("hold_gate must name a check")
+        if self.hold_start is not None and (
+                not isinstance(self.hold_start, dt.datetime) or self.hold_start.tzinfo is None):
+            raise pl.ConfigError("hold_start needs a timezone")
+        for name in ("freeze", "private_repos"):
+            table = dict.fromkeys(getattr(self, name))
+            object.__setattr__(self, name, frozenset(rekey(name, table, configured_repository_key)))
         object.__setattr__(self, "stale_hours", rekey("stale_hours", self.stale_hours, configured_repository_key))
         object.__setattr__(self, "held_prs", rekey("holds.prs", self.held_prs, _held_pr_key))
         object.__setattr__(self, "diff_bound_repos", frozenset(rekey(
@@ -110,7 +129,8 @@ def load_settings(path: Path | str) -> Settings:
     doc = yaml.safe_load(Path(path).read_text()) or {}
     if not isinstance(doc, dict):
         raise pl.ConfigError("settings must be a mapping")
-    known = {"enabled", "per_tick", "per_hour", "stale_days", "stale_hours", "held_labels", "holds", "diff_bound_repos"}
+    known = {"enabled", "per_tick", "per_hour", "stale_days", "stale_hours", "held_labels", "holds",
+             "diff_bound_repos", "hold_end", "hold_start", "freeze", "private_repos", "hold_gate"}
     if set(doc) - known:
         raise pl.ConfigError(f"unknown settings: {sorted(set(doc) - known)}")
     enabled = doc.get("enabled", False)
@@ -148,7 +168,14 @@ def load_settings(path: Path | str) -> Settings:
     repos = names("diff_bound_repos")
     if not all(pl.REPO_RE.fullmatch(r) for r in repos):
         raise pl.ConfigError("diff_bound_repos must be owner/name")
-    return Settings(enabled=enabled, per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
+    start = doc.get("hold_start")
+    if isinstance(start, str):
+        start = pl.timestamp(start)
+    mode = doc.get("hold_end", "off")
+    return Settings(hold_end="off" if mode is False else mode, hold_start=start,
+                    freeze=names("freeze"), private_repos=names("private_repos"),
+                    hold_gate=doc.get("hold_gate", "hold"), enabled=enabled,
+                    per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
                     stale_hours=hours, label_owners=tables["labels"],
                     stale_days=bounded("stale_days", 3, 90),
                     held_labels=names("held_labels", ("hold", "needs-stiwi", "desk")),
@@ -573,6 +600,9 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
         observed[key] = cfg, pr
         rows.append(classify(cfg, settings, pr, now))
     mode = "backlog" if args.backlog else "tick"
+    listing = args.backlog and settings.hold_end == "list"
+    if listing and args.execute:
+        raise Unreadable("hold_end list is read-only")
     dispatching = not args.backlog or args.execute
     if dispatching and not settings.enabled:
         print(f"pr-state-backstop: disabled; no {mode} dispatch", file=sys.stderr)
@@ -581,6 +611,8 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
         if args.emitter:
             print("[]", file=out)
         return 0
+    live = None
+    ledger = []
     verdicts: dict = {}
     if dispatching or (args.jobs and args.ledger):
         if not args.jobs or not args.ledger:
@@ -604,13 +636,24 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
             except OSError as exc:
                 raise Unreadable("ledger unreadable") from exc
             live = read_jobs(Path(args.jobs), clock())
-            verdicts = admit(settings, rows, (live.prs, live.items), read_ledger(io.StringIO(text)), now,
+            ledger = read_ledger(io.StringIO(text))
+            verdicts = admit(settings, rows, (live.prs, live.items), ledger, now,
                              one_shot=bool(args.backlog))
             if reread and dispatching:
                 confirm_arms(settings, rows, observed, verdicts, reread)
             live.require_current(clock())
     if args.backlog:
-        print("\t".join(CENSUS), file=out)
+        if listing:
+            if args.jobs and not live:
+                live = read_jobs(Path(args.jobs), clock())
+            if args.ledger and not args.jobs:
+                with Path(args.ledger).open() as stream:
+                    ledger = read_ledger(stream)
+            today = now.astimezone(dt.UTC).date()
+            repairs = Counter(repo_key(r) for r in ledger if r.get("action") in ("fix", "rebase")
+                              and pl.timestamp(r["observed_at"]).astimezone(dt.UTC).date() == today)
+            started = time.monotonic()
+        print("\t".join(CENSUS + (pr_holds.COLUMNS if listing else ())), file=out)
         for row in sorted(rows, key=lambda r: (r["forge"], r["repo"], r["pr"])):
             if row["action"] == "none":
                 dispatch = "none"
@@ -619,8 +662,19 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
             else:
                 dispatch = {"admit": "queued"}.get(verdicts[event_id(row)], verdicts[event_id(row)])
             repo = identity(row)
+            extra = []
+            if listing:
+                cfg, pr = observed[repo_key(row), row["pr"]]
+                deadline = started + cfg.merge_budget_s
+                for bound in (cfg.read_deadline, cfg.tick_deadline):
+                    if bound is not None:
+                        deadline = min(deadline, bound)
+                cfg = replace(cfg, read_deadline=deadline, timeout_s=min(20, cfg.timeout_s))
+                if live and clock() >= live.expires_at:
+                    live = None
+                extra = pr_holds.project(cfg, settings, pr, row, now, reread is not None, live, repairs)
             print("\t".join([repo, str(row["pr"]), row["class"], row["action"], row["item"] or "-",
-                             row["held_by"] or "-", dispatch]), file=out)
+                             row["held_by"] or "-", dispatch, *extra]), file=out)
         counts: dict[str, int] = {}
         for row in rows:
             counts[row["class"]] = counts.get(row["class"], 0) + 1
@@ -671,6 +725,10 @@ def main(argv: list[str] | None = None) -> int:
             for pr in json.loads(Path(args.fixture).read_text()):
                 judged.append((by_forge[pr.get("forge", "github")], pr))
         else:
+            if args.backlog and settings.hold_end == "list":
+                start = time.monotonic()
+                configs = [replace(c, tick_deadline=start + c.tick_budget_s) if c.tick_budget_s else c
+                           for c in configs]
             judged = read_all(configs)
         return run(settings, judged, args, now, clock=lambda: dt.datetime.now(dt.UTC),
                    reread=None if args.fixture else pl.reread)
