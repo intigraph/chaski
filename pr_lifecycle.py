@@ -1396,7 +1396,10 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
                         "reviews_complete": not node["reviews"]["pageInfo"]["hasPreviousPage"],
                         "comments": [{"id": c.get("id"), "association": c.get("authorAssociation"),
                                       "author": (c.get("author") or {}).get("login"), "at": c.get("createdAt"),
-                                      "body": (c.get("body") or "")[:400]} for c in node["comments"]["nodes"]],
+                                      "body": (c.get("body") or "")[:400],
+                                      **({"hold_line": c["body"].partition("\n")[0].rstrip("\r")}
+                                         if (c.get("body") or "").startswith("hold-v1") else {})}
+                                     for c in node["comments"]["nodes"]],
                         "comments_complete": not node["comments"]["pageInfo"]["hasPreviousPage"],
                         **_chain(node.get("chain"))})
     return out
