@@ -79,12 +79,13 @@ def test_delivery_tick(route, monkeypatch):
 
     scans = []
 
-    def scan(cfg, repo, since, until):
+    def scan(cfg, repo, since, until, known):
         scans.append(repo)
-        yield r.event
+        yield r.pr
 
     monkeypatch.setattr(pl.subprocess, "run", fake_sd)
-    monkeypatch.setattr(pl, "_recent_merges", scan)
+    monkeypatch.setattr(pl, "_merged_rows", scan)
+    monkeypatch.setattr(pl, "_merge_event", lambda cfg, repo, number, row: r.event)
     monkeypatch.setattr(pl, "list_open", lambda cfg: [])
     monkeypatch.setattr(pl, "forgejo_prs", lambda cfg: [])
     assert r.send() == 0
@@ -158,7 +159,7 @@ def test_ineligible_merge_is_rejected(route, change):
 
 def test_wrong_route_stops_before_observation(route, monkeypatch):
     (route.inbox / ".merge-route").write_text(f"{route.forge}\nwrong\n")
-    monkeypatch.setattr(pl, "_recent_merges", pytest.fail)
+    monkeypatch.setattr(pl, "_merged_rows", pytest.fail)
     assert pl.main(["--config", str(route.config)]) == 1
     assert list(route.inbox.iterdir()) == [route.inbox / ".merge-route"]
 

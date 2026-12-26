@@ -453,12 +453,64 @@ an empty terminal page. Overlapping pages are deduplicated by PR number or
 record ID. Issue comments are read once under the response size cap because
 the endpoint repeats the thread for page parameters. Conflicting verdict or
 status IDs skip that PR. A missing terminal page skips the affected repository
-for open lists or the affected PR for details. Other read failures abort the run.
+for open lists or the affected PR for details. Any other failed read of an open
+list aborts the run, and so does one of a detail unless the run can
+[resume](#time-limit-of-a-forgejo-run).
 
-The reader sorts the full open inventory by PR number and rotates through
-groups of at most `max_prs_per_repo` per repository every two minutes
-(UTC epoch time). Run on the two-minute schedule to visit every group.
+The reader sorts the full open inventory by PR number and reads at most
+`max_prs_per_repo` of them per repository and run. With a `merge_inbox` it
+saves the last PR it finished in the hidden file `.open-pulls` there, and the
+next run continues after that one and wraps around. Without a `merge_inbox` it
+rotates through groups every two minutes (UTC epoch time), so run it on the
+two-minute schedule to visit every group.
 A final PR read rejects closed, merged, changed-head or changed-draft PRs.
+
+### Time limit of a Forgejo run
+
+One PR takes about eight requests, one after the other, so a slow forge can
+make a run longer than its caller allows. A killed run prints nothing. A
+Forgejo source with a `merge_inbox` therefore ends its own reads:
+
+```yaml
+tick_budget_s: 75   # default. 10 to 600, below the timeout of the caller
+```
+
+- Merges get the first `merge_budget_s`, at most half of the run. The scan of
+  closed PRs gets half of that and tracker reads the rest.
+- Open PRs get five sixths of the time that is left, review policy included. The
+  rest is for the second read before each landing request. The run then prints the
+  records of the PRs it read completely. A half-read PR is dropped and is the
+  first one of the next run.
+- A landing request whose second read did not fit is not printed. Its PR does not
+  count as done, so the next run starts with it. Requests that were confirmed are
+  kept.
+- Each run starts with another repository, so a large one cannot starve the rest.
+- The place is saved after the records are printed. If that fails, the next run
+  offers the same PRs again under the same event IDs.
+- A tracker write can start only in the first half and ends with the run. The
+  pending receipt then settles its outcome as usual.
+
+A PR that cannot be read does not stop the others. The run names it, goes on
+and tries it again in the next round. After three such PRs the run stops
+reading and prints what it has.
+
+Each PR without a final answer has a `WAIT` record in the output, with the key
+`forgejo:owner/repo#number:read` and one of these as `evidence`:
+
+| Evidence | Meaning |
+| --- | --- |
+| `landing-postponed` | no time for the second read, first in the next run |
+| `landing-unreadable` | the second read failed, tried again in the next round |
+| `pull-unreadable` | the PR could not be read, tried again in the next round |
+
+A run exits with an error and prints nothing when it could not read a single PR,
+when it could not confirm any landing request and finished no other PR, or when
+an open list could not be read. The next run then starts after the PR that
+failed. An unreadable open list fails every run until that repository can be read
+or is removed from `repos`. Use `chaski-run-streak` below to get an alert when
+runs keep failing.
+
+GitHub sources have no such budget, because their reader cannot resume.
 
 Forgejo has no auto-merge, so a Forgejo source never emits `auto-merge`.
 Instead, a head whose every reported status context is terminal success (none
@@ -851,12 +903,29 @@ two-minute overlap bounded by that starting point. The actual merge time
 must be after enrollment and no later than tick start. Each scan requests
 at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
 repository. Allow for these calls in the tick timeout and API budget.
-A failed, inconsistent or incomplete scan keeps its previous cursor and
-logs `unresolved merge scan`. Existing deliveries and open PRs still run.
-Investigate repeated warnings, especially gaps exceeding the page or
-detail bounds. Resolve the read error or raise the detail budget (up to
-100) where applicable. A gap beyond the page bound needs manual review.
-Deleting a cursor would discard coverage of the gap.
+A scan that reaches the detail bound or the time limit of the run delivers the
+merges it verified, lists their numbers in the cursor file and logs `merge scan
+... continues in the next run`. The next tick reads only the others. The
+starting point moves once the whole gap is covered.
+The same happens when the list changed while it was read or exceeds the page
+bound. A gap beyond the page bound needs manual review.
+If the list itself cannot be read, the scan keeps its previous cursor, delivers
+nothing and logs `unresolved merge scan`. Existing deliveries and open PRs still
+run. Deleting a cursor would discard coverage of the gap.
+
+One bad PR never stops the scan. When its detail cannot be read or verified, the
+tick logs `unresolved merge OWNER/REPO#NUMBER` with the reason, keeps the number
+under `unresolved` in the cursor file and goes on. Every tick tries up to three
+of them again per repository until they verify.
+
+A forge writes the merge time and the update time one after the other, so a merge
+up to 60 seconds later than the last update is normal. A larger difference
+is unresolved. Any later change of that PR, such as a comment, gives it a new
+update time, and the next tick delivers the merge. A PR whose update time is
+so old that the scan ends before its page is not seen at all.
+
+Unresolved merges and unfinished scans count in the metrics below, a scan with
+the age of its cursor.
 
 The tick verifies closed and merged detail, head and merge commits, trusted
 author and matching head and base repositories. It skips drafts, held PRs,
@@ -932,7 +1001,8 @@ tick tries its unfinished items again. New merges go first. The backlog then
 resumes after the last delivery attempted, whose name is in `.last-delivery`.
 One tick spends at most `merge_budget_s` (default 30) on tracker reads, so a
 slow tracker cannot keep it from the open PRs. Keep the budget well below the
-timeout of the whole tick. Writes always keep the full `timeout_s`. `.read` and
+timeout of the whole tick. Writes keep the full `timeout_s`, except that a
+Forgejo run with a `tick_budget_s` ends them with the run. `.read` and
 `.started` files from earlier versions have no effect.
 
 An exclusive `.pending` receipt is made only around a write and becomes the
@@ -959,12 +1029,36 @@ needs write access to that directory. Each tick replaces the file, with
 
 | Metric | Value |
 | --- | --- |
-| `chaski_merge_unresolved` | merged PRs that still need a pass |
-| `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged, 0 when there are none |
+| `chaski_merge_unresolved` | merged PRs that still need a pass, and scans that are not finished |
+| `chaski_merge_oldest_unresolved_age_seconds` | time since the oldest of them merged or the cursor moved, 0 when there are none |
 | `chaski_merge_last_pass_timestamp_seconds` | end of the last completed pass |
 
 `monitoring/chaski-alerts.yml` alerts when the oldest is over an hour old and
 when passes stop, since the file keeps its last values then.
+
+### Alert when runs keep failing
+
+`chaski-run-streak` runs any scheduled command and counts its failed runs in a
+row. Put it around the whole tick, inside the lock that keeps ticks apart:
+
+```sh
+flock --nonblock --no-fork /var/lib/chaski/merges/forgejo/demo \
+  chaski-run-streak --metrics /var/lib/node_exporter/textfile/chaski-run-forgejo.prom \
+  --name forgejo-pr-lifecycle -- TICK_COMMAND
+```
+
+The command keeps its output and exit code. Any exit code but 0 is a failure,
+and so is a command that cannot start. A run that was killed together with the
+counter is counted when the next one starts. Use one file per name.
+
+| Metric | Value |
+| --- | --- |
+| `chaski_run_consecutive_failures{run}` | failed runs since the last success, 0 after a success |
+| `chaski_run_in_progress{run}` | 1 while the command runs |
+
+`ChaskiRunFailing` in `monitoring/chaski-alerts.yml` fires at three failures in
+a row and clears after the next success. A timer that no longer starts keeps the
+last value, so watch the timer itself separately.
 
 ### Provision the optional merge webhook command
 

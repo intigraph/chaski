@@ -2278,19 +2278,28 @@ def test_merge_no_anonymous_forgejo(monkeypatch):
 
 @pytest.mark.parametrize("change", [{"merged": False}, {"merge_commit_sha": "bad"}, {"number": 15},
                                     {"base": {"repo": {"full_name": "another/project"}}}])
-def test_unverified_merge_keeps_cursor(tmp_path, monkeypatch, change):
+def test_unverified_merge_is_kept_apart_and_delivered_later(tmp_path, monkeypatch, capsys, change):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     merge_inbox=str(tmp_path))
     pl.observe_merges(cfg, NOW)
     cursor, = tmp_path.glob("*.cursor")
-    before = cursor.read_bytes()
     pr = merged_event()["pull_request"]
     at = (NOW + dt.timedelta(seconds=1)).isoformat()
     pr.update(merged_at=at, updated_at=at)
-    monkeypatch.setattr(pl, "_merge_get", lambda cfg, path: dict(pr, **change) if path.endswith("/12") else [pr])
-    pl.observe_merges(cfg, NOW + dt.timedelta(minutes=1))
-    assert cursor.read_bytes() == before
-    assert not list(tmp_path.glob("*.json"))
+    answer = dict(pr, **change)
+    monkeypatch.setattr(pl, "_merge_get", lambda cfg, path: answer if path.endswith("/12") else
+                        [pr] if path.endswith("page=1") else [])
+    for minute in (1, 60):
+        now = NOW + dt.timedelta(minutes=minute)
+        fresh, behind = pl.observe_merges(cfg, now)
+        state = json.loads(cursor.read_bytes())
+        assert state["through"] == now.isoformat() and state["unresolved"] == {"12": at}
+        assert not fresh and behind == {"example/project#12": pl.timestamp(at).timestamp()}
+        assert not list(tmp_path.glob("*.json"))
+        assert "unresolved merge example/project#12: ValueError: in" in capsys.readouterr().err
+    answer = pr
+    assert pl.observe_merges(cfg, now + dt.timedelta(minutes=1))[1] == {}
+    assert len(list(tmp_path.glob("*.json"))) == 1 and "unresolved" not in json.loads(cursor.read_bytes())
 
 
 def test_forgejo_full_inventory_with_overlapping_and_repeated_pages():
@@ -2692,7 +2701,8 @@ def late_merge(sidecar, monkeypatch, tmp_path, request):
 
     def tick():
         now = dt.datetime.now(dt.timezone.utc)
-        pl.drain_merges(cfg, fresh=pl.observe_merges(cfg, now))
+        fresh, behind = pl.observe_merges(cfg, now)
+        pl.drain_merges(cfg, fresh=fresh, behind=behind)
         return len(list(inbox.glob("*.json")))
 
     monkeypatch.setattr(pl, "_merge_get", read)

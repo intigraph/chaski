@@ -17,6 +17,7 @@ class GitHub:
     closed_sort = "sort=updated&direction=desc&per_page=50"
     landing_lane = "pr-risk-arm"
     supports_publications = True
+    tick_budget_s = None  # its reader cannot resume a partial inventory
     supports_deadlines = True
     supports_diff_bound = True
     supports_release_bot = True
@@ -89,6 +90,7 @@ class Forgejo:
     closed_sort = "sort=recentupdate&limit=50"
     landing_lane = "pr-risk-merge"
     supports_publications = False
+    tick_budget_s = 75
     supports_deadlines = False
     supports_diff_bound = False
     supports_release_bot = False
