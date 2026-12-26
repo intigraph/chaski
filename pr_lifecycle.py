@@ -356,38 +356,51 @@ def _read_publication(directory, name):
     return sidecar, json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
 
 
-def _publication(cfg, repo, number, branch, head):
-    """Return ordered items from the controller's final record for this exact publication."""
-    if not cfg.publication_dir or not cfg.provider.supports_publications:
-        return None
+class UnmatchedMerge(RuntimeError):
+    """A job branch merged, but nothing names its items yet. Every pass looks again."""
+
+
+def _published(cfg, repo, number, branch):
+    """Return the ordered items and the head of the controller's final record for this PR."""
     name = branch.removeprefix("wt/")
     if not branch.startswith("wt/") or not _JOB.fullmatch(name):
-        return None
+        raise UnmatchedMerge("the branch does not name a job")
     try:
         sidecar, row = _read_publication(cfg.publication_dir, name)
+    except FileNotFoundError:
+        raise UnmatchedMerge("the job has no publication record") from None
     except (OSError, ValueError, RecursionError):
-        return None
+        raise UnmatchedMerge("the publication record is unreadable") from None
+    mismatch = UnmatchedMerge("the publication record is not final or does not agree with this pull request")
     if not isinstance(row, dict):
-        return None
+        raise mismatch
     if sidecar:
+        head = row.get("head")
         publisher, items = row.get("publisher_job"), row.get("items")
         if (type(row.get("version")) is not int or type(row.get("pr")) is not int
                 or row.get("verified") is not True or row.get("final") is not True
+                or not isinstance(head, str) or not SHA_RE.fullmatch(head)
                 or not isinstance(publisher, str) or not _JOB.fullmatch(publisher)
                 or not isinstance(items, list) or not 1 <= len(items) <= _MAX_TARGETS
                 or not all(isinstance(item, str) and cfg.item_re.fullmatch(item) for item in items)
                 or len(set(items)) != len(items)):
-            return None
+            raise mismatch
         expected = dict(version=1, forge="github", repo=repo, pr=number, branch=branch, head=head,
                         owner_job=name, publisher_job=publisher, items=items, verified=True, final=True)
-        return tuple(items) if row == expected else None
+        if row != expected:
+            raise mismatch
+        return tuple(items), head
 
     receipt = row.get("publication")
     binding = row.get("publication_binding")
     outcome = row.get("end_publication")
     item = row.get("item")
+    if row.get("publication_refusal"):
+        raise UnmatchedMerge("the publication was refused")
+    head = outcome.get("head") if isinstance(outcome, dict) else None
     if (row.get("name") != name or row.get("job") != "task" or row.get("state") != "done"
-            or row.get("forge") != cfg.forge or row.get("repo") != repo or row.get("publication_refusal")
+            or row.get("forge") != cfg.forge or row.get("repo") != repo
+            or not isinstance(head, str) or not SHA_RE.fullmatch(head)
             or not isinstance(item, str) or not cfg.item_re.fullmatch(item)
             or not all(isinstance(r, dict) and type(r.get("pr")) is int and r["pr"] == number
                        for r in (row, receipt, binding, outcome))
@@ -395,8 +408,19 @@ def _publication(cfg, repo, number, branch, head):
             or any(r.get("branch") != branch or r.get("repo") != repo for r in (receipt, binding))
             or receipt.get("verified") is not True or receipt.get("final") is not True
             or outcome.get("state") != "published" or outcome.get("final") is not True):
+        raise mismatch
+    return (item,), head
+
+
+def _publication(cfg, repo, number, branch, head):
+    """Return the recorded items of an open PR only when this exact head was published."""
+    if not cfg.publication_dir or not cfg.provider.supports_publications:
         return None
-    return (item,)
+    try:
+        items, published = _published(cfg, repo, number, branch)
+    except UnmatchedMerge:
+        return None
+    return items if published == head else None
 
 
 def seed_item(cfg: Config, pr: dict, *, lookup=None) -> str | None:
@@ -1516,8 +1540,11 @@ def _merge_get(cfg: Config, path: str):
 
 
 def _github_merge_get(cfg: Config, path: str):
+    timeout = cfg.timeout_s
+    if cfg.read_deadline is not None:
+        timeout = min(timeout, max(0, cfg.read_deadline - time.monotonic()))
     result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
-                            capture_output=True, timeout=cfg.timeout_s, check=False)
+                            capture_output=True, timeout=timeout, check=False)
     if result.returncode or len(result.stdout) > 4_000_000:
         raise RuntimeError("GitHub merge read failed")
     return json.loads(result.stdout)
@@ -1620,7 +1647,7 @@ def observe_merges(cfg: Config, now: dt.datetime):
             since = max(start + dt.timedelta(microseconds=1), through - dt.timedelta(minutes=2))
             deliveries = []
             for event in _recent_merges(cfg, repo, since, now):
-                if list(merge_targets(cfg, event)):
+                if merge_references(cfg, event) is not None:
                     number = event["pull_request"]["number"]
                     deliveries.append((inbox / f"{key}-{number}.json", event))
             for path, event in deliveries:
@@ -1644,14 +1671,18 @@ POST_MERGE = re.compile(
 )
 
 
-def merge_targets(cfg: Config, event: dict):
-    """Consume authenticated pull_request deliveries from the configured forge."""
+def merge_references(cfg: Config, event: dict):
+    """Return the items a merge names in its branch and body, or None if it owes no work.
+
+    Empty means a job branch that names none, so its publication record has to.
+    This makes no external read.
+    """
     if event.get("action") != "closed" or "pull_request" not in event:
-        return
+        return None
     pr = event["pull_request"]
     repo = event["repository"]["full_name"]
     if repo not in cfg.repos or pr.get("merged") is not True or pr.get("state") != "closed":
-        return
+        return None
     number, head, merge = pr["number"], pr["head"]["sha"], pr["merge_commit_sha"]
     if (type(number) is not int or number <= 0 or not SHA_RE.fullmatch(head)
             or not SHA_RE.fullmatch(merge) or pr["base"]["repo"]["full_name"] != repo):
@@ -1660,18 +1691,50 @@ def merge_targets(cfg: Config, event: dict):
     if skipped(cfg, {"author": author["login"], "head_ref": branch,
                      "author_is_bot": author.get("type", "").lower() == "bot",
                      "author_association": cfg.provider.association(pr)}):
-        return
+        return None
     labels = _rest_labels(pr)
     if (labels is None or held(cfg, {"labels": labels}) or pr.get("draft")
             or (pr["head"].get("repo") or {}).get("full_name") != repo):
-        return
+        return None
     refs = "\n".join((branch, (pr.get("body") or "")[:20000]))
-    items = dict.fromkeys(cfg.item_re.findall(refs))
+    items = tuple(dict.fromkeys(cfg.item_re.findall(refs)))
+    return items if items or _JOB_BRANCH.fullmatch(branch) else None
+
+
+def _recorded_items(cfg: Config, repo: str, pr: dict):
+    """The items of the job record when the merged head contains the published one."""
+    if not cfg.publication_dir or not cfg.provider.supports_publications:
+        raise UnmatchedMerge("the branch and body name no item, and there are no publication records")
     # A title alone cannot authorize closure or be displaced by a private item.
-    if (not items and cfg.publication_dir and not pr.get("title_has_item")
-            and not cfg.item_re.search(pr.get("title") or "")):
-        items = _publication(cfg, repo, number, branch, head) or ()
-    for item in items:
+    if pr.get("title_has_item") or cfg.item_re.search(pr.get("title") or ""):
+        raise UnmatchedMerge("only the title names an item")
+    head = pr["head"]["sha"]
+    items, published = _published(cfg, repo, pr["number"], pr["head"]["ref"])
+    if published == head:
+        return items
+    try:
+        found = _merge_get(cfg, f"repos/{repo}/compare/{published}...{head}?per_page=1")
+        status, base = found["status"], found["merge_base_commit"]["sha"]
+        if status not in ("ahead", "identical", "behind", "diverged") or not SHA_RE.fullmatch(base):
+            raise ValueError("invalid comparison")
+    except _MERGE_ERRORS:
+        raise UnmatchedMerge(f"cannot compare the merged head with the published head {published}") from None
+    if status not in ("ahead", "identical") or base != published:
+        raise UnmatchedMerge(f"the merged head does not contain the published head {published}")
+    return items
+
+
+def merge_targets(cfg: Config, event: dict):
+    """Consume authenticated pull_request deliveries from the configured forge.
+
+    Raises UnmatchedMerge for a job branch whose items cannot be established.
+    """
+    items = merge_references(cfg, event)
+    if items is None:
+        return
+    pr, repo = event["pull_request"], event["repository"]["full_name"]
+    number, head, merge = pr["number"], pr["head"]["sha"], pr["merge_commit_sha"]
+    for item in items or _recorded_items(cfg, repo, pr):
         key = event_id(repo, number, head, f"{cfg.forge}:merged:{item}")
         yield item, key, f"{cfg.forge} {repo}#{number} head {head} -> merged {merge}"
 
@@ -2067,20 +2130,20 @@ def drain_merges(cfg: Config, *, fresh=None):
         try:
             payload = path.read_bytes()
             event = json.loads(payload)
-            targets = list(merge_targets(cfg, event))
-            if targets:
+            if merge_references(cfg, event) is not None:
                 pr = event["pull_request"]
                 repo, number = event["repository"]["full_name"], pr["number"]
                 name, merged_at = f"{repo}#{number}", pr.get("merged_at")
-                if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
-                    raise ValueError("ambiguous or incomplete references: "
-                                     + " ".join(item for item, _, _ in targets))
                 complete = False
                 if time.monotonic() >= cfg.read_deadline:
                     postponed += 1
                 else:
                     if path not in fresh:
                         position.write_text(path.name)
+                    targets = list(merge_targets(cfg, event))
+                    if len(targets) > _MAX_TARGETS or len(pr.get("body") or "") >= 20000:
+                        raise ValueError("ambiguous or incomplete references: "
+                                         + " ".join(item for item, _, _ in targets))
                     is_new = fresh.get(path) == hashlib.sha256(payload).digest()
                     complete = apply_merge(
                         cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),

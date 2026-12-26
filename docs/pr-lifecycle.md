@@ -72,7 +72,8 @@ Only a missing sidecar allows lookup of the legacy `<owner_job>.json`.
 The completed task must name one valid item. Its verified final `publication`,
 `publication_binding` and published `end_publication` must agree with the
 observed PR identity. A stale, invalid or unreadable sidecar leaves the PR
-unbound even if the legacy record matches. The reader never enumerates jobs
+unbound even if the legacy record matches. An open PR needs the exact published
+head. A merged one may have later commits, see **Observation and recovery**. The reader never enumerates jobs
 or searches the board to infer a binding.
 
 ### GitHub PRs without a visible work item
@@ -865,6 +866,31 @@ five items or a linked delivery at the 20,000-character body cutoff are logged
 and retained before any tracker access. A title alone
 cannot close an item. When no explicit reference exists, the same optional
 private lookup can supply up to five merge targets under the same closure rules.
+
+For a merge, the published head in the record must be the merged head or an
+ancestor of it, so a commit pushed after the job ended does not lose the item.
+When the two differ, the tick reads
+`repos/OWNER/REPO/compare/PUBLISHED...MERGED` once per pass, within
+`merge_budget_s`. Only `ahead` or `identical` with the published head as merge
+base is a match. Admit that read on the same origin.
+
+A merge from a job branch (`wt/<job>`) that names no item in its branch or body
+and has no match is never dropped. It stays in the inbox as an unresolved merge,
+counts in the metrics below, and every pass looks again. No item is written. The
+log line gives the reason:
+
+| Reason | What settles it |
+| --- | --- |
+| `the job has no publication record`, `... is unreadable`, `... is not final or does not agree with this pull request`, `the publication was refused` | a final record for this pull request |
+| `cannot compare the merged head with the published head ...` | the next readable comparison |
+| `the merged head does not contain the published head ...` | the branch was rewritten: a record of the new head, or a person |
+| `only the title names an item` | a person |
+| `the branch and body name no item, and there are no publication records` | a person. This includes every such merge on Forgejo, which has no record lookup |
+
+To settle one by hand, finish the item in the tracker and then remove the
+`*-<number>.json` delivery of that pull request from the inbox. Merges from
+other branches without an item are ignored, as are held ones.
+
 The tick atomically publishes private (0600) JSON
 deliveries before advancing the cursor, then drains them before listing
 open PRs. Existing authenticated deliveries must include head and base
@@ -922,6 +948,7 @@ Log lines name the repository, PR number, item and reason:
 ```text
 pr-lifecycle: unresolved merge example/project#12 demo-ab: TrackerReadError: tracker show failed, ...
 pr-lifecycle: skipped merge reference example/project#12 demo-exec: not in the tracker
+pr-lifecycle: unresolved merge example/project#14: UnmatchedMerge: the job has no publication record
 ```
 
 Set the optional `merge_metrics` to an absolute `.prom` path in the
@@ -987,7 +1014,7 @@ python -I -m merge_webhook --forge forgejo --config /etc/chaski/forgejo.yaml --s
 ```
 
 Require `pull_request`, a closed merged PR matching the tick's targeting
-policy and a signed `pull_request.merged_at` within five minutes past or
+policy (an item in the branch or body, or a job branch) and a signed `pull_request.merged_at` within five minutes past or
 30 seconds future. Keep clocks synchronized. No backfill. Confirm actual
 header and payload shapes before activation. Never substitute compatibility
 headers or relax signature verification. Suppress request, header, body,

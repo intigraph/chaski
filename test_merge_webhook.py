@@ -210,3 +210,12 @@ def test_lost_binding_preserves_queued_event(route):
     with pytest.raises(FileNotFoundError):
         pl.drain_merges(pl.load_config(route.config))
     assert len(list(route.inbox.glob("*.json"))) == 1
+
+
+def test_job_branch_without_an_item_is_admitted_without_forge_access(route, monkeypatch):
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: pytest.fail("unexpected forge access"))
+    route.pr["head"]["ref"] = "fix/no-item"
+    assert route.send() == 1
+    route.pr["head"]["ref"] = "wt/eph-task-test-12"
+    assert route.send() == 0
+    assert len(list(route.inbox.glob("webhook-*.json"))) == 1

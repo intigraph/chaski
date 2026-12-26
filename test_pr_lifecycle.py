@@ -7,6 +7,7 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2381,6 +2382,11 @@ publication_dir: {tmp_path}
     return cfg, opened, event, path
 
 
+def assert_unmatched(cfg, event, reason=""):
+    with pytest.raises(pl.UnmatchedMerge, match=reason):
+        list(pl.merge_targets(cfg, event))
+
+
 def test_publication_private_binding(publication, monkeypatch):
     cfg, opened, event, path = publication
     inventory = opened.copy()
@@ -2403,7 +2409,7 @@ def test_publication_private_binding(publication, monkeypatch):
     assert list(pl.merge_targets(cfg, event)) == [target]
     assert pl.seed_item(cfg, dict(opened, title="Fix demo-xy")) == "demo-xy"
     event["pull_request"]["title"] = "Fix demo-xy"
-    assert not list(pl.merge_targets(cfg, event))
+    assert_unmatched(cfg, event, "only the title")
     event["pull_request"]["body"] = "Closes demo-cd"
     assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-cd"]
     event["pull_request"]["labels"] = [{"name": "hold"}]
@@ -2427,7 +2433,7 @@ def test_publication_mismatch_preserves_triage(publication, field, value):
     task, due = pl.records(cfg, [opened], NOW)
     assert task["action"]["reason"] == "unbound-triage" and task["action"]["item"] is None
     assert due["evidence"] == "unbound-triage-due"
-    assert not list(pl.merge_targets(cfg, event))
+    assert_unmatched(cfg, event)
 
 
 def test_publication_trust_and_unavailable_evidence(publication):
@@ -2520,7 +2526,7 @@ def test_publication_invalid_sidecar_blocks_legacy(sidecar, change):
     cfg, opened, event, path, row = sidecar
     path.write_text(json.dumps(dict(row, **change)))
     assert pl.seed_item(cfg, opened) is None
-    assert not list(pl.merge_targets(cfg, event))
+    assert_unmatched(cfg, event, "publication record")
 
 
 def test_publication_unsafe_sidecar(sidecar, monkeypatch):
@@ -2553,10 +2559,10 @@ def test_publication_sidecar_precedence(sidecar):
     assert pl.seed_item(cfg, dict(opened, body="demo-xy")) == "demo-xy"
     assert pl.seed_item(cfg, dict(opened, cross_repository=True)) is None
     assert pl.seed_item(cfg, dict(opened, author="stranger")) is None
-    assert not list(pl.merge_targets(replace(cfg, forge="forgejo"), event))
+    assert_unmatched(replace(cfg, forge="forgejo"), event, "no publication records")
     pr_data = event["pull_request"]
     pr_data["title_has_item"] = True
-    assert not list(pl.merge_targets(cfg, event))
+    assert_unmatched(cfg, event, "only the title")
     pr_data["body"] = "Closes demo-xy"
     assert [t[0] for t in pl.merge_targets(cfg, event)] == ["demo-xy"]
     pr_data.update(body="", title_has_item=False, labels=[{"name": "hold"}])
@@ -2651,6 +2657,147 @@ def metric(cfg, name):
             if line.startswith(f"chaski_merge_{name}{{")]
     assert f'forge="{cfg.forge}",graph="{cfg.graph}"' in row
     return float(row.split()[-1])
+
+
+@pytest.fixture(params=["sidecar", "legacy"])
+def late_merge(sidecar, monkeypatch, tmp_path, request):
+    """A job branch merged at H2 after its job published H1, seen by the tick's own scan."""
+    cfg, _, event, path, row = sidecar
+    if request.param == "legacy":
+        path.unlink()
+        path = path.with_name(f"{row['owner_job']}.json")
+    else:
+        path.write_text(json.dumps(dict(row, items=["demo-ab"])))
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    cfg = replace(cfg, merge_inbox=str(inbox), merge_metrics=str(tmp_path / "merges.prom"),
+                  graph="https://tracker.example/demo", keep_open_labels=frozenset({"later"}))
+    start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)
+    pl.observe_merges(cfg, start)
+    merged = event["pull_request"]
+    at = (start + dt.timedelta(seconds=5)).isoformat()
+    merged["head"]["sha"] = H2
+    merged.update(merged_at=at, updated_at=at)
+    compares = []
+
+    def read(config, api):
+        if api.endswith("/12"):
+            return merged
+        if "/compare/" in api:
+            compares.append(api)
+            if isinstance(state.compare, Exception):
+                raise state.compare
+            return state.compare
+        return [merged] if api.endswith("page=1") else []
+
+    def tick():
+        now = dt.datetime.now(dt.timezone.utc)
+        pl.drain_merges(cfg, fresh=pl.observe_merges(cfg, now))
+        return len(list(inbox.glob("*.json")))
+
+    monkeypatch.setattr(pl, "_merge_get", read)
+    tracker = Tracker(merge_row("demo-ab"))
+    monkeypatch.setattr(pl, "tracker", tracker)
+    state = SimpleNamespace(cfg=cfg, path=path, tick=tick, tracker=tracker, compares=compares, merged=merged,
+                            compare=dict(status="ahead", merge_base_commit=dict(sha=H1)))
+    return state
+
+
+@pytest.mark.parametrize("labels, write", [([], "close"), (["later"], "comments")])
+def test_a_later_commit_still_finishes_the_item(late_merge, labels, write):
+    m = late_merge
+    m.tracker.rows["demo-ab"]["labels"] = labels
+    assert m.tick() == 0
+    assert [w[:2] for w in m.tracker.writes] == [(write, "demo-ab")]
+    assert m.compares == [f"repos/example/project/compare/{H1}...{H2}?per_page=1"]
+    assert metric(m.cfg, "unresolved") == 0
+
+
+def test_a_rewritten_branch_stays_unresolved(late_merge, capsys):
+    m = late_merge
+    m.compare = dict(status="diverged", merge_base_commit=dict(sha="c" * 40))
+    for _ in range(2):
+        assert m.tick() == 1
+        err = capsys.readouterr().err
+        assert "unresolved merge example/project#12: UnmatchedMerge: the merged head does not contain" in err
+        assert metric(m.cfg, "unresolved") == 1
+        assert metric(m.cfg, "oldest_unresolved_age_seconds") > 3000
+    assert not m.tracker.calls
+    # The controller's record of the rewritten head settles it.
+    m.path.write_text(m.path.read_text().replace(H1, H2))
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")]
+    assert len(m.compares) == 2
+
+
+@pytest.mark.parametrize("broken", [
+    RuntimeError("GitHub merge read failed"), pl.subprocess.TimeoutExpired(["gh"], 1), {}, [],
+    dict(status="unknown", merge_base_commit=dict(sha=H1)), dict(status="ahead", merge_base_commit=None),
+])
+def test_an_unreadable_comparison_is_tried_again(late_merge, capsys, broken):
+    m = late_merge
+    good, m.compare = m.compare, broken
+    assert m.tick() == 1
+    assert "UnmatchedMerge: cannot compare the merged head" in capsys.readouterr().err
+    assert metric(m.cfg, "unresolved") == 1 and not m.tracker.calls
+    m.compare = good
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")]
+
+
+def test_the_ahead_claim_needs_the_published_head_as_base(late_merge):
+    late_merge.compare = dict(status="ahead", merge_base_commit=dict(sha="c" * 40))
+    assert late_merge.tick() == 1
+    assert not late_merge.tracker.calls
+
+
+def test_a_job_merge_waits_for_its_record(late_merge, capsys):
+    m = late_merge
+    record = m.path.read_text()
+    legacy = m.path.name.endswith(".binding-v1.json") and m.path.with_name(
+        m.path.name.replace(".binding-v1", ""))
+    if legacy:
+        legacy.unlink()
+    m.path.unlink()
+    assert m.tick() == 1
+    assert "UnmatchedMerge: the job has no publication record" in capsys.readouterr().err
+    m.path.write_text(json.dumps(dict(json.loads(record), publication_refusal="no")))
+    m.path.chmod(0o600)
+    assert m.tick() == 1
+    assert "UnmatchedMerge: the publication" in capsys.readouterr().err
+    m.path.write_text(record)
+    assert not m.tracker.calls
+    assert m.tick() == 0
+    assert m.tracker.writes == [("close", "demo-ab")]
+
+
+def test_no_comparison_without_read_time(late_merge):
+    m = late_merge
+    pl.observe_merges(m.cfg, dt.datetime.now(dt.timezone.utc))
+    pl.drain_merges(replace(m.cfg, merge_budget_s=0))
+    assert not m.compares and metric(m.cfg, "unresolved") == 1
+
+
+@pytest.mark.parametrize("labels, branch", [([{"name": "hold"}], None), ([], "fix/something")])
+def test_held_or_ordinary_merges_are_still_ignored(late_merge, labels, branch):
+    m = late_merge
+    m.merged["labels"] = labels
+    m.merged["head"]["ref"] = branch or m.merged["head"]["ref"]
+    assert m.tick() == 0
+    assert metric(m.cfg, "unresolved") == 0 and not m.compares
+
+
+def test_job_branch_without_an_item_is_not_silent(merge_drain, monkeypatch, capsys):
+    cfg, delivery, _ = merge_drain
+    event = merged_event()
+    event["pull_request"].update(title="Fix", body="")
+    event["pull_request"]["head"]["ref"] = "wt/eph-task-test-12"
+    delivery.write_text(json.dumps(event))
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    for _ in range(2):
+        pl.drain_merges(cfg)
+        assert delivery.exists() and metric(cfg, "unresolved") == 1
+        assert "UnmatchedMerge: the branch and body name no item" in capsys.readouterr().err
 
 
 def test_failed_merge_read_then_success(merge_drain, capsys):
