@@ -1794,18 +1794,28 @@ def test_tracker_rejects_bad_output(monkeypatch, rc, stderr, error):
         pl.tracker(CFG, "show", "demo-aa")
 
 
-@pytest.mark.parametrize("body", ["demo-bb demo-cc demo-dd demo-ee demo-ff", "x" * 20000 + " demo-bb"])
-def test_merge_ambiguous_retained(tmp_path, monkeypatch, capsys, body):
-    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"}, merge_inbox=str(tmp_path))
-    event = merged_event()
-    event["pull_request"]["body"] = body
-    delivery = tmp_path / "event.json"
-    delivery.write_text(json.dumps(event))
-    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
-    pl.drain_merges(cfg)
-    assert json.loads(delivery.read_text()) == event
-    assert "ambiguous" in capsys.readouterr().err
-    assert not list((tmp_path / "receipts").iterdir())
+def extra_items(count):
+    return " ".join(f"demo-{n:02d}" for n in range(count))
+
+
+@pytest.mark.parametrize("body,reason,count", [(extra_items(5), "too many items", 6),
+                                               ("x" * 20000, "text too long", 1)], ids=["six", "long"])
+def test_settled_merge(merge_drain, capsys, body, reason, count):
+    cfg, delivery, drain = merge_drain
+    drain(lambda *args: pytest.fail("unexpected tracker access"), body, passes=3)
+    assert not delivery.exists()
+    assert metric(cfg, "unresolved") == metric(cfg, "oldest_unresolved_age_seconds") == 0
+    receipt, = (delivery.parent / "receipts").glob("*.settled")
+    row = json.loads(receipt.read_bytes())
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert row == dict(repo=cfg.repos[0], number=12, head=H1, forge=cfg.forge, reason=reason,
+                       count=count, time=row["time"], notice="logged")
+    assert row["time"] > 0
+    assert f'reason="{reason}"}} 1' in Path(cfg.merge_metrics).read_text()
+    drain(lambda *args: pytest.fail("unexpected tracker access"), body)
+    assert not delivery.exists()
+    assert capsys.readouterr().err.count("close the finished items by hand") == 1
+
 
 
 @pytest.mark.parametrize("count", [2, 5])
@@ -3459,3 +3469,103 @@ def test_unreadable_receipt_blocks_only_its_item(retained_merge, monkeypatch, ch
     assert delivery.exists()
     assert tracker.writes == [("close", "demo-bb"), ("close", "demo-cc")]
     assert {p: p.read_bytes() for p in before} == before
+
+
+@pytest.mark.parametrize("phase", ["before", "after", "timeout"])
+def test_settlement_survives_interrupted_notice(merge_drain, monkeypatch, phase):
+    cfg, delivery, _ = merge_drain
+    cfg = replace(cfg, repo_lanes={cfg.repos[0]: "project"}, lane_leads={"project": "maintainer"},
+                  forgejo_url="https://example.invalid")
+    event = merged_event()
+    event["pull_request"]["body"] = extra_items(5)
+    delivery.write_text(json.dumps(event))
+    sends = []
+
+    def send(command, **kwargs):
+        assert command[:5] == ["st", "inbox", "broadcast", "--to", "maintainer"]
+        if phase == "before":
+            raise SystemExit
+        sends.append(kwargs["input"])
+        if phase == "after":
+            raise SystemExit
+        raise pl.subprocess.TimeoutExpired(command, 1)
+
+    monkeypatch.setattr(pl.subprocess, "run", send)
+    monkeypatch.setattr(pl, "tracker", lambda *args: pytest.fail("unexpected tracker access"))
+    if phase == "timeout":
+        pl.drain_merges(cfg)
+    else:
+        with pytest.raises(SystemExit):
+            pl.drain_merges(cfg)
+        assert delivery.exists()
+    pl.drain_merges(cfg)
+    assert not delivery.exists() and metric(cfg, "unresolved") == 0
+    receipt, = (delivery.parent / "receipts").glob("*.settled")
+    assert "uncertain" in json.loads(receipt.read_bytes())["notice"]
+    assert len(sends) == int(phase != "before")
+    if sends:
+        segment = "pulls" if cfg.forge == "forgejo" else "pull"
+        assert f"/{segment}/12 names 6 items, close the finished items by hand" in sends[0]
+
+
+def test_settlement_identity_and_scan(merge_drain, monkeypatch, capsys):
+    cfg, delivery, drain = merge_drain
+    drain(lambda *args: pytest.fail("unexpected tracker access"), extra_items(5))
+    merged = merged_event()["pull_request"]
+    merged.update(merged_at=NOW.isoformat(), updated_at=NOW.isoformat(), body=extra_items(5))
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: pytest.fail("settled merge detail read"))
+    assert list(pl._verified_merges(cfg, cfg.repos[0], [(12, merged)], {}, NOW)) == [(12, None)]
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: merged)
+    assert list(pl._verified_merges(cfg, cfg.repos[0], [(12, None)], {}, NOW)) == [(12, None)]
+    for number, head in [(12, H2), (13, H1)]:
+        merged["number"] = number
+        merged["head"]["sha"] = head
+        _, event = next(pl._verified_merges(cfg, cfg.repos[0], [(number, merged)], {}, NOW))
+        delivery.write_text(json.dumps(event))
+        pl.drain_merges(cfg)
+        assert not delivery.exists()
+    assert capsys.readouterr().err.count("close the finished items by hand") == 3
+    assert 'reason="too many items"} 3' in Path(cfg.merge_metrics).read_text()
+
+
+def test_settled_merge_does_not_mask_failure(merge_drain):
+    cfg, delivery, drain = merge_drain
+    now = dt.datetime.now(dt.timezone.utc)
+    tracker = Tracker(merge_row("demo-aa"), failures={("show", "demo-aa"): TimeoutError()})
+    drain(tracker, extra_items(5), number=13, merged_at=(now - dt.timedelta(days=3)).isoformat())
+    drain(tracker, merged_at=(now - dt.timedelta(hours=2)).isoformat())
+    assert delivery.exists() and not tracker.writes
+    assert metric(cfg, "unresolved") == metric(cfg, "unresolved_new") == 1
+    assert metric(cfg, "oldest_unresolved_age_seconds") == pytest.approx(7200, abs=60)
+
+
+def test_open_reference_warning(merge_drain, monkeypatch):
+    cfg, _, _ = merge_drain
+    cfg = replace(cfg, forgejo_url="https://example.invalid")
+    pl.drain_merges(cfg)
+    messages = []
+
+    def github(command, **kwargs):
+        assert "POST" in command and command[-3].endswith("/issues/12/comments")
+        messages.append(command[-1].removeprefix("body="))
+
+    def post(req, timeout):
+        assert req.get_method() == "POST" and req.full_url.endswith("/issues/12/comments")
+        messages.append(json.loads(req.data)["body"])
+        raise TimeoutError
+
+    monkeypatch.setattr(pl.subprocess, "run", github)
+    monkeypatch.setenv(cfg.forgejo_token_env, "test")
+    monkeypatch.setattr(pl.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=post))
+    merged = merged_event()["pull_request"]
+    pull = pr(repo=cfg.repos[0], number=12, author="dev", head_ref=merged["head"]["ref"])
+    pull.update(body=extra_items(4))
+    pl.warn_open(cfg, [pull])
+    assert not messages
+    for count, head in [(5, H1), (5, H1), (6, H2), (4, H2)]:
+        pull.update(body=extra_items(count), head=head, head_ref_oid=head)
+        pl.warn_open(cfg, [pull])
+    message, = messages
+    assert "6 distinct items" in message and "5" in message
+    assert "nothing will be closed automatically" in message and "Keep only" in message
+    assert not cfg.item_re.search(message)
