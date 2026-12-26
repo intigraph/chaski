@@ -34,6 +34,8 @@ def unique(pairs):
 
 
 def parse(cfg, line, private):
+    if not line.startswith("hold-v1 "):
+        raise ValueError
     doc = json.loads(line.removeprefix("hold-v1 "), object_pairs_hook=unique)
     if not isinstance(doc, dict) or set(doc) != {"owner", "kind", "reason", "until"}:
         raise ValueError
@@ -141,13 +143,24 @@ def describe(cfg, settings, pr, now, online):
     return hold
 
 
+def confirm(cfg, pr):
+    """Fence supplemental reads against a moving PR or a label reset."""
+    current = pl._merge_get(cfg, f"repos/{pr['repo']}/pulls/{pr['number']}")
+    if (current["number"] != pr["number"] or current["head"]["sha"] != pr["head"]
+            or current["state"] != "open" or current["draft"] is not pr["draft"]
+            or pl.timestamp(current["updated_at"]) != pl.timestamp(pr["updated_at"])
+            or sorted(pl._rest_labels(current)) != sorted(pr["labels"])):
+        raise ValueError
+    return current
+
+
 def workflow(cfg, pr, online):
     if cfg.forge != "forgejo" or not online:
         return pr.get("workflow_change")
     root = f"repos/{pr['repo']}/pulls/{pr['number']}"
     files = pl._forgejo_get(cfg, root + "/files?limit=50&page=1")
-    current = pl._forgejo_get(cfg, root)
-    if (current["head"]["sha"] != pr["head"] or not isinstance(files, list) or not files
+    current = confirm(cfg, pr)
+    if (not isinstance(files, list) or not files
             or len(files) != current["changed_files"]):
         return None
     for file in files:
@@ -188,7 +201,7 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
             return result("notify", "repository freeze")
         if hold.kind in PROTECTED:
             return result("notify", hold.kind)
-        if (row["class"] == "not-judged" and pl.skipped(cfg, {**pr, "draft": False})
+        if (pl.skipped(cfg, {**pr, "draft": False})
                 or not pl.SHA_RE.fullmatch(pr.get("head") or "") or pr.get("head_ref_oid") != pr["head"]
                 or pr.get("merged", False) is not False or pr.get("state", "open") not in ("open", "OPEN")
                 or not pr.get("updated_at") or not pr.get("checks_complete")):
@@ -204,7 +217,7 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
         conflict = pr.get("mergeable") in (False, "CONFLICTING") or pr.get("merge_state") == "DIRTY"
         if not conflict and pr.get("mergeable") not in (True, "MERGEABLE"):
             return unknown("mergeability unknown")
-        if not approved and (state == "red" or conflict or held):
+        if not approved and (state == "red" or conflict):
             if hold.kind == "workflow" or workflow(cfg, pr, online) is not False:
                 return result("notify", "workflow approval required or files unknown")
         if conflict or state == "red":
@@ -214,6 +227,8 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
                 return result("nothing", "job in progress")
             if repairs[repo] >= 3:
                 return result("nothing", "daily repair cap")
+            if online and held:
+                confirm(cfg, pr)
             repairs[repo] += 1
             return result("repair", "conflict" if conflict else "required check failed")
         if not held:
@@ -225,11 +240,15 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
         if not hold.ended:
             return result("nothing", "hold running")
         if not approved:
+            if hold.kind == "workflow" or pr.get("workflow_change") is True:
+                return result("notify", "workflow approval required")
             return result("notify", "head approval missing")
         if pr.get("draft") is not False:
             return result("notify", "draft")
         if state != "green" or pr.get("merge_state") == "BEHIND":
             return result("notify", "checks pending or behind")
+        if online:
+            confirm(cfg, pr)
         return result("lift", "end reached and approved")
     except pl.ReadDeadline:
         return unknown("read budget exhausted")
@@ -237,4 +256,4 @@ def project(cfg, settings, pr, row, now, online, live, repairs):
             subprocess.SubprocessError, OverflowError, RecursionError):
         if online and cfg.read_deadline is not None and time.monotonic() >= cfg.read_deadline:
             return unknown("read budget exhausted")
-        return unknown("hold evidence unreadable")
+        return unknown("repository freeze" if repo in settings.freeze else "hold evidence unreadable")

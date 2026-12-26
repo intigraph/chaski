@@ -836,6 +836,77 @@ against the hourly tick cap. Raise `max_prs_per_repo` in the forge configs
 for a backlog run so the census covers every open PR; a truncated list is
 reported on stderr.
 
+### Preview hold endings
+
+Set these keys in the backstop settings and run `--backlog`. Leave
+`hold_end` at its default `off` to retain the original seven columns.
+List mode refuses `--execute`. It sends no notices, changes no labels and
+writes no ledger entries. It leaves the scheduled tick unchanged.
+
+```yaml
+hold_end: list
+hold_start: "2026-01-01T00:00:00Z"
+hold_gate: hold
+freeze: []
+private_repos: []
+```
+
+Use the actual rollout instant for `hold_start`. An undated rollout treats
+all uncommented holds as legacy. The two lists use `owner/name` for GitHub
+and `forgejo:owner/name` for Forgejo. Set `hold_gate` to the exact check
+name that fails while the label is present.
+
+After applying the `hold` label, a trusted author can put this on the
+**first line** of a PR comment.
+
+```text
+hold-v1 {"owner":"lead","kind":"order","reason":"Land the prerequisite first.","until":{"pr":"example/widget#12"}}
+```
+
+Each field must occur exactly once. Use one line of JSON.
+
+* `owner` is a role, one of `author`, `lead` or `administrator`.
+* `kind` is `order`, `window`, `review`, `workflow`, `security`, `permissions`,
+  `credentials` or `decision`. Deployment stops are separate.
+* `reason` is one sentence of at most 200 characters. Keep tracker IDs,
+  hosts and personal names out of it. The reader checks configured names
+  and prefixes and never copies the sentence into the report.
+* `until` has one key. Use `{"time":"2026-01-02T10:00Z"}` within 24 hours
+  of posting, `{"pr":"example/widget#12"}` for a merge on the same forge,
+  or `{"item":"ID"}` for closure in the configured tracker, only in a
+  repository listed in `private_repos`. PR and item waits expire after
+  24 hours even if still open. Renew with a fresh comment and reason.
+  Only `decision` can use `{"decision":true}`.
+
+The newest trusted marker strictly after the latest label application
+wins. A malformed newest marker, tied times, incomplete history or an
+exhausted read budget gives `unknown`. The reader reuses lifecycle
+comments and checks the label history only for held PRs. Supplemental
+reads share the lifecycle `merge_budget_s` time allowance across rows,
+bounded by any earlier read or tick deadline. Each call has at most 20
+seconds. A full 100-event GitHub page or an incomplete Forgejo timeline
+cannot establish the latest label change.
+
+The extra TSV columns are `hold_owner`, `hold_kind`, `hold_until`,
+`hold_state`, `would` and `would_reason`. A dash means inapplicable.
+States are `running`, `overdue`, `no-comment` and `unknown`. Review
+`notify` and `no-comment` rows immediately. Only an uncommented hold set
+strictly after rollout gets a 12-hour deadline. Older ones stay listed.
+
+* `lift` requires an elapsed deadline, approval on the exact head, green
+  required checks excluding the hold gate, and a mergeable, current PR.
+  Drafts stay listed because the reader cannot prove why they are drafts.
+* `repair` covers conflicts and red required checks even during a hold.
+  Supply `--jobs` for a fresh snapshot of running and queued work. Missing
+  job evidence prevents a repair. Supply `--ledger` to count previous
+  fixes and rebases against the three per repository per UTC day. Without
+  a ledger the cap applies to the preview alone.
+* Security, permissions, credentials, decisions, frozen repositories,
+  operator holds and other hold labels require attention. Workflow holds
+  and workflow changes need exact-head approval. Unreadable evidence
+  cannot authorize a lift or repair. `nothing` includes ordinary running
+  holds, occupied jobs and exhausted repair slots.
+
 ## Close tracked work on merge
 
 ### Deployment admission contract

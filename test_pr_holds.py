@@ -109,6 +109,9 @@ def test_bounded_reads_and_exact_target(monkeypatch, forge):
     def get(cfg, path):
         calls.append(path)
         assert cfg.timeout_s <= 20 and cfg.read_deadline
+        if path.endswith("/pulls/7"):
+            return {"number": 7, "head": {"sha": H1}, "state": "open", "draft": False,
+                    "updated_at": AT, "labels": [{"name": "hold"}]}
         if "/pulls/" in path:
             assert path.endswith("/pulls/12")
             return {"number": 12, "base": {"repo": {"full_name": REPO}}, "merged": True}
@@ -124,7 +127,7 @@ def test_bounded_reads_and_exact_target(monkeypatch, forge):
     p = pull(forge=forge, comments=[comment("order", {"pr": REPO + "#12"})])
     rows = report(p, pull(forge=forge, number=123, labels=[]), cfg=cfg, network=True)
     assert [r["would"] for r in rows] == ["lift", "nothing"]
-    assert len(calls) == (2 if forge == "github" else 3)
+    assert len(calls) == (3 if forge == "github" else 4)
     monkeypatch.setattr(pl, "_merge_get", lambda *_: {"number": 123})
     assert report(p, cfg=cfg, network=True)[0]["hold_state"] == "unknown"
 
@@ -147,3 +150,39 @@ def test_settings(tmp_path):
     path.write_text("hold_end: execute\n")
     with pytest.raises(pl.ConfigError):
         bs.load_settings(path)
+
+
+def test_private_item_and_expiry():
+    cfg = replace(CFG, item_prefixes=("example",))
+    token = cfg.item_prefixes[0] + "-" + "ab"
+    p = pull(comments=[comment("order", {"item": token})], hold_target_closed=True)
+    assert report(p, cfg=cfg)[0]["hold_state"] == "unknown"
+    assert report(p, cfg=cfg, private_repos={REPO})[0]["would"] == "lift"
+    p["hold_target_closed"] = False
+    assert report(p, cfg=cfg, private_repos={REPO})[0]["hold_state"] == "running"
+    p["hold_since"] = "2026-12-15T17:00Z"
+    p["comments"][0]["at"] = "2026-12-15T18:00Z"
+    assert report(p, cfg=cfg, private_repos={REPO})[0]["would"] == "lift"
+
+
+def test_prior_repairs_are_counted_without_writing(tmp_path):
+    jobs, ledger = tmp_path / "jobs", tmp_path / "ledger"
+    jobs.write_text(snapshot())
+    original = "".join(json.dumps({"repo": REPO, "forge": "github", "pr": n, "action": "fix",
+                                   "observed_at": AT, "event_id": str(n)}) + "\n" for n in range(3))
+    ledger.write_text(original)
+    row = report(pull(checks=RED), jobs=jobs, ledger=ledger)[0]
+    assert row["would_reason"] == "daily repair cap"
+    assert ledger.read_text() == original
+
+
+def test_label_reset_and_head_movement(monkeypatch):
+    def get(cfg, path):
+        if "/pulls/" in path:
+            return {"number": 7, "head": {"sha": H2}, "updated_at": AT}
+        return [{"event": "labeled", "created_at": LABEL, "label": {"name": "hold"}}]
+
+    monkeypatch.setattr(pl, "_github_merge_get", get)
+    assert report(pull(), network=True)[0]["hold_state"] == "unknown"
+    row = report(pull(hold_since="2026-12-16T08:00Z"))[0]
+    assert (row["hold_state"], row["would"]) == ("no-comment", "notify")
