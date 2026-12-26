@@ -21,6 +21,13 @@ try:
 finally:
     sys.dont_write_bytecode = _previous_bytecode
 
+# The release job is stopped after 2700 seconds. All reads and pauses end within
+# WAIT_SECONDS, so checkout and verification keep a 300 second margin and the
+# job reports the last read instead of being cancelled.
+WAIT_SECONDS = 2400
+READ_SECONDS = 45
+PAUSE_SECONDS = 30
+
 
 def verify(folder, tag, revision):
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.-]+)?", tag) or not re.fullmatch("[0-9a-f]{40}", revision):
@@ -60,14 +67,19 @@ def verify(folder, tag, revision):
     return expected
 
 
-def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
+def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run, clock=time.monotonic):
     if not re.fullmatch(r"v\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.-]+)?", tag) or not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("invalid release identity before lookup")
     stem = "chaski-" + tag + "-repository.pendant.tar.gz"
+    names = [stem, stem + ".sha256", stem + ".provenance.json"]
     last_read = "not attempted"
+    deadline = clock() + WAIT_SECONDS
     for number in range(attempts):
         with tempfile.TemporaryDirectory(prefix="repository-pendant-readback-") as temp:
             folder = Path(temp)
+            remaining = deadline - clock()
+            if remaining <= 0:
+                break
             try:
                 result = run(
                     [
@@ -79,30 +91,38 @@ def wait(tag, revision, attempts=80, pause=time.sleep, run=subprocess.run):
                         publisher.REPOSITORY,
                         "--dir",
                         temp,
-                        "--pattern",
-                        stem,
-                        "--pattern",
-                        stem + ".sha256",
-                        "--pattern",
-                        stem + ".provenance.json",
+                        *(arg for name in names for arg in ("--pattern", name)),
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=45,
+                    timeout=min(READ_SECONDS, remaining),
                 )
                 last_read = "exit=" + str(result.returncode)
-                if result.returncode == 0:
-                    return verify(folder, tag, revision)
-                # Report a fixed category without echoing authenticated CLI output.
-                detail = result.stderr.lower()
-                for marker in ("no assets", "no matches", "release not found", "http 403", "http 404"):
-                    if marker in detail:
-                        last_read += " (" + marker + ")"
-                        break
+                if result.returncode != 0:
+                    # Report a fixed category without echoing authenticated CLI output.
+                    detail = result.stderr.lower()
+                    for marker in ("no assets", "no matches", "release not found", "http 403", "http 404"):
+                        if marker in detail:
+                            last_read += " (" + marker + ")"
+                            break
             except subprocess.TimeoutExpired:
+                result = None
                 last_read = "read timeout"
-        if number + 1 < attempts:
-            pause(30)
+            # A download can succeed with only the assets uploaded so far. Retry
+            # that in a new folder; a complete set is verified once and any
+            # integrity refusal is final.
+            missing = [name for name in names if not (folder / name).is_file()]
+            if missing:
+                last_read += "; missing " + ", ".join(missing)
+            elif result is not None and result.returncode == 0:
+                if clock() > deadline:
+                    last_read = "download completed after deadline"
+                    break
+                return verify(folder, tag, revision)
+        # Pause only when a full read still fits before the deadline.
+        if number + 1 == attempts or deadline - clock() < PAUSE_SECONDS + READ_SECONDS:
+            break
+        pause(PAUSE_SECONDS)
     raise ValueError("repository pendant unverified after bounded trusted-producer wait; " + last_read)
 
 
