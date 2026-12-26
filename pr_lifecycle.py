@@ -1907,6 +1907,13 @@ def _verified_merges(cfg: Config, repo: str, rows, unresolved: dict, now: dt.dat
     failed = 0
     for number, row in rows:
         try:
+            # An overlap scan can recognize a settled head without a second detail read.
+            listed_head = (row or {}).get("head") or {}
+            if (isinstance(listed_head, dict) and listed_head.get("sha")
+                    and _settlement(cfg, repo, number, listed_head["sha"]).exists()):
+                unresolved.pop(str(number), None)
+                yield number, None
+                continue
             event = _merge_event(cfg, repo, number, row)
             wanted = (merge_references(cfg, event) is not None
                       and not _settlement(cfg, repo, number, event["pull_request"]["head"]["sha"]).exists())
@@ -2593,8 +2600,12 @@ def _post_warning(cfg, repo, number, message, timeout):
         headers = {"Authorization": f"token {os.environ[cfg.forgejo_token_env]}", "Content-Type": "application/json"}
         req = urllib.request.Request(cfg.forgejo_url.rstrip("/") + "/api/v1/" + path,
                                      data=json.dumps({"body": message}).encode(), headers=headers)
-        with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout):
-            pass
+
+        def post():
+            with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout):
+                pass
+
+        _within(timeout, post)
     return "sent"
 
 

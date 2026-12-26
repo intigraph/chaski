@@ -3513,8 +3513,10 @@ def test_settlement_identity_and_scan(merge_drain, monkeypatch, capsys):
     drain(lambda *args: pytest.fail("unexpected tracker access"), extra_items(5))
     merged = merged_event()["pull_request"]
     merged.update(merged_at=NOW.isoformat(), updated_at=NOW.isoformat(), body=extra_items(5))
-    monkeypatch.setattr(pl, "_merge_get", lambda *args: merged)
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: pytest.fail("settled merge detail read"))
     assert list(pl._verified_merges(cfg, cfg.repos[0], [(12, merged)], {}, NOW)) == [(12, None)]
+    monkeypatch.setattr(pl, "_merge_get", lambda *args: merged)
+    assert list(pl._verified_merges(cfg, cfg.repos[0], [(12, None)], {}, NOW)) == [(12, None)]
     for number, head in [(12, H2), (13, H1)]:
         merged["number"] = number
         merged["head"]["sha"] = head
@@ -3548,7 +3550,7 @@ def test_open_reference_warning(merge_drain, monkeypatch):
         messages.append(command[-1].removeprefix("body="))
 
     def post(req, timeout):
-        assert req.method == "POST" and req.full_url.endswith("/issues/12/comments")
+        assert req.get_method() == "POST" and req.full_url.endswith("/issues/12/comments")
         messages.append(json.loads(req.data)["body"])
         raise TimeoutError
 
@@ -3557,12 +3559,12 @@ def test_open_reference_warning(merge_drain, monkeypatch):
     monkeypatch.setattr(pl.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=post))
     merged = merged_event()["pull_request"]
     pull = pr(repo=cfg.repos[0], number=12, author="dev", head_ref=merged["head"]["ref"])
-    for count in (4, 5, 5, 6, 4):
-        pull.update(body=extra_items(count))
+    pull.update(body=extra_items(4))
+    pl.warn_open(cfg, [pull])
+    assert not messages
+    for count, head in [(5, H1), (5, H1), (6, H2), (4, H2)]:
+        pull.update(body=extra_items(count), head=head, head_ref_oid=head)
         pl.warn_open(cfg, [pull])
-        if count == 4 and pull["head"] == H1:
-            assert not messages
-            pull["head"] = H2
     message, = messages
     assert "6 distinct items" in message and "5" in message
     assert "nothing will be closed automatically" in message and "Keep only" in message
