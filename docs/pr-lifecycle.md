@@ -987,8 +987,10 @@ repository in a hidden `*.cursor` file. It imports no historical merges.
 Subsequent ticks scan closed pulls by descending update time, including a
 two-minute overlap bounded by that starting point. The actual merge time
 must be after enrollment and no later than tick start. Each tick requests
-at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
-repository. Allow for these calls in the tick timeout and API budget.
+at most 11 pages of 50 per repository and makes at most `max_prs_per_repo`
+detail reads for listed pulls. It may also retry up to three previously
+unresolved pulls per repository. Allow for all these calls in the tick
+timeout and API budget.
 When a page, detail or time limit interrupts a scan, the tick delivers the
 merges it verified and saves their numbers and the completed pages in the
 cursor. The next tick repeats any partial page, skipping known merges.

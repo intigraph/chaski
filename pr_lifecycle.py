@@ -1791,6 +1791,8 @@ def _github_merge_get(cfg: Config, path: str):
         result = subprocess.run([*cfg.gh, "api", "--hostname", "github.com", path],
                                 capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
+        if cfg.read_deadline is not None and time.monotonic() >= cfg.read_deadline:
+            raise ReadDeadline("no read time left in this run") from None
         raise RuntimeError("GitHub merge read timed out") from None
     if result.returncode or len(result.stdout) > 4_000_000:
         raise RuntimeError("GitHub merge read failed")
