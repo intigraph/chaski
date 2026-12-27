@@ -44,7 +44,7 @@ def test_wire_and_read_bounds(config, capsys):
     assert board.args == (["sd", "--quipu", "server", "--graph", "board", "ready", "--json"],)
     assert reports.args == (["helper", "--reports"],)
     assert json.loads(reports.kwargs["input"]) == [rw.report_candidate(ROW, rw.event_id("demo.1", 3), "org/repo")]
-    assert board.kwargs["timeout"] == reports.kwargs["timeout"] == 7
+    assert 0 < reports.kwargs["timeout"] <= board.kwargs["timeout"] == 7
     assert config.read_bytes() == before and list(config.parent.iterdir()) == [config]
 
 
@@ -106,6 +106,8 @@ def test_policy_changed_in_flight(config):
 @pytest.mark.parametrize("response", [
     reply([]), reply({"items": [ROW]}), reply([ROW, ROW]), reply([ROW, dict(ROW, revision=4)]),
     reply([ROW, {}]), reply([ROW, dict(ROW, id="other", partial=True)]),
+    reply([dict(ROW, graph="other")]), reply([{k: v for k, v in ROW.items() if k != "assignee"}]),
+    reply([ROW], b"sd: push read source tx 42, local tx 41, freshness bound <= 100 ms"),
     reply([dict(ROW, truncated=True)]), reply([dict(ROW, stale=True)]), reply([dict(ROW, assignee=False)]),
     reply([dict(ROW, unreadable_deps=1)]), reply([ROW], b"partial"),
     reply([ROW], b"sd: ready: typed operator Directive links are from a cached side-read 301 s old"),
@@ -138,3 +140,31 @@ def test_missing_evidence(config, capsys):
         assert rw.main(["--config", str(config), "--decide", "{"]) == 1
         assert json.loads(capsys.readouterr().out)["decision"] == "UNKNOWN"
         run.assert_not_called()
+
+
+def test_ambiguous_config(config):
+    config.write_text(config.read_text() + "graph: board\n")
+    answer, run = decide(config)
+    assert answer["decision"] == "UNKNOWN" and answer["reason"] == "invalid_config"
+    run.assert_not_called()
+
+
+def test_stale_observation(config):
+    with patch("ready_work.time.monotonic", side_effect=[0, 6, 7]):
+        answer, run = decide(config, reply([ROW]), reply(["clear"]))
+    assert run.call_args.kwargs["timeout"] == 1
+    assert answer["decision"] == "UNKNOWN" and answer["reason"] == "stale_observation"
+
+
+def test_caps_and_event_unchanged(config):
+    config.write_text(config.read_text() + "max_per_tick: 2\nmax_per_hour: 6\n")
+    cfg = rw.load_config(config)
+    now = dt.datetime.now(dt.UTC)
+    before = rw.records(cfg, [ROW], now, offline=True)
+    with patch("pathlib.Path.write_text") as write, patch("ready_work.records") as emit:
+        answer, _ = decide(config, reply([ROW]), reply(["clear"]))
+        assert answer["decision"] == "eligible"
+        emit.assert_not_called()
+        write.assert_not_called()
+    assert rw.records(cfg, [ROW], now, offline=True) == before
+    assert config.read_text().endswith("max_per_tick: 2\nmax_per_hour: 6\n")

@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -51,11 +51,21 @@ class Config:
     hauls: bool = False
 
 
-def load_config(path: Path | str) -> Config:
-    doc = yaml.safe_load(Path(path).read_text())
+class DecisionLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("ambiguous configuration")
+        return mapping
+
+
+def load_config(path: Path | str, *, strict: bool = False) -> Config:
+    doc = yaml.load(Path(path).read_text(), Loader=DecisionLoader if strict else yaml.SafeLoader)
     if not isinstance(doc, dict):
         raise ValueError("expected a configuration mapping")
     quipu = doc.get("quipu", doc.get("quipu_url"))
+    if strict and doc.get("quipu_url", quipu) != quipu:
+        raise ValueError("ambiguous server")
     graph = doc.get("graph")
     if not all(isinstance(s, str) and s.strip() for s in (quipu, graph)):
         raise ValueError("quipu and graph are required")
@@ -155,6 +165,10 @@ def unique_object(pairs):
     return result
 
 
+def invalid_constant(value):
+    raise ValueError("invalid JSON number")
+
+
 def read_ready(cfg: Config, *, once: bool = False) -> list[dict]:
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready"]
     if cfg.hauls:
@@ -167,7 +181,13 @@ def read_ready(cfg: Config, *, once: bool = False) -> list[dict]:
         result, tries = read_board(cfg, cmd)
     if any(line and not READY_INFO.fullmatch(line) for line in result.stderr.splitlines()):
         raise ValueError("ready returned diagnostics, completeness unknown")
-    rows = json.loads(result.stdout, object_pairs_hook=unique_object if once else None)
+    if once:
+        receipts = re.findall(rb"sd: push read source tx (\d+), local tx (\d+),", result.stderr)
+        if len(receipts) > 1 or any(source != local for source, local in receipts):
+            raise ValueError("ambiguous or outdated replica")
+        rows = json.loads(result.stdout, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    else:
+        rows = json.loads(result.stdout)
     report_repeats("ready", tries)
     return rows
 
@@ -295,6 +315,14 @@ def report_candidate(row: dict, eid: str, repo: str) -> dict:
             "labels": [s for s in row["labels"] if s.lower().startswith("retry-after:")], "repo": repo}
 
 
+def report_status(verdict: str) -> str:
+    if verdict == "clear":
+        return "eligible"
+    if verdict in ("blocked-reported", "done-reported"):
+        return "ineligible"
+    return "UNKNOWN"
+
+
 def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
             stopped_crew: frozenset[str] | None = None, offline: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
@@ -329,8 +357,9 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
     verdicts = report_verdicts(cfg, candidates)
     unknown = 0
     for candidate, verdict in zip(candidates, verdicts, strict=True):
-        if verdict != "clear":
-            unknown += verdict not in ("blocked-reported", "done-reported")
+        status = report_status(verdict)
+        if status != "eligible":
+            unknown += status == "UNKNOWN"
             out.pop(candidate["event_id"], None)
     if unknown:
         print(f"ready-work: report_state_unknown={unknown}", file=sys.stderr)
@@ -352,7 +381,14 @@ def parse_request(raw: str) -> dict:
     return request
 
 
-def check_task(cfg: Config, request: dict, answer: dict) -> tuple[str, str]:
+def remaining(cfg: Config, deadline: float) -> Config:
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return replace(cfg, timeout_s=seconds)
+
+
+def check_task(cfg: Config, request: dict, answer: dict, deadline: float) -> tuple[str, str]:
     if request["graph"] != cfg.graph:
         return "ineligible", "wrong_graph"
     if request["job"] != "task":
@@ -365,7 +401,8 @@ def check_task(cfg: Config, request: dict, answer: dict) -> tuple[str, str]:
     for row, members in ready_groups(cfg, rows):
         for part in (row, *members):
             validate_row(part, grouped=True)
-            if part["id"] in seen or part.get("stale", False) is not False:
+            if (part["id"] in seen or part.get("stale", False) is not False
+                    or part.get("graph", cfg.graph) != cfg.graph):
                 return "UNKNOWN", "invalid_snapshot"
             seen.add(part["id"])
         if row["id"] == request["item"]:
@@ -378,9 +415,11 @@ def check_task(cfg: Config, request: dict, answer: dict) -> tuple[str, str]:
         return "ineligible", "haul"
     if row["revision"] != request["revision"]:
         return "ineligible", "revision_changed"
+    if "assignee" not in row or (row["assignee"] is not None and not row["assignee"].strip()):
+        return "UNKNOWN", "missing_owner_state"
     stopped = frozenset()
     if row.get("assignee") and cfg.stopped_crew_command:
-        stopped = read_stopped(cfg, strict=True)
+        stopped = read_stopped(remaining(cfg, deadline), strict=True)
     repo = group_route(cfg, row, members, stopped)
     answer["repo"] = repo
     if not repo:
@@ -388,12 +427,9 @@ def check_task(cfg: Config, request: dict, answer: dict) -> tuple[str, str]:
     if repo != request["repo"]:
         return "ineligible", "repo_changed"
     candidate = report_candidate(row, event_id(row["id"], row["revision"]), repo)
-    verdict, = report_verdicts(cfg, [candidate])
-    if verdict in ("blocked-reported", "done-reported"):
-        return "ineligible", verdict
-    if verdict != "clear":
-        return "UNKNOWN", "report_unknown"
-    return "eligible", "clear"
+    verdict, = report_verdicts(remaining(cfg, deadline), [candidate])
+    status = report_status(verdict)
+    return status, "report_unknown" if status == "UNKNOWN" else verdict
 
 
 def decision(path: str, raw: str) -> dict:
@@ -402,12 +438,15 @@ def decision(path: str, raw: str) -> dict:
     try:
         request = parse_request(raw)
         answer.update(request=request, reason="invalid_config")
-        cfg = load_config(path)
+        cfg = load_config(path, strict=True)
+        deadline = time.monotonic() + cfg.timeout_s
         policy = json.dumps([DECISION_SCHEMA, asdict(cfg)], sort_keys=True, separators=(",", ":"))
         answer.update(policy=hashlib.sha256(policy.encode()).hexdigest(), reason="read_failed")
-        result, reason = check_task(cfg, request, answer)
-        if load_config(path) != cfg:
+        result, reason = check_task(cfg, request, answer, deadline)
+        if load_config(path, strict=True) != cfg:
             return dict(answer, reason="policy_changed")
+        if time.monotonic() >= deadline:
+            return dict(answer, reason="stale_observation")
         answer.update(decision=result, reason=reason)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError, yaml.YAMLError):
         # Keep raw diagnostics and configuration out of the wire response.
