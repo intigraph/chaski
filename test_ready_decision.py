@@ -187,3 +187,43 @@ def test_caps_and_event_unchanged(config):
         write.assert_not_called()
     assert rw.records(cfg, [ROW], now, offline=True) == before
     assert config.read_text().endswith("max_per_tick: 2\nmax_per_hour: 6\n")
+
+
+@pytest.fixture
+def haul_config(config):
+    config.write_text(config.read_text() + "hauls: true\n")
+    return config
+
+
+@pytest.mark.parametrize("rows", [
+    pytest.param([ROW, ROW], id="identical"),
+    pytest.param([ROW, dict(ROW, revision=4)], id="different-revision"),
+    pytest.param([dict(ROW, stale=False), dict(ROW, stale=0)], id="false-zero"),
+    pytest.param([dict(ROW, stale=0), dict(ROW, stale=False)], id="zero-false"),
+    pytest.param([dict(ROW, stale=0)], id="zero"),
+    pytest.param([dict(ROW, stale=None)], id="null"),
+    pytest.param([dict(ROW, stale="false")], id="string"),
+])
+def test_haul_snapshot_rejected_before_grouping(haul_config, rows):
+    with patch("ready_work.records") as emit:
+        answer, run = decide(haul_config, reply(rows), reply(["clear"]))
+    assert answer["decision"] == "UNKNOWN"
+    assert answer["reason"] == "invalid_snapshot"
+    run.assert_called_once()
+    assert run.call_args.args == (["sd", "--quipu", "server", "--graph", "board", "ready", "--hauls", "--json"],)
+    emit.assert_not_called()
+
+
+def test_haul_single_task_eligible(haul_config):
+    answer, run = decide(haul_config, reply([dict(ROW, stale=False)]), reply(["clear"]))
+    assert answer["decision"] == "eligible"
+    assert run.call_count == 2
+    assert run.call_args.args == (["helper", "--reports"],)
+
+
+def test_haul_emission_still_deduplicates(haul_config):
+    cfg = rw.load_config(haul_config)
+    now = dt.datetime.now(dt.UTC)
+    single = rw.records(cfg, [ROW], now, offline=True)
+    assert len(single) == 1
+    assert rw.records(cfg, [ROW, ROW], now, offline=True) == single

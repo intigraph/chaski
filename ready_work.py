@@ -397,14 +397,19 @@ def check_task(cfg: Config, request: dict, answer: dict, deadline: float) -> tup
     if not isinstance(rows, list):
         return "UNKNOWN", "invalid_snapshot"
     seen = set()
-    target = None
-    for row, members in ready_groups(cfg, rows):
+    # Emission coalesces equal rows, including ones where False compares equal to 0.
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("bound_members", []), list):
+            return "UNKNOWN", "invalid_snapshot"
+        members = row.get("bound_members", [])
         for part in (row, *members):
             validate_row(part, grouped=True)
             if (part["id"] in seen or part.get("stale", False) is not False
                     or part.get("graph", cfg.graph) != cfg.graph):
                 return "UNKNOWN", "invalid_snapshot"
             seen.add(part["id"])
+    target = None
+    for row, members in ready_groups(cfg, rows):
         if row["id"] == request["item"]:
             target = row, members
     if target is None:
