@@ -992,10 +992,13 @@ repository. Allow for these calls in the tick timeout and API budget.
 When a page, detail or time limit interrupts a scan, the tick delivers the
 merges it verified and saves their numbers and the completed pages in the
 cursor. The next tick repeats any partial page, skipping known merges.
-The scanner refreshes the first page on the first resume and checks saved
-pages in reverse order before advancing the watermark. These checks also
-share the tick budget. If the list shifts, the scanner restarts from the
-top and keeps the previous watermark. A scan can span any number of ticks.
+The scanner refreshes the first page on the first resume. If it detects
+a shift during the forward scan, it keeps delivering verified merges from
+the remaining pages and refreshes the head again after forward progress.
+It then starts a new pass with the previous watermark. Before advancing
+the watermark, a clean pass rechecks every nonempty page in reverse order,
+including pages read in the current tick. A mismatch restarts the scan.
+All reads share the tick budget. A scan can span any number of ticks.
 The log reports `scan has not advanced for N runs` when consecutive pauses
 leave the page position and number of accounted merges unchanged.
 If the list itself cannot be read, the scan keeps its previous cursor, delivers

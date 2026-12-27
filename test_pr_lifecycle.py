@@ -3659,7 +3659,8 @@ def test_skip_open_warning(merge_drain, monkeypatch, changes):
     assert not list((delivery.parent / "receipts").glob("*.warning"))
 
 
-@pytest.mark.parametrize("change", ["stable", "insert", "remove", "late_remove", "future", "long"])
+@pytest.mark.parametrize("change", ["stable", "insert", "remove", "late_remove", "future", "long",
+                                    "sustained", "reopen", "resume_reopen"])
 def test_resume_merge_pages(tmp_path, monkeypatch, change):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     merge_inbox=str(tmp_path))
@@ -3672,7 +3673,11 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
     if change == "future":
         later = (NOW + dt.timedelta(minutes=5, seconds=1)).isoformat()
         rows[0].update(merged_at=later, updated_at=later)
+    if change.endswith("reopen"):
+        rows = rows[:8]
+        rows[4]["merged_at"] = None
     delivered = []
+    expected = {row["number"] for row in rows if row["merged_at"]}
 
     def read(config, path):
         nonlocal budget
@@ -3682,29 +3687,40 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
             raise pl.ReadDeadline("two pages per run")
         budget -= 1
         page = int(path.rsplit("=", 1)[1])
+        if change.endswith("reopen") and page == 4 and len(rows) == 8:
+            rows.pop(4)  # Reopening E moves G onto the page just read.
         return rows[2 * page - 2:2 * page]
 
     monkeypatch.setattr(pl, "_merge_get", read)
-    for run in range(20):
+    for run in range(60):
         now = NOW + dt.timedelta(minutes=5 * (run + 1))
+        if change == "sustained" and 1 <= run <= 16:
+            later = (now - dt.timedelta(seconds=1)).isoformat()
+            rows.insert(0, dict(pr, number=count + run, merged_at=later, updated_at=later))
+            expected.add(count + run)
         if run == 2 and change == "late_remove":
             rows.pop(2)  # page one still matches, page two has changed
         if run == 1:
             if change == "insert":
                 later = (now - dt.timedelta(seconds=1)).isoformat()
+                expected.add(17)
                 rows.insert(0, dict(pr, number=17, merged_at=later, updated_at=later))
             elif change == "remove":
                 rows.pop(0)  # the first unread merge moves into a page already read
-        budget = 2
+        budget = 11 if change == "reopen" or (change == "resume_reopen" and run) else 2
         fresh, behind = pl.observe_merges(cfg, now)
         for path in fresh:
             delivered.append(json.loads(path.read_bytes())["pull_request"]["number"])
             path.unlink()
+        if change == "sustained" and run <= 16:
+            assert behind
+            if run == 16:
+                assert sorted(delivered) == sorted(expected)
         if not behind:
             break
         assert json.loads(cursor.read_bytes())["through"] == NOW.isoformat()
     assert not behind
-    assert sorted(delivered) == list(range(1, count + 1 + (change == "insert")))
+    assert sorted(delivered) == sorted(expected)
     if change == "stable":
         assert run < 10
 
