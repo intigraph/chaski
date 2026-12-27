@@ -111,13 +111,32 @@ def test_policy_changed_in_flight(config):
     reply([dict(ROW, truncated=True)]), reply([dict(ROW, stale=True)]), reply([dict(ROW, assignee=False)]),
     reply([dict(ROW, unreadable_deps=1)]), reply([ROW], b"partial"),
     reply([ROW], b"sd: ready: typed operator Directive links are from a cached side-read 301 s old"),
-    subprocess.CompletedProcess([], 0, b'[{"id":1,"id":2}]', b""),
     subprocess.TimeoutExpired("sd", 7), subprocess.CalledProcessError(5, "sd", stderr=b"reason=proof_budget"),
 ])
 def test_unknown_never_retries_or_calls_helper(config, response):
     answer, run = decide(config, response)
     assert answer["decision"] == "UNKNOWN"
     run.assert_called_once()
+
+
+def test_duplicate_assignee_stops_after_board_read(config):
+    raw = '[{"assignee":"active",' + json.dumps(ROW)[1:] + ']'
+    assert json.loads(raw) == [ROW]
+    board = subprocess.CompletedProcess([], 0, raw.encode(), b"")
+    answer, run = decide(config, board, reply(["clear"]))
+    assert answer["decision"] == "UNKNOWN" and answer["reason"] == "read_failed"
+    run.assert_called_once()
+    assert run.call_args.args == (["sd", "--quipu", "server", "--graph", "board", "ready", "--json"],)
+
+
+def test_duplicate_revision_stops_before_any_read(config):
+    raw = '{"revision":2,' + json.dumps(REQUEST)[1:]
+    assert json.loads(raw) == REQUEST
+    with patch("ready_work.load_config") as load, patch("ready_work.subprocess.run") as run:
+        answer = rw.decision(config, raw)
+    assert answer["decision"] == "UNKNOWN" and answer["reason"] == "invalid_request"
+    load.assert_not_called()
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize("verdict,expected", [
