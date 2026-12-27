@@ -1235,7 +1235,7 @@ def _github_landing_facts(cfg: Config, prs: list[dict]) -> dict:
     return out
 
 
-def list_open(cfg: Config) -> list[dict]:
+def list_open(cfg: Config, *, incomplete=None) -> list[dict]:
     parts = []
     for i, repo in enumerate(cfg.repos):
         owner, name = _split(repo)
@@ -1249,13 +1249,30 @@ def list_open(cfg: Config) -> list[dict]:
     prs = []
     for i, repo in enumerate(cfg.repos):
         node = data.get(f"r{i}")
+        if incomplete is not None:
+            pulls = node.get("pullRequests") if isinstance(node, dict) else None
+            if not isinstance(pulls, dict) or not isinstance(pulls.get("nodes"), list):
+                incomplete.append(f"{repo}: open inventory unreadable")
+                continue
+            page = pulls.get("pageInfo")
+            if not isinstance(page, dict) or page.get("hasNextPage") is not False:
+                incomplete.append(f"{repo}: open inventory truncated or incomplete")
         if not isinstance(node, dict):
             print(f"pr-lifecycle: {repo}: unreadable, skipped (unknown)", file=sys.stderr)
             continue
-        if node["pullRequests"].get("pageInfo", {}).get("hasNextPage"):
+        if incomplete is None and node["pullRequests"].get("pageInfo", {}).get("hasNextPage"):
             print(f"pr-lifecycle: {repo}: more than {cfg.max_prs_per_repo} open PRs; least recently "
                   "updated ones not read this run (truncated)", file=sys.stderr)
         for p in node["pullRequests"]["nodes"]:
+            if incomplete is not None:
+                if not isinstance(p, dict) or type(p.get("number")) is not int or p["number"] < 1:
+                    incomplete.append(f"{repo}: unreadable open PR number")
+                    continue
+                if (type(p.get("isDraft")) is not bool or not p.get("headRefOid")
+                        or not isinstance(p.get("headRefName"), str)):
+                    incomplete.append(f"{repo}#{p['number']}: incomplete inventory row")
+                    prs.append({"repo": repo, "number": p["number"], "_list_reason": "incomplete-inventory"})
+                    continue
             author = p.get("author") or {}
             prs.append({"repo": repo, "number": p["number"], "draft": bool(p["isDraft"]),
                         "updated_at": p.get("updatedAt"), "cross_repository": p.get("isCrossRepository"),
@@ -1373,7 +1390,7 @@ def release_head(cfg: Config, pr: dict, node: dict) -> str | None:
     return node.get("headRefOid")
 
 
-def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> list[dict]:
+def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False, observed=None) -> list[dict]:
     keep_drafts = keep_drafts or cfg.stale_drafts
     todo = [p for p in prs if release_candidate(cfg, p)
             or not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
@@ -1388,6 +1405,8 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
         data = _graphql(cfg, "query { " + " ".join(parts) + " }")
         for i, p in enumerate(batch):
             node = ((data.get(f"p{i}") or {}).get("pullRequest")) or None
+            if observed is not None:
+                observed[p["repo"], p["number"]] = node
             if not node:
                 continue  # unreadable PR: unknown, no record
             if (cfg.publication_dir and _JOB_BRANCH.fullmatch(p.get("head_ref", ""))
@@ -1513,7 +1532,7 @@ def _unique_rows(rows, key):
         yield row
 
 
-def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False) -> list[dict]:
+def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False, observed=None) -> list[dict]:
     """Bounded pagination, including an empty terminal page. A cap is UNKNOWN.
 
     `stable` is for a path whose order cannot shift between pages: a repeated
@@ -1522,6 +1541,8 @@ def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False) -> li
     sep = "&" if "?" in path else "?"
     for page in range(1, 12):
         batch = get(cfg, f"{path}{sep}limit=50&page={page}")
+        if observed is not None and isinstance(batch, list):
+            observed.extend(row for row in batch if isinstance(row, dict))
         if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
             raise ValueError("Forgejo list unreadable")
         if not batch:
@@ -1564,11 +1585,13 @@ def _forgejo_landing_facts(cfg: Config, prs: list[dict]) -> dict:
     return out
 
 
-def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> dict | None:
+def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool, *, observed=None) -> dict | None:
     """One normalized PR, or None when it recruits nothing or changed while it was read."""
     root = f"repos/{repo}"
     path = f"{root}/pulls/{number}"
     p = get(cfg, path)
+    if observed is not None:
+        observed["initial"] = p
     head = p["head"]["sha"]
     if not isinstance(head, str) or not SHA_RE.fullmatch(head):
         raise ValueError("invalid Forgejo head")
@@ -1583,6 +1606,8 @@ def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> 
                   "author_is_bot": p["user"].get("type") == "bot",
                   "labels": labels or [], "labels_complete": labels is not None,
                   "mergeable": p.get("mergeable")}
+    if observed is not None:
+        observed["normalized"] = normalized
     if skipped(cfg, {**normalized, "draft": False} if keep_drafts else normalized):
         return None
     if cfg.stale_drafts and normalized["draft"]:
@@ -1617,6 +1642,8 @@ def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> 
         reviews_complete=True, comments_complete=True, checks_complete=True,
         commits_complete=False)
     final = get(cfg, path)
+    if observed is not None:
+        observed["final"] = final
     if (final["head"]["sha"] != head or final.get("state") != "open"
             or final.get("merged") is not False or final.get("draft", False) != normalized["draft"]):
         return None

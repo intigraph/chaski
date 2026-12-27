@@ -37,7 +37,9 @@ def report(*pulls, cfg=CFG, jobs=None, ledger=None, execute=False, network=False
     out = io.StringIO()
     options = bs.Settings(hold_end="list", hold_start=START, **settings)
     bs.run(options, [(cfg, p) for p in pulls], args, NOW, out, clock=clock, reread=pl.reread if network else None)
-    return list(csv.DictReader(io.StringIO(out.getvalue()), delimiter="\t"))
+    reader = csv.DictReader(io.StringIO(out.getvalue()), delimiter="\t")
+    assert reader.fieldnames == [*bs.CENSUS, *bs.pr_holds.COLUMNS, "reason"]
+    return list(reader)
 
 
 def test_replay_and_cutover():
