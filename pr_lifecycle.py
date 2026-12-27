@@ -875,6 +875,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
     out = []
     lookup = functools.cache(functools.partial(_publication, cfg))
     attention = unbound_attention(cfg, prs if inventory is None else inventory, now, lookup=lookup)
+    attention = list({row["item"]: row for row in attention}.values())
     due = {row["item"] for row in attention if row["work_kind"] == "triage"}
     emitted = set()
     drafts = None

@@ -263,7 +263,7 @@ def serialize(cfg, routed: list[tuple[dict, list[tuple[str, str]]]]) -> tuple[se
             rows.append({"item": f"{identity}#{pr['number']}:landing", "verdict": "WAIT",
                          "work_kind": "landing", "evidence": "lane-busy"})
             continue
-        taken.add(pr["repo"])
+        taken[pr["repo"]] = key
     return held, rows
 
 

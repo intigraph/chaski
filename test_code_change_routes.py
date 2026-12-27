@@ -235,10 +235,10 @@ def test_approved_replay_does_not_occupy_its_own_lane():
     comments = [dict(verdict("REQUEST CHANGES", H2), id=i) for i in range(1, 5)]
     p = pr(review_mode=None, comments=comments + [verdict("APPROVE", H1)],
            checks=[{"name": "Build", "state": "PENDING", "required": True}])
-    [expected] = pl.records(cfg, [p], NOW)
-    assert expected["work_kind"] == "auto-merge"
+    expected = pl.records(cfg, [p], NOW)
+    assert actions(expected) == [("auto-merge", "review-satisfied")]
     for transition in (run("ci-green", "ci-passed"), run("enqueued", "approve")):
-        assert pl.records(cfg, [p, p], NOW, runs={RUN: transition}) == [expected]
+        assert pl.records(cfg, [p, p], NOW, runs={RUN: transition}) == expected
         for change in (dict(merged=True), dict(state="CLOSED"), dict(head_ref_oid=H2)):
             assert route(dict(p, **change), transition, cfg) == []
 
