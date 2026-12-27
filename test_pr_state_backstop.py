@@ -823,7 +823,7 @@ def test_list_forgejo_duplicate_pages_and_detail_limit(monkeypatch, capsys, trun
     ("head", "head-drift"), ("truncated", "-"), ("stable", "-"),
 ])
 def test_list_github_snapshot_and_cap(monkeypatch, capsys, change, reason):
-    item = {"number": 5, "isDraft": False, "headRefOid": H1, "headRefName": "work",
+    item = {"number": 5, "isDraft": False, "headRefOid": H1, "headRefName": "work", "isInMergeQueue": False,
             "author": {"login": "scbrown"}, "updatedAt": OLD,
             "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
     bot = dict(item, number=6, author={"login": "other", "__typename": "Bot"})
@@ -855,7 +855,7 @@ def test_list_github_snapshot_and_cap(monkeypatch, capsys, change, reason):
     assert (excluded["pr"], excluded["reason"], excluded["dispatch"]) == ("6", "bot", "none")
     assert row["pr"] == "5" and row["dispatch"] == "none"
     assert row["reason"] == ("incomplete-checks" if reason == "-" else reason)
-    assert len(calls) == (2 if change == "missing" else 3)
+    assert len(calls) == (2 if change in ("missing", "draft") else 3)
 
 
 def test_list_reasons_preserve_release_exception_and_veto_execution(tmp_path):

@@ -543,7 +543,22 @@ def github_prs(cfg: pl.Config, *, incomplete=None) -> list[dict]:
             incomplete.append(f"GitHub details: {type(exc).__name__}")
             details = []
     detailed = {(p["repo"], p["number"]): p for p in details}
-    judged = list(detailed.values())
+    if incomplete is not None:
+        for p in listed:
+            key = p["repo"], p["number"]
+            if key not in observed:
+                continue
+            node = observed[key] or {}
+            reason = _snapshot_reason(p, node.get("state"), node.get("headRefOid"), node.get("isDraft"))
+            if not reason and node.get("updatedAt") != p.get("updated_at"):
+                reason = "update-drift"
+            if not reason and (key not in detailed or not detailed[key].get("head")):
+                reason = "missing-detail"
+            if not reason and detailed[key]["head"] != p["head_ref_oid"]:
+                reason = "head-drift"
+            if reason:
+                detailed[key] = _unjudged(p, reason, incomplete)
+    judged = [p for p in detailed.values() if "_list_reason" not in p]
     for start in range(0, len(judged), pl.MAX_BATCH):
         batch = judged[start:start + pl.MAX_BATCH]
         parts = []
@@ -586,18 +601,6 @@ def github_prs(cfg: pl.Config, *, incomplete=None) -> list[dict]:
         if incomplete is not None and "_list_reason" in p:
             out.append(p)
             continue
-        if incomplete is not None and key in observed:
-            node = observed[key] or {}
-            reason = _snapshot_reason(p, node.get("state"), node.get("headRefOid"), node.get("isDraft"))
-            if not reason and node.get("updatedAt") != p.get("updated_at"):
-                reason = "update-drift"
-            if not reason and (key not in detailed or not detailed[key].get("head")):
-                reason = "missing-detail"
-            if not reason and detailed[key]["head"] != p["head_ref_oid"]:
-                reason = "head-drift"
-            if reason:
-                out.append(_unjudged(p, reason, incomplete))
-                continue
         if key in detailed:
             out.append(detailed[key])
         elif incomplete is not None and not _exclusion(cfg, p):
