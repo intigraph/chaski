@@ -898,7 +898,26 @@ seconds. A full 100-event GitHub page or an incomplete Forgejo timeline
 cannot establish the latest label change.
 
 The extra TSV columns are `hold_owner`, `hold_kind`, `hold_until`,
-`hold_state`, `would` and `would_reason`. A dash means inapplicable.
+`hold_state`, `would`, `would_reason` and `reason`. A dash means inapplicable.
+Only `--backlog` with `hold_end: list` appends `reason` after all existing
+columns. Read by header or ignore trailing columns. `would_reason` explains
+the hold preview. `reason` explains the census classification.
+
+The list includes each distinct observed open forge, repository and PR number
+once. `not-judged` distinguishes `bot`, `skip-author`, `untrusted`,
+`skip-branch`, `closed`, `not-open` and `merged`, plus `unmapped-repo` and
+`draft` under stale-hour rules. A verified release head keeps its usual
+exception. `unknown` includes missing or incomplete evidence and changes
+between reads such as `head-drift` and `draft-drift`. Neither class dispatches.
+
+Check exit status even when the TSV contains rows. A truncated GitHub open
+page, unfinished Forgejo inventory, failed detail read or unstable snapshot
+returns nonzero with an incomplete census warning. Forgejo IDs outside
+the rotating detail window appear as `unknown` with `detail-limit` and also
+signal incomplete coverage. No extra pages are fetched. Confirmed closure
+and deliberate exclusions alone do not signal missing coverage.
+
+
 States are `running`, `overdue`, `no-comment` and `unknown`. Review
 `notify` and `no-comment` rows immediately. Only an uncommented hold set
 strictly after rollout gets a 12-hour deadline. Older ones stay listed.

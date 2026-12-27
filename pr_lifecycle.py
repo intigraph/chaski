@@ -1235,7 +1235,7 @@ def _github_landing_facts(cfg: Config, prs: list[dict]) -> dict:
     return out
 
 
-def list_open(cfg: Config) -> list[dict]:
+def list_open(cfg: Config, *, incomplete=None) -> list[dict]:
     parts = []
     for i, repo in enumerate(cfg.repos):
         owner, name = _split(repo)
@@ -1249,6 +1249,10 @@ def list_open(cfg: Config) -> list[dict]:
     prs = []
     for i, repo in enumerate(cfg.repos):
         node = data.get(f"r{i}")
+        if incomplete is not None:
+            pulls = (node or {}).get("pullRequests") or {}
+            if (pulls.get("pageInfo") or {}).get("hasNextPage") is not False:
+                incomplete.append(f"{repo}: open inventory incomplete")
         if not isinstance(node, dict):
             print(f"pr-lifecycle: {repo}: unreadable, skipped (unknown)", file=sys.stderr)
             continue
@@ -1373,7 +1377,7 @@ def release_head(cfg: Config, pr: dict, node: dict) -> str | None:
     return node.get("headRefOid")
 
 
-def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> list[dict]:
+def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False, observed=None) -> list[dict]:
     keep_drafts = keep_drafts or cfg.stale_drafts
     todo = [p for p in prs if release_candidate(cfg, p)
             or not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
@@ -1388,6 +1392,8 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False) -> l
         data = _graphql(cfg, "query { " + " ".join(parts) + " }")
         for i, p in enumerate(batch):
             node = ((data.get(f"p{i}") or {}).get("pullRequest")) or None
+            if observed is not None:
+                observed[p["repo"], p["number"]] = node
             if not node:
                 continue  # unreadable PR: unknown, no record
             if (cfg.publication_dir and _JOB_BRANCH.fullmatch(p.get("head_ref", ""))
@@ -1513,12 +1519,12 @@ def _unique_rows(rows, key):
         yield row
 
 
-def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False) -> list[dict]:
+def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False, observed=None) -> list[dict]:
     """Bounded pagination, including an empty terminal page. A cap is UNKNOWN.
 
     `stable` is for a path whose order cannot shift between pages: a repeated
     row then proves that another row was missed."""
-    rows = []
+    rows = [] if observed is None else observed
     sep = "&" if "?" in path else "?"
     for page in range(1, 12):
         batch = get(cfg, f"{path}{sep}limit=50&page={page}")
@@ -1564,11 +1570,13 @@ def _forgejo_landing_facts(cfg: Config, prs: list[dict]) -> dict:
     return out
 
 
-def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> dict | None:
+def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool, *, observed=None) -> dict | None:
     """One normalized PR, or None when it recruits nothing or changed while it was read."""
     root = f"repos/{repo}"
     path = f"{root}/pulls/{number}"
     p = get(cfg, path)
+    if observed is not None:
+        observed["initial"] = p
     head = p["head"]["sha"]
     if not isinstance(head, str) or not SHA_RE.fullmatch(head):
         raise ValueError("invalid Forgejo head")
@@ -1583,6 +1591,8 @@ def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> 
                   "author_is_bot": p["user"].get("type") == "bot",
                   "labels": labels or [], "labels_complete": labels is not None,
                   "mergeable": p.get("mergeable")}
+    if observed is not None:
+        observed["normalized"] = normalized
     if skipped(cfg, {**normalized, "draft": False} if keep_drafts else normalized):
         return None
     if cfg.stale_drafts and normalized["draft"]:
@@ -1617,6 +1627,8 @@ def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool) -> 
         reviews_complete=True, comments_complete=True, checks_complete=True,
         commits_complete=False)
     final = get(cfg, path)
+    if observed is not None:
+        observed["final"] = final
     if (final["head"]["sha"] != head or final.get("state") != "open"
             or final.get("merged") is not False or final.get("draft", False) != normalized["draft"]):
         return None
