@@ -1840,16 +1840,44 @@ def _time_or_none(value):
         return None
 
 
-def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime, known=frozenset()):
-    """Yield each listed PR that merged in the window, or whose times do not say.
+def _closed_page(cfg, repo, page):
+    rows = _merge_get(cfg, f"repos/{repo}/pulls?state=closed&{cfg.provider.closed_sort}&page={page}")
+    if not isinstance(rows, list) or len(rows) > 50 or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("invalid closed PR page")
+    return rows
 
-    A row is never a reason to stop. A doubt about the list as a whole is raised
-    at the end, so the rows are delivered and the window is read again."""
-    previous, doubt, seen, details = None, None, set(), 0
-    for page in range(1, 12):
-        rows = _merge_get(cfg, f"repos/{repo}/pulls?state=closed&{cfg.provider.closed_sort}&page={page}")
-        if not isinstance(rows, list) or len(rows) > 50 or not all(isinstance(row, dict) for row in rows):
-            raise ValueError("invalid closed PR page")
+
+def _page_identity(rows):
+    return [[row.get(k) for k in ("number", "updated_at", "merged_at")] for row in rows]
+
+
+def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime, known, scan):
+    """Checkpoint only fully consumed pages. Repeat partial pages, skipping known PRs.
+
+    Check the saved prefix backwards, ending at the newest page. A deletion
+    can shift an unread PR into that prefix without producing a duplicate.
+    Verification itself can span runs.
+    """
+    pages = scan.setdefault("pages", [])
+    saved = len(pages)
+    changed = "closed PR list changed while it was read"
+    seen = {number for page in pages for number, _, _ in page}
+    previous = next((at for page in reversed(pages) for _, value, _ in reversed(page)
+                     if (at := _time_or_none(value))), None)
+    doubt, details = None, 0
+    # Bound requests per run, not the number of pages in a window.
+    for _ in range(11):
+        if scan.get("checking"):
+            if not pages:
+                raise ValueError("empty merge scan checkpoint")
+            rows = _closed_page(cfg, repo, len(pages))
+            if _page_identity(rows) != pages.pop():
+                scan.clear()
+                raise ScanPaused(changed)
+            if not pages:
+                return
+            continue
+        rows = _closed_page(cfg, repo, len(pages) + 1)
         for row in rows:
             number, updated = row.get("number"), _time_or_none(row.get("updated_at"))
             if type(number) is not int or number < 1:
@@ -1857,7 +1885,7 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
                 continue
             repeated = number in seen
             if repeated or (previous and updated and updated > previous):
-                doubt = "closed PR list changed while it was read"
+                doubt = changed
             previous = updated or previous
             seen.add(number)
             merged_at = row.get("merged_at", "")  # null is not merged, absent is unknown
@@ -1870,12 +1898,17 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             if details > cfg.max_prs_per_repo:
                 raise ScanPaused("merge detail bound reached")
             yield row
+        if doubt:
+            scan.clear()
+            raise ScanPaused(doubt)
         if not rows or (previous and previous + MERGE_SKEW < since):
-            break
-    else:
-        doubt = "closed PR page bound reached, older merges need a manual review"
-    if doubt:
-        raise ScanPaused(doubt)
+            if not saved:
+                return
+            del pages[saved:]
+            scan["checking"] = True
+        else:
+            pages.append(_page_identity(rows))
+    raise ScanPaused("closed PR page bound reached")
 
 
 def _merge_event(cfg: Config, repo: str, number: int, row: dict | None):
@@ -1974,7 +2007,9 @@ def observe_merges(cfg: Config, now: dt.datetime):
             first_seen = {**unresolved, **state.get("first_seen", {})}
             again = [(int(n), None) for n in list(unresolved)[:MAX_FAILED_READS]]
             known = delivered | {int(n) for n in unresolved}
-            listed = ((row["number"], row) for row in _merged_rows(cfg, repo, since, now, known))
+            scan = state.get("scan", {})
+            before = (scan.get("checking"), len(scan.get("pages", [])), len(known))
+            listed = ((row["number"], row) for row in _merged_rows(cfg, repo, since, now, known, scan))
             deliveries, paused = [], []
             for rows in (listed, again):
                 try:
@@ -1994,7 +2029,12 @@ def observe_merges(cfg: Config, now: dt.datetime):
                         fresh[path] = hashlib.sha256(json.dumps(event).encode()).digest()
             place = {"start": start.isoformat(), "through": now.isoformat()}
             if paused:
-                place.update(through=through.isoformat(), delivered=sorted(delivered))
+                place.update(through=through.isoformat(), delivered=sorted(delivered), scan=scan)
+                after = (scan.get("checking"), len(scan.get("pages", [])), len(delivered) + len(unresolved))
+                if before == after:
+                    stalled = state.get("stalled", 0) + 1
+                    place["stalled"] = stalled
+                    print(f"pr-lifecycle: {repo} merge scan has not advanced for {stalled} runs", file=sys.stderr)
                 print(f"pr-lifecycle: merge scan {repo} continues in the next run: {paused[0]}", file=sys.stderr)
             first_seen = {n: first_seen.get(n, now.isoformat()) for n in unresolved}
             if unresolved:
