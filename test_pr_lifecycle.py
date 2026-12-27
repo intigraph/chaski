@@ -3657,3 +3657,58 @@ def test_skip_open_warning(merge_drain, monkeypatch, changes):
     pull.update(changes)
     pl.warn_open(cfg, [pull])
     assert not list((delivery.parent / "receipts").glob("*.warning"))
+
+
+@pytest.mark.parametrize("change", ["stable", "insert", "remove"])
+def test_resume_merge_pages(tmp_path, monkeypatch, change):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+    cursor, = tmp_path.glob("*.cursor")
+    pr = merged_event()["pull_request"]
+    at = (NOW + dt.timedelta(seconds=1)).isoformat()
+    rows = [dict(pr, number=n, merged_at=at, updated_at=at) for n in range(1, 17)]
+    delivered = []
+
+    def read(config, path):
+        nonlocal budget
+        if "page=" not in path:
+            return next(row for row in rows if path.endswith(f"/{row['number']}"))
+        if not budget:
+            raise pl.ReadDeadline("two pages per run")
+        budget -= 1
+        page = int(path.rsplit("=", 1)[1])
+        return rows[2 * page - 2:2 * page]
+
+    monkeypatch.setattr(pl, "_merge_get", read)
+    for run in range(16):
+        now = NOW + dt.timedelta(minutes=5 * (run + 1))
+        if run == 1:
+            if change == "insert":
+                later = (now - dt.timedelta(seconds=1)).isoformat()
+                rows.insert(0, dict(pr, number=17, merged_at=later, updated_at=later))
+            elif change == "remove":
+                rows.pop(0)  # the first unread merge moves into a page already read
+        budget = 2
+        fresh, behind = pl.observe_merges(cfg, now)
+        for path in fresh:
+            delivered.append(json.loads(path.read_bytes())["pull_request"]["number"])
+            path.unlink()
+        if not behind:
+            break
+        assert json.loads(cursor.read_bytes())["through"] == NOW.isoformat()
+    assert not behind
+    assert sorted(delivered) == list(range(1, 18 if change == "insert" else 17))
+
+
+def test_stalled_merge_scan_counts_runs(tmp_path, monkeypatch, capsys):
+    cfg = replace(CFG, repos=("example/project",), merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+
+    def expired(*args):
+        raise pl.ReadDeadline("no time")
+
+    monkeypatch.setattr(pl, "_merge_get", expired)
+    for minute in (1, 2):
+        pl.observe_merges(cfg, NOW + dt.timedelta(minutes=minute))
+    assert "scan has not advanced for 2 runs" in capsys.readouterr().err
