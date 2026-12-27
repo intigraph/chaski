@@ -11,7 +11,7 @@ action the current head needs:
     auto-merge  review gate satisfied (including review_mode=none); st enables
                 GitHub auto-merge at that head while required checks may run
     merge   Forgejo only (no native auto-merge): every reported check on the
-            head is green and no REQUEST CHANGES stands; reason `ci-green`
+            head is green and review is satisfied; reason `ci-green`
             recruits the deterministic pr-risk merge lane, never an agent
 
 Each record carries the fixed event-contract line as `action`; an emitter
@@ -691,6 +691,24 @@ def churn_counts(cfg: Config, pr: dict) -> tuple[int, int] | None:
     return (rounds, comments) if rounds >= 3 or comments >= 6 else None
 
 
+def review_satisfied(cfg: Config, pr: dict, verdicts: list[str] | None) -> bool:
+    """Only readable history and either an effective approval or a proven exemption."""
+    if verdicts is None:
+        return False
+    if verdicts:
+        return verdicts[-1] == "approve"
+    return pr.get("review_mode") == "none" and (
+        not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False)
+
+
+def active_churn(cfg: Config, pr: dict, verdicts: list[str] | None) -> bool:
+    # A held thread still needs intervention. Only a superseding verdict
+    # resolves repeated requests, never a policy exemption alone.
+    if verdicts and verdicts[-1] == "approve" and not held(cfg, pr):
+        return False
+    return churn_counts(cfg, pr) is not None
+
+
 def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str]]:
     """[(job, reason)] the current head needs; [] when nothing or unknown."""
     head = pr.get("head")
@@ -702,12 +720,12 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
         return []  # head moved between reads: next run decides
     if pr.get("merged", False) is not False or pr.get("state", "OPEN") not in ("OPEN", "open"):
         return []
-    if churn_counts(cfg, pr):
+    verdicts = head_verdicts(cfg, pr)
+    if active_churn(cfg, pr, verdicts):
         if cfg.repo_lanes[pr["repo"]] not in cfg.lane_leads:
             print(f"pr-lifecycle: {pr['repo']}#{pr['number']}: churn lane has no lead", file=sys.stderr)
             return []
         return [("lead", "review-churn")]
-    verdicts = head_verdicts(cfg, pr)
     if verdicts is None and pr["repo"] in cfg.repo_lanes:
         return []  # Hidden history may contain a veto or enough churn to require a lead.
     checks = check_state(pr)
@@ -719,16 +737,10 @@ def judge(cfg: Config, pr: dict, *, triage: bool = False) -> list[tuple[str, str
             out.append(("task", "ci-red"))
     elif triage and verdicts is not None and not held(cfg, pr):
         out.append(("task", "unbound-triage"))
-    elif (pr.get("review_mode") == "none"
-          and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False)):
-        # No review needed: hand pending CI to GitHub without recruiting an agent.
-        # Unknown verdicts may hide a veto and still wait.
-        if verdicts is not None:
-            out.append(("auto-merge", "review-satisfied"))
-    elif verdicts is not None and not verdicts:
-        out.append(("review", "new-head-unreviewed"))
-    elif verdicts and verdicts[-1] == "approve":
+    elif review_satisfied(cfg, pr, verdicts):
         out.append(("auto-merge", "review-satisfied"))
+    elif verdicts == []:
+        out.append(("review", "new-head-unreviewed"))
     if held(cfg, pr):
         out = [j for j in out if j[0] != "auto-merge"]  # kept for the first read after the hold
     return cfg.provider.landing(cfg, pr, verdicts, checks, out, forgejo_landing)
@@ -742,11 +754,13 @@ def forgejo_landing(cfg: Config, pr: dict, verdicts: list[str] | None, checks: s
     and refuses anything not ready at that exact head. Red, a standing
     REQUEST CHANGES, a hold label, pending, unknown checks or unreadable
     verdicts recruit no merge. An unreviewed head still recruits its review."""
-    out = [j for j in out if j[0] != "auto-merge"]
+    if ("auto-merge", "review-satisfied") not in out:
+        return out
     if (checks == "green" and verdicts is not None and not (verdicts and verdicts[-1] == "changes")
             and not held(cfg, pr)):
-        out.append(("merge", "ci-green"))
-    return out
+        return [("merge", "ci-green")]
+    return []
+
 
 
 DRAFT_IDLE = dt.timedelta(hours=48)
@@ -863,7 +877,7 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
     lookup = functools.cache(functools.partial(_publication, cfg))
     attention = unbound_attention(cfg, prs if inventory is None else inventory, now, lookup=lookup)
     due = {row["item"] for row in attention if row["work_kind"] == "triage"}
-    interventions = set()
+    emitted = set()
     drafts = None
     if cfg.stale_drafts and any(p.get("draft") for p in prs):
         try:
@@ -903,8 +917,11 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             event_head = "" if job == "lead" else pr["head"]
             scope = f"@{event_head}" if event_head else ""
             eid = event_id(identity, pr["number"], event_head, kind)
+            if eid in emitted:
+                continue
             if reason == "stale-draft" and not drafts.admit(cfg, pr, now, eid, item):
                 continue
+            emitted.add(eid)
             action = {"event_id": eid, "repo": pr["repo"], "pr": pr["number"], "head": pr["head"],
                       "job": job, "item": item, "reason": reason, "observed_at": observed}
             if reason == "stale-draft":
@@ -913,9 +930,6 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
                 action["task"] = ("Check for an existing private work item and route this PR for binding. "
                                   "Respect holds. Do not publish private identifiers or merge.")
             if job == "lead":
-                if eid in interventions:
-                    continue
-                interventions.add(eid)
                 lane = cfg.repo_lanes[pr["repo"]]
                 rounds, comments = churn_counts(cfg, pr)
                 verdicts = head_verdicts(cfg, pr)

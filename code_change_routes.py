@@ -208,12 +208,6 @@ def landing(lc, cfg, pr: dict, verdicts: list[str]) -> list[tuple[str, str]]:
                                 lc.forgejo_landing)
 
 
-def _review_exempt(cfg, pr: dict) -> bool:
-    """Review mode none, and on GitHub a proof the head changes no workflow."""
-    return pr.get("review_mode") == "none" and (
-        not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False)
-
-
 def route(lc, cfg, pr: dict, run: Run | None, judged: list[tuple[str, str]]) -> list[tuple[str, str]] | None:
     """[(job, reason)] for the PR's signed transition; None = no transition
     route, use `judged` (the state-based judgement) unchanged.
@@ -229,7 +223,8 @@ def route(lc, cfg, pr: dict, run: Run | None, judged: list[tuple[str, str]]) -> 
         return []
     head = pr.get("head")
     if (not isinstance(head, str) or not lc.SHA_RE.fullmatch(head) or lc.skipped(cfg, pr) or lc.queued(pr)
-            or pr.get("head_ref_oid", head) != head or lc.held(cfg, pr)):
+            or pr.get("head_ref_oid", head) != head or lc.held(cfg, pr)
+            or pr.get("merged", False) is not False or pr.get("state", "OPEN") not in ("open", "OPEN")):
         return []
     verdicts = lc.head_verdicts(cfg, pr)
     if verdicts is None:
@@ -243,12 +238,10 @@ def route(lc, cfg, pr: dict, run: Run | None, judged: list[tuple[str, str]]) -> 
         return []
     if run.last_step != "ci-passed":
         return []                   # UNKNOWN last step
-    if _review_exempt(cfg, pr):
+    if lc.review_satisfied(cfg, pr, verdicts):
         return landing(lc, cfg, pr, verdicts)
     if pr.get("review_mode") not in ("non-author", "none"):
         return []                   # policy UNKNOWN: no classification, no job
-    if verdicts and verdicts[-1] == "approve":
-        return landing(lc, cfg, pr, verdicts)
     if not verdicts:
         return [("review", "new-head-unreviewed")]
     return []

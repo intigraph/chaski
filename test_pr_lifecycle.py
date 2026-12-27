@@ -784,7 +784,7 @@ def test_forgejo_comments_red_checks_and_reruns():
     red = {"id": 1, "context": "ci", "status": "failure"}
     assert all(j == [("task", "ci-red")] for j in fj_jobs(statuses=[red]))
     green = {**red, "id": 2, "status": "success"}
-    assert all(j == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
+    assert all(j == [("review", "new-head-unreviewed")]
                for j in fj_jobs(statuses=[green, red]))
 
 
@@ -1328,6 +1328,40 @@ def change_thread(n):
     return [dict(verdict("REQUEST CHANGES", H2), id=i + 1) for i in range(n)]
 
 
+@pytest.mark.parametrize("state, expected", [
+    ("SUCCESS", ("auto-merge", "review-satisfied")),
+    ("PENDING", ("auto-merge", "review-satisfied")),
+    ("FAILURE", ("task", "ci-red")),
+])
+def test_superseding_approval_routes_once_despite_old_requests(tmp_path, state, expected):
+    import pr_state_backstop as backstop
+
+    thread = change_thread(4) + [verdict("APPROVE", H1)]
+    p = pr(number=175, comments=thread, checks=[{"state": state, "required": True}])
+    [row] = pl.records(ROUTED, [p, p], NOW)
+    assert (row["work_kind"], row["evidence"]) == expected
+    assert row["action"]["head"] == H1
+    if state == "SUCCESS":
+        assert backstop.classify(ROUTED, backstop.Settings(), p, NOW)["class"] == "unarmed"
+    emitter = em.Emitter(label="pr-lifecycle", owner="example", interval_s=120, command=["true"],
+                         event="pr_action", from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    conn = em.connect(tmp_path / "state.db")
+    assert em.observe(conn, emitter, [row], 1) == [row["event_id"]]
+    em.observe(conn, emitter, [], 2)
+    assert not em.observe(conn, emitter, pl.records(ROUTED, [p], NOW + dt.timedelta(hours=1)), 3)
+
+
+def test_churn_resolution_requires_readable_latest_approval_on_this_head():
+    thread = change_thread(4) + [verdict("APPROVE", H1)]
+    p = pr(comments=thread, review_mode="none")
+    for fields in (dict(comments_complete=False), dict(reviews_complete=False),
+                   dict(comments=thread + [verdict("REQUEST CHANGES", H1, "2026-12-01T00:00:00Z")]),
+                   dict(head=H2, head_ref_oid=H2)):
+        assert jobs(dict(p, **fields), ROUTED) == [("lead", "review-churn")]
+    for fields in (dict(head_ref_oid=H2), dict(merge_queue="QUEUED"), dict(draft=True)):
+        assert jobs(dict(p, **fields), ROUTED) == []
+
+
 def test_held_approved_thread_1654_recruits_once_across_heads(tmp_path):
     thread = change_thread(5) + [dict(verdict("APPROVE", H1), id=6)]
     thread += [{"id": i, "author": "checks[bot]", "body": "title check"} for i in range(7, 10)]
@@ -1398,10 +1432,15 @@ def test_forgejo_churn_preempts_green_merge_and_backstop():
     routed, ordinary = pl.forgejo_prs(cfg, get)
     [record] = pl.records(cfg, [routed], NOW)
     assert record["action"]["forge"] == FJ.forge and record["work_kind"] == "lead"
-    assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed"), ("merge", "ci-green")]
+    assert jobs(ordinary, cfg) == [("review", "new-head-unreviewed")]
     row = backstop.classify(cfg, backstop.Settings(), routed, NOW)
     assert row["forge"] == cfg.forge
     assert row["class"] == "review-churn" and row["job"] is None
+    get, _, _ = forgejo_api(reviews=reviews + [dict(FJ_APPROVE, id=4)], statuses=[FJ_GREEN])
+    approved, _ = pl.forgejo_prs(cfg, get)
+    assert jobs(approved, cfg) == [("merge", "ci-green")]
+    assert backstop.classify(cfg, backstop.Settings(), approved, NOW)["class"] == "unarmed"
+    assert not jobs(dict(approved, checks_complete=False), cfg)
 
 
 def test_github_churn_rechecks_open_and_counts_distinct_member_comments(monkeypatch):

@@ -236,13 +236,6 @@ def _conflicted(pr: dict) -> bool:
             or pr.get("merge_state") in ("BEHIND", "DIRTY"))
 
 
-def _approved(cfg: pl.Config, pr: dict, verdicts: list[str]) -> bool:
-    if verdicts and verdicts[-1] == "approve":
-        return True
-    return (not verdicts and pr.get("review_mode") == "none"
-            and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False))
-
-
 def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> dict:
     """One census row: class, job, action, item and holder for this PR."""
     if provider_for(pr.get("forge", "github")) is not cfg.provider:
@@ -296,10 +289,10 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         return done("held")
     if pl.queued(pr):
         return done("queued")
-    if pl.churn_counts(cfg, pr):
+    verdicts = pl.head_verdicts(cfg, pr)
+    if pl.active_churn(cfg, pr, verdicts):
         return done("review-churn")
     checks = pl.check_state(pr)
-    verdicts = pl.head_verdicts(cfg, pr)
     if not pr.get("checks_complete") or checks == "unknown" or verdicts is None:
         return done("unknown")
     if verdicts and verdicts[-1] == "changes":
@@ -311,7 +304,7 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
     if _conflicted(pr):
         return done("conflict-or-behind")
     if checks == "green":
-        if _approved(cfg, pr, verdicts):
+        if pl.review_satisfied(cfg, pr, verdicts):
             return done("armed" if pr.get("auto_merge") else "unarmed")
         return done("unreviewed")
     if not settings.stale_hours and _stale(settings, pr, now):
