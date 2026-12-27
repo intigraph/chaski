@@ -879,3 +879,30 @@ def test_list_reasons_preserve_release_exception_and_veto_execution(tmp_path):
     with pytest.raises(bs.Unreadable, match="read-only"):
         bs.run(options, judged, args, NOW)
     assert ledger.read_text() == ""
+
+
+def test_list_partial_github_inventory_keeps_number_without_details(monkeypatch, capsys):
+    def graphql(cfg, query):
+        assert "pullRequests(" in query
+        return {"r0": {"pullRequests": {"nodes": [None, {"number": 42}]}}, "r1": None}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    cfg = dataclasses.replace(CFG, repos=(*CFG.repos, "example/unreadable"))
+    row, = list_report(monkeypatch, capsys, cfg, 1)
+    assert (row["pr"], row["reason"], row["dispatch"]) == ("42", "incomplete-inventory", "none")
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ([{"number": 5, "draft": True}], "inventory-drift"),
+    ([None, {"number": 5}], "incomplete-inventory"),
+])
+def test_list_ambiguous_forgejo_inventory_never_reads_detail(monkeypatch, capsys, bad, reason):
+    pages = iter([[{"number": 5, "draft": False}], bad, []])
+
+    def read(cfg, path):
+        assert "/pulls?" in path
+        return next(pages)
+
+    monkeypatch.setattr(pl, "_forgejo_get", read)
+    row, = list_report(monkeypatch, capsys, FJ, 1)
+    assert (row["pr"], row["reason"], row["dispatch"]) == ("5", reason, "none")

@@ -1250,16 +1250,29 @@ def list_open(cfg: Config, *, incomplete=None) -> list[dict]:
     for i, repo in enumerate(cfg.repos):
         node = data.get(f"r{i}")
         if incomplete is not None:
-            pulls = (node or {}).get("pullRequests") or {}
-            if (pulls.get("pageInfo") or {}).get("hasNextPage") is not False:
-                incomplete.append(f"{repo}: open inventory incomplete")
+            pulls = node.get("pullRequests") if isinstance(node, dict) else None
+            if not isinstance(pulls, dict) or not isinstance(pulls.get("nodes"), list):
+                incomplete.append(f"{repo}: open inventory unreadable")
+                continue
+            page = pulls.get("pageInfo")
+            if not isinstance(page, dict) or page.get("hasNextPage") is not False:
+                incomplete.append(f"{repo}: open inventory truncated or incomplete")
         if not isinstance(node, dict):
             print(f"pr-lifecycle: {repo}: unreadable, skipped (unknown)", file=sys.stderr)
             continue
-        if node["pullRequests"].get("pageInfo", {}).get("hasNextPage"):
+        if incomplete is None and node["pullRequests"].get("pageInfo", {}).get("hasNextPage"):
             print(f"pr-lifecycle: {repo}: more than {cfg.max_prs_per_repo} open PRs; least recently "
                   "updated ones not read this run (truncated)", file=sys.stderr)
         for p in node["pullRequests"]["nodes"]:
+            if incomplete is not None:
+                if not isinstance(p, dict) or type(p.get("number")) is not int or p["number"] < 1:
+                    incomplete.append(f"{repo}: unreadable open PR number")
+                    continue
+                if (type(p.get("isDraft")) is not bool or not p.get("headRefOid")
+                        or not isinstance(p.get("headRefName"), str)):
+                    incomplete.append(f"{repo}#{p['number']}: incomplete inventory row")
+                    prs.append({"repo": repo, "number": p["number"], "_list_reason": "incomplete-inventory"})
+                    continue
             author = p.get("author") or {}
             prs.append({"repo": repo, "number": p["number"], "draft": bool(p["isDraft"]),
                         "updated_at": p.get("updatedAt"), "cross_repository": p.get("isCrossRepository"),
@@ -1524,10 +1537,12 @@ def _forgejo_pages(cfg: Config, path: str, get, *, key="id", stable=False, obser
 
     `stable` is for a path whose order cannot shift between pages: a repeated
     row then proves that another row was missed."""
-    rows = [] if observed is None else observed
+    rows = []
     sep = "&" if "?" in path else "?"
     for page in range(1, 12):
         batch = get(cfg, f"{path}{sep}limit=50&page={page}")
+        if observed is not None and isinstance(batch, list):
+            observed.extend(row for row in batch if isinstance(row, dict))
         if not isinstance(batch, list) or not all(isinstance(r, dict) for r in batch):
             raise ValueError("Forgejo list unreadable")
         if not batch:

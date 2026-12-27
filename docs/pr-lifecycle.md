@@ -917,7 +917,6 @@ the rotating detail window appear as `unknown` with `detail-limit` and also
 signal incomplete coverage. No extra pages are fetched. Confirmed closure
 and deliberate exclusions alone do not signal missing coverage.
 
-
 States are `running`, `overdue`, `no-comment` and `unknown`. Review
 `notify` and `no-comment` rows immediately. Only an uncommented hold set
 strictly after rollout gets a 12-hour deadline. Older ones stay listed.

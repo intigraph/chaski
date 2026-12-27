@@ -529,7 +529,12 @@ def github_prs(cfg: pl.Config, *, incomplete=None) -> list[dict]:
         details = pl.add_details(cfg, listed, keep_drafts=True)
     else:
         unique = {}
-        for p in pl.list_open(cfg, incomplete=incomplete):
+        try:
+            inventory = pl.list_open(cfg, incomplete=incomplete)
+        except _READ_ERRORS as exc:
+            incomplete.append(f"GitHub open inventory unreadable ({type(exc).__name__})")
+            return []
+        for p in inventory:
             key = p["repo"], p["number"]
             if key in unique and unique[key] != p:
                 p = _unjudged(p, "inventory-drift", incomplete)
@@ -649,17 +654,22 @@ def _forgejo_list(cfg, get, incomplete):
         except _READ_ERRORS as exc:
             incomplete.append(f"{repo}: open inventory incomplete ({type(exc).__name__})")
             failed = not isinstance(exc, pl.IncompleteInventory)
-            for number in dict.fromkeys(p.get("number") for p in seen):
-                if type(number) is int and number > 0:
-                    out.append(_unjudged(dict(forge=cfg.forge, repo=repo, number=number),
-                                         "incomplete-inventory", incomplete))
+            for number in dict.fromkeys(p["number"] for p in seen
+                                        if type(p.get("number")) is int and p["number"] > 0):
+                out.append(_unjudged(dict(forge=cfg.forge, repo=repo, number=number),
+                                     "incomplete-inventory", incomplete))
             continue
         if not pulls:
             continue
+        first = {p["number"]: p for p in pulls}
+        conflicts = {p["number"] for p in seen if p != first[p["number"]]}
         window = {p["number"] for p in pl._open_window(cfg, repo, pulls, None)}
         for listed in pulls:
             number = listed["number"]
             stub = dict(forge=cfg.forge, repo=repo, number=number)
+            if number in conflicts:
+                out.append(_unjudged(stub, "inventory-drift", incomplete))
+                continue
             if failed:
                 out.append(_unjudged(stub, "missing-detail", incomplete))
                 continue
@@ -906,6 +916,8 @@ def main(argv: list[str] | None = None) -> int:
         if set(settings.stale_hours) - configured:
             raise pl.ConfigError("stale_hours names an unconfigured repository")
         incomplete = [] if args.backlog and settings.hold_end == "list" else None
+        if incomplete is not None and args.execute:
+            raise Unreadable("hold_end list is read-only")
         if args.fixture:
             by_forge = {c.forge: c for c in configs}
             judged = []
