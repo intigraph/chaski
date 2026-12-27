@@ -3660,7 +3660,7 @@ def test_skip_open_warning(merge_drain, monkeypatch, changes):
 
 
 @pytest.mark.parametrize("change", ["stable", "insert", "remove", "late_remove", "future", "long",
-                                    "sustained", "reopen", "resume_reopen", "split_future", "split_pair"])
+                                    "sustained", "one_read", "reopen", "resume_reopen", "split_future", "split_pair"])
 def test_resume_merge_pages(tmp_path, monkeypatch, change):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     merge_inbox=str(tmp_path))
@@ -3668,7 +3668,7 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
     cursor, = tmp_path.glob("*.cursor")
     pr = merged_event()["pull_request"]
     at = (NOW + dt.timedelta(seconds=1)).isoformat()
-    count = 26 if change == "long" else 16
+    count = {"long": 26, "one_read": 8}.get(change, 16)
     rows = [dict(pr, number=n, merged_at=at, updated_at=at) for n in range(1, count + 1)]
     if change == "future":
         later = (NOW + dt.timedelta(minutes=5, seconds=1)).isoformat()
@@ -3690,7 +3690,7 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
         if "page=" not in path:
             return next(row for row in rows if path.endswith(f"/{row['number']}"))
         if not budget:
-            raise pl.ReadDeadline("two pages per run")
+            raise pl.ReadDeadline("page budget exhausted")
         budget -= 1
         page = int(path.rsplit("=", 1)[1])
         if change.endswith("reopen") and page == 4 and len(rows) == 8:
@@ -3698,9 +3698,10 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
         return rows[2 * page - 2:2 * page]
 
     monkeypatch.setattr(pl, "_merge_get", read)
-    for run in range(60):
+    arrivals = {"sustained": 16, "one_read": 40}.get(change, 0)
+    for run in range(120 if change == "one_read" else 60):
         now = NOW + dt.timedelta(minutes=5 * (run + 1))
-        if change == "sustained" and 1 <= run <= 16:
+        if 1 <= run <= arrivals:
             later = (now - dt.timedelta(seconds=1)).isoformat()
             rows.insert(0, dict(pr, number=count + run, merged_at=later, updated_at=later))
             expected.add(count + run)
@@ -3714,6 +3715,8 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
             elif change == "remove":
                 rows.pop(0)  # the first unread merge moves into a page already read
         budget = 11 if change == "reopen" or (change == "resume_reopen" and run) else 2
+        if change == "one_read":
+            budget = 1
         if change.startswith("split_") and not run:
             budget = 4  # pages 1, 2, empty 3, verify 2, then restart five minutes later
         fresh, behind = pl.observe_merges(cfg, now)
@@ -3724,14 +3727,19 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
         for path in fresh:
             delivered.append(json.loads(path.read_bytes())["pull_request"]["number"])
             path.unlink()
-        if change == "sustained" and run <= 16:
+        if change == "one_read" and run <= arrivals:
             assert behind
-            if run == 16:
+            if run == arrivals:
+                assert set(range(1, count + 1)) <= set(delivered)
+        if change == "sustained" and run <= arrivals:
+            assert behind
+            if run == arrivals:
                 assert sorted(delivered) == sorted(expected)
         if not behind:
             break
         assert json.loads(cursor.read_bytes())["through"] == NOW.isoformat()
     assert not behind
+    assert json.loads(cursor.read_bytes())["through"] == now.isoformat()
     assert sorted(delivered) == sorted(expected)
     if change.startswith("split_"):
         assert run <= 3
