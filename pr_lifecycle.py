@@ -762,7 +762,6 @@ def forgejo_landing(cfg: Config, pr: dict, verdicts: list[str] | None, checks: s
     return []
 
 
-
 DRAFT_IDLE = dt.timedelta(hours=48)
 FINISH_TASK = ("Decide whether this draft is still wanted or superseded. If wanted, finish it and "
                "mark ready for normal review and auto-merge. If superseded, close with a one-line reason.")

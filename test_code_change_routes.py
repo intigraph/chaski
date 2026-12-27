@@ -228,6 +228,21 @@ def test_a_transition_event_is_the_same_event_as_the_judgement_for_that_head():
     assert routed[0]["event_id"] == pl.event_id("intigraph/quipu", 1354, H1, "auto-merge")
 
 
+def test_approved_replay_does_not_occupy_its_own_lane():
+    from dataclasses import replace
+
+    cfg = replace(CFG, repo_lanes={CFG.repos[0]: "tools"}, lane_leads={"tools": "maintainer"})
+    comments = [dict(verdict("REQUEST CHANGES", H2), id=i) for i in range(1, 5)]
+    p = pr(review_mode=None, comments=comments + [verdict("APPROVE", H1)],
+           checks=[{"name": "Build", "state": "PENDING", "required": True}])
+    [expected] = pl.records(cfg, [p], NOW)
+    assert expected["work_kind"] == "auto-merge"
+    for transition in (run("ci-green", "ci-passed"), run("enqueued", "approve")):
+        assert pl.records(cfg, [p, p], NOW, runs={RUN: transition}) == [expected]
+        for change in (dict(merged=True), dict(state="CLOSED"), dict(head_ref_oid=H2)):
+            assert route(dict(p, **change), transition, cfg) == []
+
+
 def test_records_without_runs_are_unchanged():
     p = pr()
     assert pl.records(CFG, [p], NOW) == pl.records(CFG, [p], NOW, runs=None)

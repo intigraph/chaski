@@ -250,12 +250,15 @@ def route(lc, cfg, pr: dict, run: Run | None, judged: list[tuple[str, str]]) -> 
 def serialize(cfg, routed: list[tuple[dict, list[tuple[str, str]]]]) -> tuple[set[tuple[str, int]], list[dict]]:
     """One landing per repository per run, lowest PR first. Returns the PRs
     whose landing waits and one WAIT record for each."""
-    held, rows, taken = set(), [], set()
+    held, rows, taken = set(), [], {}
     for pr, actions in sorted(routed, key=lambda x: (x[0]["repo"], x[0]["number"])):
         if not any(job in ("auto-merge", "merge") for job, _ in actions):
             continue
+        key = pr["repo"], pr["number"]
+        if taken.get(pr["repo"]) == key or key in held:
+            continue  # A replay cannot block its own landing.
         if pr["repo"] in taken:
-            held.add((pr["repo"], pr["number"]))
+            held.add(key)
             identity = cfg.provider.identity(pr["repo"])
             rows.append({"item": f"{identity}#{pr['number']}:landing", "verdict": "WAIT",
                          "work_kind": "landing", "evidence": "lane-busy"})
