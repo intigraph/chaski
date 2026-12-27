@@ -3718,23 +3718,43 @@ def test_github_merge_deadline_resume(tmp_path, monkeypatch):
             assert "scan" not in state and "delivered" not in state
 
 
-@pytest.mark.parametrize("failure", ["timeout", "command"])
-def test_github_merge_request_failure(monkeypatch, failure):
-    cfg = replace(CFG, timeout_s=2, read_deadline=10)
+@pytest.mark.parametrize("deadline, expected_timeout, error", [
+    (None, 2, RuntimeError),
+    (10, 2, RuntimeError),
+    (2.01, 2, RuntimeError),
+    (2, 2, RuntimeError),
+    (1, 1, pl.ReadDeadline),
+    (0, None, pl.ReadDeadline),
+])
+def test_github_merge_timeout(monkeypatch, deadline, expected_timeout, error):
+    cfg = replace(CFG, timeout_s=2, read_deadline=deadline)
     clock = 0
 
     def github(cmd, *, timeout, **kwargs):
         nonlocal clock
-        assert timeout == 2
-        clock += timeout
-        if failure == "timeout":
-            raise pl.subprocess.TimeoutExpired(cmd, timeout)
-        return pl.subprocess.CompletedProcess(cmd, 1)
+        assert timeout == expected_timeout
+        clock += timeout + 0.02  # Process cleanup can cross the phase deadline.
+        raise pl.subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(pl, "time", SimpleNamespace(monotonic=lambda: clock))
     monkeypatch.setattr(pl.subprocess, "run", github)
-    message = "timed out" if failure == "timeout" else "failed"
-    with pytest.raises(RuntimeError, match=f"GitHub merge read {message}"):
+    with pytest.raises(error) as caught:
+        pl._github_merge_get(cfg, "repos/example/project/pulls")
+    assert type(caught.value) is error  # ReadDeadline subclasses RuntimeError.
+    if error is RuntimeError:
+        assert str(caught.value) == "GitHub merge read timed out"
+
+
+def test_github_merge_command_failure(monkeypatch):
+    cfg = replace(CFG, timeout_s=2, read_deadline=1)
+
+    def github(cmd, *, timeout, **kwargs):
+        assert timeout == 1
+        return pl.subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(pl, "time", SimpleNamespace(monotonic=lambda: 0))
+    monkeypatch.setattr(pl.subprocess, "run", github)
+    with pytest.raises(RuntimeError, match="GitHub merge read failed"):
         pl._github_merge_get(cfg, "repos/example/project/pulls")
 
 
