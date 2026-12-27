@@ -1864,8 +1864,11 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
     Verify every consumed page backwards, ending at the newest page.
     A shifted pass can still deliver merges but cannot advance the cursor.
     """
-    if scan.get("checking"):
-        # Older checkpoints dropped pages consumed on the last forward tick.
+    if scan.get("checking") or (scan.get("verifying") and "earliest_future" not in scan):
+        # Older checkpoints discarded pages without retaining skipped merges.
+        scan.clear()
+    if scan.get("earliest_future") and timestamp(scan["earliest_future"]) <= until:
+        # A page already verified on a previous tick now has an eligible merge.
         scan.clear()
     pages = scan.setdefault("pages", [])
     changed = "closed PR list changed while it was read"
@@ -1880,9 +1883,14 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             if not pages:
                 raise ValueError("empty merge scan checkpoint")
             rows = _closed_page(cfg, repo, len(pages))
-            if _page_identity(rows, until) != pages.pop():
+            page = pages.pop()
+            if _page_identity(rows, until) != page:
                 scan.clear()
                 raise ScanPaused(changed)
+            for _, _, merged, future in page:
+                earliest = scan["earliest_future"]
+                if future and (earliest is None or timestamp(merged) < timestamp(earliest)):
+                    scan["earliest_future"] = merged
             if not pages:
                 return
             continue
@@ -1929,6 +1937,7 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             if not pages:
                 return
             scan["verifying"] = True
+            scan["earliest_future"] = None
     raise ScanPaused(scan.get("doubt") or "closed PR page bound reached")
 
 

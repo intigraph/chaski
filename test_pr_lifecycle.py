@@ -3660,7 +3660,7 @@ def test_skip_open_warning(merge_drain, monkeypatch, changes):
 
 
 @pytest.mark.parametrize("change", ["stable", "insert", "remove", "late_remove", "future", "long",
-                                    "sustained", "reopen", "resume_reopen"])
+                                    "sustained", "reopen", "resume_reopen", "split_future", "split_pair"])
 def test_resume_merge_pages(tmp_path, monkeypatch, change):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     merge_inbox=str(tmp_path))
@@ -3673,6 +3673,12 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
     if change == "future":
         later = (NOW + dt.timedelta(minutes=5, seconds=1)).isoformat()
         rows[0].update(merged_at=later, updated_at=later)
+    if change.startswith("split_"):
+        # Two newer closures hide a merge just beyond the first tick on page two.
+        rows = rows[:4]
+        for i, row in enumerate(rows):
+            later = (NOW + dt.timedelta(minutes=5, seconds=(4 if change == "split_pair" else 3) - i)).isoformat()
+            row.update(updated_at=later, merged_at=None if i < 2 else later)
     if change.endswith("reopen"):
         rows = rows[:8]
         rows[4]["merged_at"] = None
@@ -3708,7 +3714,13 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
             elif change == "remove":
                 rows.pop(0)  # the first unread merge moves into a page already read
         budget = 11 if change == "reopen" or (change == "resume_reopen" and run) else 2
+        if change.startswith("split_") and not run:
+            budget = 4  # pages 1, 2, empty 3, verify 2, then restart five minutes later
         fresh, behind = pl.observe_merges(cfg, now)
+        if change.startswith("split_") and not run:
+            scan = json.loads(cursor.read_bytes())["scan"]
+            assert scan["verifying"] and len(scan["pages"]) == 1
+            assert scan["earliest_future"] == (now + dt.timedelta(seconds=1)).isoformat()
         for path in fresh:
             delivered.append(json.loads(path.read_bytes())["pull_request"]["number"])
             path.unlink()
@@ -3721,6 +3733,8 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
         assert json.loads(cursor.read_bytes())["through"] == NOW.isoformat()
     assert not behind
     assert sorted(delivered) == sorted(expected)
+    if change.startswith("split_"):
+        assert run <= 3
     if change == "stable":
         assert run < 10
 
