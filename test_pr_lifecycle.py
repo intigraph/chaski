@@ -3659,7 +3659,7 @@ def test_skip_open_warning(merge_drain, monkeypatch, changes):
     assert not list((delivery.parent / "receipts").glob("*.warning"))
 
 
-@pytest.mark.parametrize("change", ["stable", "insert", "remove"])
+@pytest.mark.parametrize("change", ["stable", "insert", "remove", "late_remove", "future", "long"])
 def test_resume_merge_pages(tmp_path, monkeypatch, change):
     cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
                     merge_inbox=str(tmp_path))
@@ -3667,7 +3667,11 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
     cursor, = tmp_path.glob("*.cursor")
     pr = merged_event()["pull_request"]
     at = (NOW + dt.timedelta(seconds=1)).isoformat()
-    rows = [dict(pr, number=n, merged_at=at, updated_at=at) for n in range(1, 17)]
+    count = 26 if change == "long" else 16
+    rows = [dict(pr, number=n, merged_at=at, updated_at=at) for n in range(1, count + 1)]
+    if change == "future":
+        later = (NOW + dt.timedelta(minutes=5, seconds=1)).isoformat()
+        rows[0].update(merged_at=later, updated_at=later)
     delivered = []
 
     def read(config, path):
@@ -3681,8 +3685,10 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
         return rows[2 * page - 2:2 * page]
 
     monkeypatch.setattr(pl, "_merge_get", read)
-    for run in range(16):
+    for run in range(20):
         now = NOW + dt.timedelta(minutes=5 * (run + 1))
+        if run == 2 and change == "late_remove":
+            rows.pop(2)  # page one still matches, page two has changed
         if run == 1:
             if change == "insert":
                 later = (now - dt.timedelta(seconds=1)).isoformat()
@@ -3698,7 +3704,9 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
             break
         assert json.loads(cursor.read_bytes())["through"] == NOW.isoformat()
     assert not behind
-    assert sorted(delivered) == list(range(1, 18 if change == "insert" else 17))
+    assert sorted(delivered) == list(range(1, count + 1 + (change == "insert")))
+    if change == "stable":
+        assert run < 10
 
 
 def test_stalled_merge_scan_counts_runs(tmp_path, monkeypatch, capsys):

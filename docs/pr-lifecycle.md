@@ -986,15 +986,18 @@ The first tick records a local UTC starting point per origin, graph and
 repository in a hidden `*.cursor` file. It imports no historical merges.
 Subsequent ticks scan closed pulls by descending update time, including a
 two-minute overlap bounded by that starting point. The actual merge time
-must be after enrollment and no later than tick start. Each scan requests
+must be after enrollment and no later than tick start. Each tick requests
 at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
 repository. Allow for these calls in the tick timeout and API budget.
-A scan that reaches the detail bound or the time limit of the run delivers the
-merges it verified, lists their numbers in the cursor file and logs `merge scan
-... continues in the next run`. The next tick reads only the others. The
-starting point moves once the whole gap is covered.
-The same happens when the list changed while it was read or exceeds the page
-bound. A gap beyond the page bound needs manual review.
+When a page, detail or time limit interrupts a scan, the tick delivers the
+merges it verified and saves their numbers and the completed pages in the
+cursor. The next tick repeats any partial page, skipping known merges.
+The scanner refreshes the first page on the first resume and checks saved
+pages in reverse order before advancing the watermark. These checks also
+share the tick budget. If the list shifts, the scanner restarts from the
+top and keeps the previous watermark. A scan can span any number of ticks.
+The log reports `scan has not advanced for N runs` when consecutive pauses
+leave the page position and number of accounted merges unchanged.
 If the list itself cannot be read, the scan keeps its previous cursor, delivers
 nothing and logs `unresolved merge scan`. Existing deliveries and open PRs still
 run. Deleting a cursor would discard coverage of the gap.

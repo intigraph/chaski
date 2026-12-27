@@ -1847,8 +1847,15 @@ def _closed_page(cfg, repo, page):
     return rows
 
 
-def _page_identity(rows):
-    return [[row.get(k) for k in ("number", "updated_at", "merged_at")] for row in rows]
+def _page_identity(rows, until):
+    # A merge listed just after tick start becomes eligible on a later tick
+    # even if the forge returns exactly the same row.
+    result = []
+    for row in rows:
+        merged = row.get("merged_at")
+        future = (_time_or_none(merged) or until) > until
+        result.append([row.get("number"), row.get("updated_at"), merged, future])
+    return result
 
 
 def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime, known, scan):
@@ -1868,12 +1875,12 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
     if refresh:
         rows = _closed_page(cfg, repo, 1)
         scan["refreshed"] = True
-        if _page_identity(rows) != pages[0]:
+        if _page_identity(rows, until) != pages[0]:
             pages.clear()
             saved, head = 0, rows
             print(f"pr-lifecycle: {repo}: {changed}, restarting scan", file=sys.stderr)
-    seen = {number for page in pages for number, _, _ in page}
-    previous = next((at for page in reversed(pages) for _, value, _ in reversed(page)
+    seen = {number for page in pages for number, _, _, _ in page}
+    previous = next((at for page in reversed(pages) for _, value, _, _ in reversed(page)
                      if (at := _time_or_none(value))), None)
     doubt, details = None, 0
     # Bound requests per run, not the number of pages in a window.
@@ -1882,7 +1889,7 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             if not pages:
                 raise ValueError("empty merge scan checkpoint")
             rows = _closed_page(cfg, repo, len(pages))
-            if _page_identity(rows) != pages.pop():
+            if _page_identity(rows, until) != pages.pop():
                 scan.clear()
                 raise ScanPaused(changed)
             if not pages:
@@ -1911,16 +1918,19 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
                 raise ScanPaused("merge detail bound reached")
             yield row
         if doubt:
+            # Continue delivering later pages within this run, but discard
+            # the suspect position even if the next read hits the deadline.
             scan.clear()
-            raise ScanPaused(doubt)
         if not rows or (previous and previous + MERGE_SKEW < since):
+            if doubt:
+                raise ScanPaused(doubt)
             if not saved:
                 return
             del pages[saved:]
             scan["checking"] = True
         else:
-            pages.append(_page_identity(rows))
-    raise ScanPaused("closed PR page bound reached")
+            pages.append(_page_identity(rows, until))
+    raise ScanPaused(doubt or "closed PR page bound reached")
 
 
 def _merge_event(cfg: Config, repo: str, number: int, row: dict | None):
