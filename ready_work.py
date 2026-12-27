@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import yaml
@@ -51,11 +51,21 @@ class Config:
     hauls: bool = False
 
 
-def load_config(path: Path | str) -> Config:
-    doc = yaml.safe_load(Path(path).read_text())
+class DecisionLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep)
+        if len(mapping) != len(node.value):
+            raise ValueError("ambiguous configuration")
+        return mapping
+
+
+def load_config(path: Path | str, *, strict: bool = False) -> Config:
+    doc = yaml.load(Path(path).read_text(), Loader=DecisionLoader if strict else yaml.SafeLoader)
     if not isinstance(doc, dict):
         raise ValueError("expected a configuration mapping")
     quipu = doc.get("quipu", doc.get("quipu_url"))
+    if strict and doc.get("quipu_url", quipu) != quipu:
+        raise ValueError("ambiguous server")
     graph = doc.get("graph")
     if not all(isinstance(s, str) and s.strip() for s in (quipu, graph)):
         raise ValueError("quipu and graph are required")
@@ -79,7 +89,7 @@ def load_config(path: Path | str) -> Config:
     return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command), hauls)
 
 
-def read_stopped(cfg: Config) -> frozenset[str]:
+def read_stopped(cfg: Config, *, strict: bool = False) -> frozenset[str]:
     """Only positive local evidence can release an assigned item."""
     try:
         result = subprocess.run(cfg.stopped_crew_command, capture_output=True, timeout=min(10, cfg.timeout_s),
@@ -90,6 +100,8 @@ def read_stopped(cfg: Config) -> frozenset[str]:
             raise ValueError("invalid stopped roster")
         return frozenset(names)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise
         print(f"ready-work: {type(exc).__name__}: skipping assigned items", file=sys.stderr)
         return frozenset()
 
@@ -146,15 +158,36 @@ def report_repeats(operation: str, tries: int):
         print(f"board-read: {operation} succeeded after {tries} tries, reason=proof_budget", file=sys.stderr)
 
 
-def read_ready(cfg: Config) -> list[dict]:
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
+def invalid_constant(value):
+    raise ValueError("invalid JSON number")
+
+
+def read_ready(cfg: Config, *, once: bool = False) -> list[dict]:
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready"]
     if cfg.hauls:
         cmd.append("--hauls")
     cmd.append("--json")
-    result, tries = read_board(cfg, cmd)
+    if once:
+        result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
+        tries = 1
+    else:
+        result, tries = read_board(cfg, cmd)
     if any(line and not READY_INFO.fullmatch(line) for line in result.stderr.splitlines()):
         raise ValueError("ready returned diagnostics, completeness unknown")
-    rows = json.loads(result.stdout)
+    if once:
+        receipts = re.findall(rb"sd: push read source tx (\d+), local tx (\d+),", result.stderr)
+        if len(receipts) > 1 or any(source != local for source, local in receipts):
+            raise ValueError("ambiguous or outdated replica")
+        rows = json.loads(result.stdout, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    else:
+        rows = json.loads(result.stdout)
     report_repeats("ready", tries)
     return rows
 
@@ -267,6 +300,29 @@ def haul_event_id(item: str, revision: int, members: list[dict]) -> str:
     return hashlib.sha256(f"chaski.ready-haul/v1\n{item}|{revision}|{pairs}".encode()).hexdigest()
 
 
+def group_route(cfg: Config, row: dict, members: list[dict], stopped: frozenset[str]) -> str | None:
+    focus = members[0] if members else row
+    if not any(focus["id"].startswith(e + ".") or focus.get("parent") == e for e in cfg.focus_epics):
+        return None
+    repo = route(row, stopped)
+    if not repo or any(route(member, stopped) != repo for member in members):
+        return None
+    return repo
+
+
+def report_candidate(row: dict, eid: str, repo: str) -> dict:
+    return {"id": row["id"], "updated_at": row.get("updated_at"), "event_id": eid,
+            "labels": [s for s in row["labels"] if s.lower().startswith("retry-after:")], "repo": repo}
+
+
+def report_status(verdict: str) -> str:
+    if verdict == "clear":
+        return "eligible"
+    if verdict in ("blocked-reported", "done-reported"):
+        return "ineligible"
+    return "UNKNOWN"
+
+
 def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
             stopped_crew: frozenset[str] | None = None, offline: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
@@ -282,18 +338,12 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
     candidates = []
     out = {}
     for row, members in groups:
-        focus = members[0] if members else row
-        if not any(focus["id"].startswith(e + ".") or focus.get("parent") == e for e in cfg.focus_epics):
-            continue
-        repo = route(row, stopped_crew)
-        if not repo or any(route(member, stopped_crew) != repo for member in members):
+        repo = group_route(cfg, row, members, stopped_crew)
+        if not repo:
             continue
         item, revision = row["id"], row["revision"]
         eid = haul_event_id(item, revision, members) if members else event_id(item, revision)
-        for part in (row, *members):
-            candidates.append({"id": part["id"], "updated_at": part.get("updated_at"), "event_id": eid,
-                               "labels": [s for s in part["labels"] if s.lower().startswith("retry-after:")],
-                               "repo": repo})
+        candidates.extend(report_candidate(part, eid, repo) for part in (row, *members))
         action = {"event_id": eid, "item": item, "revision": revision, "repo": repo, "pr": None,
                   "job": "task", "reason": "ready-work", "observed_at": observed}
         if members:
@@ -307,12 +357,106 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
     verdicts = report_verdicts(cfg, candidates)
     unknown = 0
     for candidate, verdict in zip(candidates, verdicts, strict=True):
-        if verdict != "clear":
-            unknown += verdict not in ("blocked-reported", "done-reported")
+        status = report_status(verdict)
+        if status != "eligible":
+            unknown += status == "UNKNOWN"
             out.pop(candidate["event_id"], None)
     if unknown:
         print(f"ready-work: report_state_unknown={unknown}", file=sys.stderr)
     return list(out.values())
+
+
+DECISION_SCHEMA = "chaski.ready-work-decision/v1"
+REQUEST_KEYS = {"schema", "nonce", "graph", "item", "revision", "job", "repo"}
+
+
+def parse_request(raw: str) -> dict:
+    request = json.loads(raw, object_pairs_hook=unique_object)
+    if (not isinstance(request, dict) or request.keys() != REQUEST_KEYS or request["schema"] != DECISION_SCHEMA
+            or not ITEM_RE.fullmatch(request["nonce"]) or not ITEM_RE.fullmatch(request["item"])
+            or not REPO_RE.fullmatch(request["repo"]) or type(request["revision"]) is not int
+            or request["revision"] < 1 or not isinstance(request["graph"], str) or not request["graph"].strip()
+            or not isinstance(request["job"], str) or not request["job"].strip()):
+        raise ValueError("invalid decision request")
+    return request
+
+
+def remaining(cfg: Config, deadline: float) -> Config:
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return replace(cfg, timeout_s=seconds)
+
+
+def check_task(cfg: Config, request: dict, answer: dict, deadline: float) -> tuple[str, str]:
+    if request["graph"] != cfg.graph:
+        return "ineligible", "wrong_graph"
+    if request["job"] != "task":
+        return "ineligible", "wrong_job"
+    rows = read_ready(cfg, once=True)
+    if not isinstance(rows, list):
+        return "UNKNOWN", "invalid_snapshot"
+    seen = set()
+    # Emission coalesces equal rows, including ones where False compares equal to 0.
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("bound_members", []), list):
+            return "UNKNOWN", "invalid_snapshot"
+        members = row.get("bound_members", [])
+        for part in (row, *members):
+            validate_row(part, grouped=True)
+            if (part["id"] in seen or part.get("stale", False) is not False
+                    or part.get("graph", cfg.graph) != cfg.graph):
+                return "UNKNOWN", "invalid_snapshot"
+            seen.add(part["id"])
+    target = None
+    for row, members in ready_groups(cfg, rows):
+        if row["id"] == request["item"]:
+            target = row, members
+    if target is None:
+        return "UNKNOWN", "missing_task"
+    row, members = target
+    answer["revision"] = row["revision"]
+    if members:
+        return "ineligible", "haul"
+    if row["revision"] != request["revision"]:
+        return "ineligible", "revision_changed"
+    if "assignee" not in row or (row["assignee"] is not None and not row["assignee"].strip()):
+        return "UNKNOWN", "missing_owner_state"
+    stopped = frozenset()
+    if row.get("assignee") and cfg.stopped_crew_command:
+        stopped = read_stopped(remaining(cfg, deadline), strict=True)
+    repo = group_route(cfg, row, members, stopped)
+    answer["repo"] = repo
+    if not repo:
+        return "ineligible", "no_route"
+    if repo != request["repo"]:
+        return "ineligible", "repo_changed"
+    candidate = report_candidate(row, event_id(row["id"], row["revision"]), repo)
+    verdict, = report_verdicts(remaining(cfg, deadline), [candidate])
+    status = report_status(verdict)
+    return status, "report_unknown" if status == "UNKNOWN" else verdict
+
+
+def decision(path: str, raw: str) -> dict:
+    answer = dict(schema=DECISION_SCHEMA, request=None, revision=None, repo=None, policy=None,
+                  observed_at=dt.datetime.now(dt.UTC).isoformat(), decision="UNKNOWN", reason="invalid_request")
+    try:
+        request = parse_request(raw)
+        answer.update(request=request, reason="invalid_config")
+        cfg = load_config(path, strict=True)
+        deadline = time.monotonic() + cfg.timeout_s
+        policy = json.dumps([DECISION_SCHEMA, asdict(cfg)], sort_keys=True, separators=(",", ":"))
+        answer.update(policy=hashlib.sha256(policy.encode()).hexdigest(), reason="read_failed")
+        result, reason = check_task(cfg, request, answer, deadline)
+        if load_config(path, strict=True) != cfg:
+            return dict(answer, reason="policy_changed")
+        if time.monotonic() >= deadline:
+            return dict(answer, reason="stale_observation")
+        answer.update(decision=result, reason=reason)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError, yaml.YAMLError):
+        # Keep raw diagnostics and configuration out of the wire response.
+        pass
+    return answer
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -321,7 +465,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--config", required=True)
     ap.add_argument("--fixture", type=Path, help="read a ready JSON list offline")
     ap.add_argument("--emitter", action="store_true", help="return a Chaski verdict array instead of JSONL")
+    ap.add_argument("--decide", metavar="JSON", help="check one current task without emitting")
     args = ap.parse_args(argv)
+    if args.decide is not None:
+        if args.fixture or args.emitter:
+            ap.error("--decide requires live reads and cannot emit")
+        answer = decision(args.config, args.decide)
+        print(json.dumps(answer, sort_keys=True))
+        return int(answer["decision"] == "UNKNOWN")
     try:
         cfg = load_config(args.config)
         rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)

@@ -589,6 +589,81 @@ Repeated reads yield the same event ID for the same item revision, even
 when observation time changes. The consumer checks liveness, claims, PRs
 and previous job results before acting.
 
+### Check one current task without emitting
+
+Invoke the installed producer with its **active** config, once per decision.
+Use a fresh unpredictable nonce for each call. The configured server is
+trusted locally and the graph must match exactly. For example,
+
+```sh
+chaski-ready-work --config /path/to/active.yaml --decide \
+  '{"schema":"chaski.ready-work-decision/v1","nonce":"example-73","graph":"https://seeds.example/project/demo","item":"demo-launch.2","revision":3,"job":"task","repo":"org/repo"}'
+```
+
+The request has exactly these seven fields. Use item-ID syntax for the nonce,
+a positive integer revision and the original single task's repository.
+An example stdout response follows, with the policy hash abbreviated.
+
+```json
+{
+  "schema": "chaski.ready-work-decision/v1",
+  "request": {
+    "schema": "chaski.ready-work-decision/v1",
+    "nonce": "example-73",
+    "graph": "https://seeds.example/project/demo",
+    "item": "demo-launch.2",
+    "revision": 3,
+    "job": "task",
+    "repo": "org/repo"
+  },
+  "revision": 3,
+  "repo": "org/repo",
+  "observed_at": "2026-12-27T09:00:00+00:00",
+  "policy": "<64 lowercase hex characters>",
+  "decision": "eligible",
+  "reason": "clear"
+}
+```
+
+Only consume one successful response directly from the trusted invocation.
+Require exit 0, the exact schema and echoed request, matching observed revision
+and repository, expected policy, a UTC observation within this call's freshness
+window and `eligible` with `clear`. Reject missing, extra, stale, mismatched
+or malformed evidence. Never cache the answer. The timestamp marks the start
+of observation. The original event establishes identity only. A new revision
+requires a new normal event.
+
+The schema versions the predicate. Bump it when eligibility semantics change.
+`policy` is SHA-256 over UTF-8 Python
+`json.dumps([DECISION_SCHEMA, asdict(cfg)], sort_keys=True, separators=(",", ":"))`,
+using the effective ready-work config including defaults, server, graph,
+ordered focus list, commands, timeout and haul mode. Pin that identity from
+the approved configuration. It identifies settings, not executable contents.
+Configuration is checked again before returning.
+
+* `eligible` and `ineligible` exit 0. Negative reasons include `wrong_graph`,
+  `wrong_job`, `haul`, `revision_changed`, `repo_changed`, `blocked-reported`
+  and `done-reported`. `no_route` covers focus, ownership, exclusions and
+  missing or ambiguous repository labels. Focus uses the exact epic followed
+  by a dot or an exact direct parent. There is no ancestor walk, additional
+  sprint membership test or priority cutoff.
+* `UNKNOWN` exits 1. Reasons include `invalid_request`, `invalid_config`,
+  `policy_changed`, `missing_task`, `missing_owner_state`, `invalid_snapshot`,
+  `read_failed`, `report_unknown` and `stale_observation`. Unavailable response
+  fields are null. Treat any invocation failure as unknown.
+
+This mode rejects fixture and emitter flags. It reads one complete Seeds
+ready list without retries, uses at most one stopped-owner read and one
+single-task report read under the configured timeout, and writes no event,
+claim or cap state. Use the same authoritative reader and read-only helpers
+as emission. An explicit null assignee proves unassigned. A reported replica
+transaction mismatch fails closed. Normal emission retains its retry rules.
+The consumer must still enforce all local holds, priority, governor, sprint,
+drain, capacity, cooldown and concurrency checks.
+
+Run the offline regression tests with
+`python3 -m pytest -q test_ready_decision.py test_ready_work.py test_board_retry.py`.
+
 ### Stale work blockers
 
 Run `chaski-stale-blocker --config FILE` with the ready-work configuration.
