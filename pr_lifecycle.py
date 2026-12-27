@@ -1882,7 +1882,8 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
                      if (at := _time_or_none(value))), None)
     details = 0
     # Bound requests per run, not the number of pages in a window.
-    for _ in range(11):
+    page_limit = 11
+    for _ in range(page_limit):
         if scan.get("verifying"):
             if not pages:
                 raise ValueError("empty merge scan checkpoint")
@@ -1900,9 +1901,12 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             continue
         rows = _closed_page(cfg, repo, 1 if refresh else len(pages) + 1)
         if refresh:
-            # If the refresh consumes this run, reserve two forward pages.
-            # Alternating reads would lose a full two-row page to two prepends.
-            scan["refresh_after"] = len(pages) + 2
+            # Double the forward checkpoint between head reads. In a growing
+            # doubtful pass only O(log N) of N page reads refresh the head,
+            # regardless of how reads are split across runs. At width W the
+            # frontier gains W*(N - O(log N)) slots, eventually outpacing
+            # periodic prepends averaging strictly fewer than W per read.
+            scan["refresh_after"] = 2 * len(pages)
             refreshed_this_run = True
             if _page_identity(rows, until) != pages[0]:
                 scan["doubt"] = changed
@@ -1932,8 +1936,9 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             continue
         if rows:
             pages.append(_page_identity(rows, until))
-        if refreshed_this_run:
-            # This run could cover both ends, so a doubtful scan can refresh next run.
+        if refreshed_this_run and len(pages) < page_limit:
+            # Keep frequent checks for short scans that can read both ends.
+            # Beyond one run's page limit, retain the geometric schedule.
             scan["refresh_after"] = len(pages)
         if not rows or (previous and previous + MERGE_SKEW < since):
             if doubt := scan.get("doubt"):

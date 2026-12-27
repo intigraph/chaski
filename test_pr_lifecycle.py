@@ -3747,6 +3747,55 @@ def test_resume_merge_pages(tmp_path, monkeypatch, change):
         assert run < 10
 
 
+@pytest.mark.parametrize("width,budget,count,cycle,runs", [
+    (2, 1, 8, (1, 1, 2), 40),
+    (50, 1, 200, (33, 33, 34), 40),
+    (2, 1, 8, (2, 2, 2, 1), 160),
+    (2, 2, 16, (4, 4, 4, 3), 240),
+    (2, 3, 24, (6, 6, 6, 5), 280),
+])
+def test_merge_scan_gains_on_periodic_prepends(monkeypatch, width, budget, count, cycle, runs):
+    cfg = replace(CFG, max_prs_per_repo=100)
+    rows = []
+    delivered = set()
+    scan = {}
+    heads = []
+
+    def read(config, repo, page):
+        nonlocal remaining
+        if not remaining:
+            raise pl.ReadDeadline("page budget exhausted")
+        remaining -= 1
+        if page == 1:
+            heads.append(run)
+        return rows[width * (page - 1):width * page]
+
+    monkeypatch.setattr(pl, "_closed_page", read)
+    for run in range(5 * runs):
+        now = NOW + dt.timedelta(seconds=run + 1)
+        if run <= runs:
+            size = cycle[(run - 1) % len(cycle)] if run else count
+            rows[:0] = [dict(number=len(rows) + i + 1, merged_at=now.isoformat(), updated_at=now.isoformat())
+                        for i in range(size)]
+        remaining = budget
+        try:
+            for row in pl._merged_rows(cfg, "example/project", NOW, now, delivered.copy(), scan):
+                assert row["number"] not in delivered
+                delivered.add(row["number"])
+        except (pl.ReadDeadline, pl.ScanPaused):
+            scan = json.loads(json.dumps(scan))
+        else:
+            assert run > runs
+            assert scan["verifying"] and not scan["pages"]
+            break
+        if run == runs:
+            assert set(range(1, count + 1)) <= delivered
+            assert len(heads) >= 3 and heads[-1] > runs // 4
+    else:
+        pytest.fail("scan never verified after arrivals stopped")
+    assert delivered == set(range(1, len(rows) + 1))
+
+
 def test_stalled_merge_scan_counts_runs(tmp_path, monkeypatch, capsys):
     cfg = replace(CFG, repos=("example/project",), merge_inbox=str(tmp_path))
     pl.observe_merges(cfg, NOW)
