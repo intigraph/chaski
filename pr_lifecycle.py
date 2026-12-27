@@ -1861,12 +1861,23 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
     pages = scan.setdefault("pages", [])
     saved = len(pages)
     changed = "closed PR list changed while it was read"
+    # Refresh the head on the first resume. Do this only once per pass so
+    # even a budget of one page per run leaves time for the tail.
+    head = None
+    refresh = saved and not scan.get("refreshed")
+    if refresh:
+        rows = _closed_page(cfg, repo, 1)
+        scan["refreshed"] = True
+        if _page_identity(rows) != pages[0]:
+            pages.clear()
+            saved, head = 0, rows
+            print(f"pr-lifecycle: {repo}: {changed}, restarting scan", file=sys.stderr)
     seen = {number for page in pages for number, _, _ in page}
     previous = next((at for page in reversed(pages) for _, value, _ in reversed(page)
                      if (at := _time_or_none(value))), None)
     doubt, details = None, 0
     # Bound requests per run, not the number of pages in a window.
-    for _ in range(11):
+    for _ in range(10 if refresh else 11):
         if scan.get("checking"):
             if not pages:
                 raise ValueError("empty merge scan checkpoint")
@@ -1877,7 +1888,8 @@ def _merged_rows(cfg: Config, repo: str, since: dt.datetime, until: dt.datetime,
             if not pages:
                 return
             continue
-        rows = _closed_page(cfg, repo, len(pages) + 1)
+        rows = head if head is not None else _closed_page(cfg, repo, len(pages) + 1)
+        head = None
         for row in rows:
             number, updated = row.get("number"), _time_or_none(row.get("updated_at"))
             if type(number) is not int or number < 1:
