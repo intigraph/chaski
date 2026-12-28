@@ -343,3 +343,50 @@ def test_haul_order_and_action_limit():
     assert first["event_id"] != second["event_id"]
     with pytest.raises(ValueError, match="action limit"):
         offline_records(GROUPED, [ROW, dict(HAUL, bound_members=[HEAD, dict(TAIL, id="x" * 4096)])], NOW)
+
+
+def test_exact_focus_is_additive_and_preserves_order(config):
+    path = Path(config[1])
+    other = dict(ROW, id="demo-other.4")
+    assert offline_records(rw.load_config(path), [other], NOW) == []
+    path.write_text(path.read_text() + """focus_items:
+  - {id: demo-one.2, revision: 3}
+  - {id: demo-other.4, revision: 3}
+""")
+    rows = [other, dict(other, revision=4), dict(other, id="demo-other.40"),
+            dict(other, id="demo-other.4.1"), dict(other, id="child", parent=other["id"]), ROW]
+    expected = offline_records(rw.Config("server", "graph", ("demo-other", "demo-one")), [other, ROW], NOW)
+    assert offline_records(rw.load_config(path), rows, NOW) == expected
+
+
+@pytest.mark.parametrize("value", [
+    "null", "demo-item", "[demo-item]", "[{id: demo-item}]", "[{id: '*', revision: 1}]",
+    "[{id: 1, revision: 2}]", "[{id: demo-item, revision: 1, descendants: true}]",
+    *[f"[{{id: demo-item, revision: {r}}}]" for r in ("true", "0", "-1", "1.0", "'1'")],
+])
+def test_invalid_exact_focus(config, value):
+    path = Path(config[1])
+    path.write_text(path.read_text() + f"focus_items: {value}\n")
+    with pytest.raises(ValueError, match="focus_items"):
+        rw.load_config(path)
+
+
+@patch("ready_work.report_verdicts", return_value=["blocked-reported"])
+def test_exact_focus_uses_normal_admission(reports):
+    cfg = rw.Config("server", "graph", (), focus_items=frozenset({("demo-one.2", 3)}))
+    for changes in (dict(held=True), dict(assignee="active"), dict(labels=[]), dict(open_blockers=["other"])):
+        assert rw.records(cfg, [dict(ROW, **changes)], NOW) == []
+    reports.assert_not_called()
+    row = dict(ROW, labels=["repo:org/repo", "retry-after:tomorrow"])
+    assert rw.records(cfg, [row], NOW) == []
+    reports.assert_called_once()
+    candidate, = reports.call_args.args[1]
+    assert candidate["event_id"] == rw.event_id("demo-one.2", 3)
+    assert candidate["labels"] == ["retry-after:tomorrow"]
+
+
+def test_exact_focus_never_selects_haul():
+    pairs = frozenset((r["id"], r["revision"]) for r in (HAUL, HEAD, TAIL))
+    cfg = rw.Config("server", "graph", (), hauls=True, focus_items=pairs)
+    assert offline_records(cfg, [HAUL], NOW) == []
+    assert offline_records(cfg, [HEAD], NOW)[0]["action"]["item"] == HEAD["id"]
