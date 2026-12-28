@@ -24,10 +24,22 @@ def report_verdicts(root, rows):
     """Use the drain's report history and predicate, excluding unrelated gates."""
     from shantytown import ephemeral as eph, ephemeral_archive as archive, recruit
 
+    # Older drains can expose a legacy-only detector. Require plain support
+    # even when the ledger is empty or contains only unrelated JSON.
+    is_job = getattr(eph, "is_ephemeral_name", None)
+    if not callable(is_job) or not is_job("rex-abcdef"):
+        raise ValueError("missing plain job name support")
+
     items = {row["id"] for row in rows}
 
     def relevant(rec):
-        return rec["job"] == "task" and rec["item"] in items
+        if rec["job"] not in eph.JOBS:
+            raise ValueError("unknown job kind")
+        if rec["job"] != "task":
+            return False
+        if not isinstance(rec["item"], str) or not rec["item"]:
+            raise ValueError("missing task identity")
+        return rec["item"] in items
 
     def unreadable(reason):
         raise ValueError(reason)
@@ -35,22 +47,36 @@ def report_verdicts(root, rows):
     # records() skips unreadable files. Check coverage against the ledger
     # inventory, including archived files missing from the lookup index.
     index = archive.index_rows(root)
-    expected = {name for name, rec in index.items() if relevant(rec)}
+    inventory = set()
     for _, filename in eph.ledger_entries(eph.ledger_dir(root), on_error=unreadable):
-        if filename and filename.startswith(eph.PREFIX) and filename.endswith(".json"):
+        if filename and filename.endswith(".json"):
             name = filename[:-5]
-            if name not in index:
-                expected.add(name)
-    records = eph.records(root, include_archive=True, where=relevant)
-    invalid = set()
-    for name in expected.difference(rec["name"] for rec in records):
-        if name not in index:
-            raise ValueError("unattributed gap in job history")
-        invalid.add(index[name]["item"])
+            if not (name.startswith(eph.PREFIX) or is_job(name)):
+                continue
+            if name in inventory:
+                raise ValueError("ambiguous job history")
+            inventory.add(name)
 
-    for rec in records:
+    # Filtering by index identity can hide a blocked task. Read all indexed
+    # jobs once per batch, retaining the indexed lookup so unindexed archive
+    # files remain gaps. The caller rejects a scan that exceeds its timeout.
+    history = eph.records(root, include_archive=True, where=lambda _: True)
+    # Without the record, the index cannot prove which item the gap affects.
+    if (inventory | index.keys()).difference(rec["name"] for rec in history):
+        raise ValueError("unattributed gap in job history")
+
+    invalid = set()
+    records = []
+    for rec in history:
+        indexed = index.get(rec["name"])
+        if indexed and (indexed["job"], indexed.get("item")) != (rec["job"], rec.get("item")):
+            for identity in (indexed, rec):
+                if relevant(identity):
+                    invalid.add(identity["item"])
+            continue
         if not relevant(rec):
             continue
+        records.append(rec)
         ended = rec.get("ended_at")
         if rec["state"] == eph.DONE:
             if (type(ended) not in (float, int) or not math.isfinite(ended)
