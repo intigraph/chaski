@@ -544,7 +544,13 @@ Like [main-red](main-red.md), ready work proposes a task without a PR.
 Run `chaski-ready-work --config pr-lifecycle.example.yaml` for JSONL.
 Set `sd` to an executable or argv list, `quipu` (or the shared `quipu_url`)
 to the server, and `graph` to the project graph. Set the required
-`focus_epics` list to your epic IDs. An empty list disables all matches.
+`focus_epics` list to your epic IDs. Use an empty list to disable epic matches.
+
+The optional `focus_items` list adds exact standalone revisions, for example
+`focus_items: [{id: demo-other.4, revision: 3}]`. Each entry requires an item
+ID and a positive integer revision. It adds no descendants or hauls. A later
+revision must independently match an epic or another entry. An item matching
+both selectors emits once in tracker order.
 
 Each invocation runs `sd --quipu SERVER --graph GRAPH ready --json` once.
 The result must be a complete list with an ID, positive integer revision,
@@ -552,7 +558,7 @@ status and labels on every row. A timeout, command failure, stderr diagnostic
 or malformed snapshot fails the whole run without output. Use `--fixture FILE`
 to replay a JSON list offline.
 
-An open item qualifies by dotted epic prefix or exact parent. Holds, blockers,
+Epic selection uses a dotted ID prefix or exact parent. Only open items qualify. Holds, blockers,
 parked work and decision labels suppress it. A single valid `repo:owner/name`
 or `project:owner/name` is required. Missing, invalid or ambiguous routes
 produce no event.

@@ -1,7 +1,7 @@
-"""Emit a task event for each open, ready revision in a focus epic.
+"""Emit a task event for each selected open, ready revision.
 
 Set hauls: true in the configuration to request bound groups from the
-tracker. Only the first member selects focus. All members and the haul
+tracker. Only the first member selects epic focus. All members and the haul
 must pass admission before the ordered revisions travel in one action.
 """
 import argparse
@@ -49,6 +49,7 @@ class Config:
     timeout_s: int = 60
     stopped_crew_command: tuple[str, ...] = ()
     hauls: bool = False
+    focus_items: frozenset[tuple[str, int]] = frozenset()
 
 
 def load_config(path: Path | str) -> Config:
@@ -67,6 +68,18 @@ def load_config(path: Path | str) -> Config:
     epics = doc.get("focus_epics")
     if not isinstance(epics, list) or not all(isinstance(e, str) and ITEM_RE.fullmatch(e) for e in epics):
         raise ValueError("focus_epics must be a list of item IDs")
+    items = doc.get("focus_items", [])
+    if not isinstance(items, list):
+        raise ValueError("focus_items must be a list")
+    pairs = set()
+    for entry in items:
+        if not isinstance(entry, dict) or entry.keys() != {"id", "revision"}:
+            raise ValueError("each focus_items entry requires exactly id and revision")
+        item, revision = entry["id"], entry["revision"]
+        if (not isinstance(item, str) or not ITEM_RE.fullmatch(item)
+                or type(revision) is not int or revision < 1):
+            raise ValueError("invalid focus_items ID or revision")
+        pairs.add((item, revision))
     timeout = doc.get("timeout_s", 60)
     if type(timeout) is not int or not 1 <= timeout <= 600:
         raise ValueError("timeout_s must be an integer 1..600")
@@ -76,7 +89,7 @@ def load_config(path: Path | str) -> Config:
     hauls = doc.get("hauls", False)
     if type(hauls) is not bool:
         raise ValueError("hauls must be a boolean")
-    return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command), hauls)
+    return Config(quipu, graph, tuple(epics), tuple(sd), timeout, tuple(command), hauls, frozenset(pairs))
 
 
 def read_stopped(cfg: Config) -> frozenset[str]:
@@ -283,12 +296,14 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
     out = {}
     for row, members in groups:
         focus = members[0] if members else row
-        if not any(focus["id"].startswith(e + ".") or focus.get("parent") == e for e in cfg.focus_epics):
+        item, revision = row["id"], row["revision"]
+        exact = not members and (item, revision) in cfg.focus_items
+        epic = any(focus["id"].startswith(e + ".") or focus.get("parent") == e for e in cfg.focus_epics)
+        if not (exact or epic):
             continue
         repo = route(row, stopped_crew)
         if not repo or any(route(member, stopped_crew) != repo for member in members):
             continue
-        item, revision = row["id"], row["revision"]
         eid = haul_event_id(item, revision, members) if members else event_id(item, revision)
         for part in (row, *members):
             candidates.append({"id": part["id"], "updated_at": part.get("updated_at"), "event_id": eid,

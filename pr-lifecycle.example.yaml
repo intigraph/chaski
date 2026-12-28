@@ -70,6 +70,10 @@ sd: [sd]
 #   timeout_s: 20
 graph: https://seeds.example/project/demo
 focus_epics: [demo-launch, demo-tools]
+# Optional extra standalone revisions. Each entry matches only this ID and revision.
+# focus_items:
+#   - id: demo-other.4
+#     revision: 3
 # --- emitter ---
 # Add this block to the chaski rules file (the adapter config above goes to
 # /etc/chaski/pr-lifecycle.yaml).
