@@ -61,12 +61,11 @@ def report_verdicts(root, rows):
     # jobs once per batch, retaining the indexed lookup so unindexed archive
     # files remain gaps. The caller rejects a scan that exceeds its timeout.
     history = eph.records(root, include_archive=True, where=lambda _: True)
-    invalid = set()
-    for name in (inventory | index.keys()).difference(rec["name"] for rec in history):
-        if name not in index or not relevant(index[name]):
-            raise ValueError("unattributed gap in job history")
-        invalid.add(index[name]["item"])
+    # Without the record, the index cannot prove which item the gap affects.
+    if (inventory | index.keys()).difference(rec["name"] for rec in history):
+        raise ValueError("unattributed gap in job history")
 
+    invalid = set()
     records = []
     for rec in history:
         indexed = index.get(rec["name"])

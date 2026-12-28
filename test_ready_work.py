@@ -220,9 +220,9 @@ def test_consumer_reports(tmp_path, capsys, drain_config):
     assert event["action"]["revision"] == 4
     assert not capsys.readouterr().err
     (month / "eph-task-aaaaaa.json").write_text("{")
-    event, = rw.records(cfg, [ROW, retry], NOW)
-    assert event["action"]["revision"] == 4
-    assert "report_state_unknown=1" in capsys.readouterr().err
+    assert rw.records(cfg, [ROW, retry], NOW) == []
+    assert "report_state_unknown=2" in capsys.readouterr().err
+    (month / "eph-task-aaaaaa.json").write_text(json.dumps(done))
     path.write_text(json.dumps(dict(blocked, result={"verdict": "unknown"})))
     assert rw.records(cfg, [retry], NOW) == []
     assert "report_state_unknown=1" in capsys.readouterr().err
@@ -367,6 +367,10 @@ def test_job_inventory(tmp_path, capsys, drain_config, name, location):
     assert rw.records(drain_config, [ROW], NOW) == []
     assert "report_state_unknown=1" in capsys.readouterr().err
 
+    other = dict(ROW, id="demo-one.3")
+    assert rw.records(drain_config, [ROW, other], NOW) == []
+    assert "report_state_unknown=2" in capsys.readouterr().err
+
     path.write_text(json.dumps(record))
     if location == "unindexed":
         assert rw.records(drain_config, [ROW], NOW) == []
@@ -439,9 +443,14 @@ def test_archive_index_cannot_hide_blocked_task(tmp_path, capsys, drain_config, 
     assert event["action"]["revision"] == other["revision"]
     assert "report_state_unknown=1" in capsys.readouterr().err
 
+    claimed = dict(ROW, id="demo-one.3")
     path.write_text("{")
-    assert rw.records(drain_config, [ROW], NOW) == []
-    assert "report_state_unknown=1" in capsys.readouterr().err
+    for missing in (False, True):
+        if missing:
+            path.unlink()
+        for batch in ([ROW], [ROW, claimed], [claimed, ROW, other]):
+            assert rw.records(drain_config, batch, NOW) == []
+            assert f"report_state_unknown={len(batch)}" in capsys.readouterr().err
 
     path.write_text(json.dumps(indexed))
     event, = rw.records(drain_config, [ROW], NOW)
