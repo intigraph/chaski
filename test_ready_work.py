@@ -418,3 +418,32 @@ def test_skipped_job_is_an_inventory_gap(tmp_path, monkeypatch, filename):
                         SimpleNamespace(ephemeral=eph, ephemeral_archive=archive, recruit=None))
     with pytest.raises(ValueError, match="unattributed gap"):
         report_verdicts(tmp_path, [ROW])
+
+
+@pytest.mark.parametrize("name", ["rex-abcdef", "eph-task-abcdef"])
+@pytest.mark.parametrize("change", [{"item": "demo-one.3"}, {"job": "review"}], ids=["item", "kind"])
+def test_archive_index_cannot_hide_blocked_task(tmp_path, capsys, drain_config, name, change):
+    month = tmp_path / "ephemeral" / "archive" / "2026-01"
+    month.mkdir(parents=True)
+    blocked = dict(name=name, job="task", item=ROW["id"], state="done", ended_at=10,
+                   result={"verdict": "blocked"})
+    indexed = dict(blocked, month=month.name) | change
+    (month.parent / "index.jsonl").write_text(json.dumps(indexed))
+    path = month / f"{name}.json"
+    path.write_text(json.dumps(blocked))
+    assert rw.records(drain_config, [ROW], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err
+
+    other = dict(ROW, id="demo-one.4", revision=5)
+    event, = rw.records(drain_config, [ROW, other], NOW)
+    assert event["action"]["revision"] == other["revision"]
+    assert "report_state_unknown=1" in capsys.readouterr().err
+
+    path.write_text("{")
+    assert rw.records(drain_config, [ROW], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err
+
+    path.write_text(json.dumps(indexed))
+    event, = rw.records(drain_config, [ROW], NOW)
+    assert event["action"]["revision"] == ROW["revision"]
+    assert not capsys.readouterr().err

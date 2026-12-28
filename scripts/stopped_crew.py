@@ -47,7 +47,6 @@ def report_verdicts(root, rows):
     # records() skips unreadable files. Check coverage against the ledger
     # inventory, including archived files missing from the lookup index.
     index = archive.index_rows(root)
-    expected = {name for name, rec in index.items() if relevant(rec)}
     inventory = set()
     for _, filename in eph.ledger_entries(eph.ledger_dir(root), on_error=unreadable):
         if filename and filename.endswith(".json"):
@@ -57,21 +56,28 @@ def report_verdicts(root, rows):
             if name in inventory:
                 raise ValueError("ambiguous job history")
             inventory.add(name)
-            if name not in index:
-                expected.add(name)
-    records = eph.records(root, include_archive=True, where=relevant)
+
+    # Filtering by index identity can hide a blocked task. Read all indexed
+    # jobs once per batch, retaining the indexed lookup so unindexed archive
+    # files remain gaps. The caller rejects a scan that exceeds its timeout.
+    history = eph.records(root, include_archive=True, where=lambda _: True)
     invalid = set()
-    for name in expected.difference(rec["name"] for rec in records):
-        if name not in index:
+    for name in (inventory | index.keys()).difference(rec["name"] for rec in history):
+        if name not in index or not relevant(index[name]):
             raise ValueError("unattributed gap in job history")
         invalid.add(index[name]["item"])
 
-    for rec in records:
+    records = []
+    for rec in history:
         indexed = index.get(rec["name"])
-        if indexed and (indexed["job"], indexed["item"]) != (rec["job"], rec["item"]):
-            raise ValueError("job identity disagrees with archive index")
+        if indexed and (indexed["job"], indexed.get("item")) != (rec["job"], rec.get("item")):
+            for identity in (indexed, rec):
+                if relevant(identity):
+                    invalid.add(identity["item"])
+            continue
         if not relevant(rec):
             continue
+        records.append(rec)
         ended = rec.get("ended_at")
         if rec["state"] == eph.DONE:
             if (type(ended) not in (float, int) or not math.isfinite(ended)
