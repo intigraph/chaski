@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -153,7 +155,6 @@ def test_single_crew_read(config, capsys, response, expected):
 
 
 def test_stopped_names_match_session_and_pane():
-    from types import SimpleNamespace
     from unittest.mock import Mock
 
     from scripts.stopped_crew import stopped_names
@@ -190,11 +191,17 @@ def test_report_filter():
     assert event["action"]["revision"] == 3
 
 
-@pytest.mark.skipif(not os.getenv("ST_PYTHON"), reason="needs the drain Python environment")
-def test_consumer_reports(tmp_path, capsys):
+@pytest.fixture
+def drain_config(tmp_path):
+    if not os.getenv("ST_PYTHON"):
+        pytest.skip("needs the drain Python environment")
     helper = Path(__file__).parent / "scripts" / "stopped_crew.py"
-    cfg = rw.Config("server", "graph", CFG.focus_epics,
-                    stopped_crew_command=(os.environ["ST_PYTHON"], str(helper), str(tmp_path)))
+    return rw.Config("server", "graph", CFG.focus_epics,
+                     stopped_crew_command=(os.environ["ST_PYTHON"], str(helper), str(tmp_path)))
+
+
+def test_consumer_reports(tmp_path, capsys, drain_config):
+    cfg = drain_config
     ledger = tmp_path / "ephemeral"
     month = ledger / "archive" / "2026-01"
     month.mkdir(parents=True)
@@ -343,3 +350,71 @@ def test_haul_order_and_action_limit():
     assert first["event_id"] != second["event_id"]
     with pytest.raises(ValueError, match="action limit"):
         offline_records(GROUPED, [ROW, dict(HAUL, bound_members=[HEAD, dict(TAIL, id="x" * 4096)])], NOW)
+
+
+@pytest.mark.parametrize("name", ["rex-abcdef", "eph-task-abcdef", "eph-damaged!"])
+@pytest.mark.parametrize("location", ["hot", "unindexed", "indexed", "missing"])
+def test_job_inventory(tmp_path, capsys, drain_config, name, location):
+    ledger = tmp_path / "ephemeral"
+    month = ledger / "archive" / "2026-01"
+    month.mkdir(parents=True)
+    record = dict(name=name, job="task", item=ROW["id"], state="done", ended_at=10, result={"verdict": "merged"})
+    if location in ("indexed", "missing"):
+        (month.parent / "index.jsonl").write_text(json.dumps(dict(record, month=month.name)))
+    path = (ledger if location == "hot" else month) / f"{name}.json"
+    if location != "missing":
+        path.write_text("{")
+    assert rw.records(drain_config, [ROW], NOW) == []
+    assert "report_state_unknown=1" in capsys.readouterr().err
+
+    path.write_text(json.dumps(record))
+    if location == "unindexed":
+        assert rw.records(drain_config, [ROW], NOW) == []
+        assert "report_state_unknown=1" in capsys.readouterr().err
+        return
+    assert rw.report_verdicts(drain_config, [dict(ROW, repo="org/repo")]) == ["done-reported"]
+    path.write_text(json.dumps(dict(record, result={"verdict": "blocked"})))
+    assert rw.report_verdicts(drain_config, [dict(ROW, repo="org/repo")]) == ["blocked-reported"]
+
+
+def test_plain_job_identity(tmp_path, drain_config):
+    ledger = tmp_path / "ephemeral"
+    ledger.mkdir()
+    (ledger / "settings.json").write_text("{")
+    path = ledger / "rex-abcdef.json"
+    record = dict(name=path.stem, job="review", item=ROW["id"], state="done",
+                  ended_at=10, result={"verdict": "approve"})
+    path.write_text(json.dumps(record))
+    assert rw.report_verdicts(drain_config, [dict(ROW, repo="org/repo")]) == ["clear"]
+    for change in ({"job": None}, {"name": "rex-123456"}, {"job": "task", "item": None}):
+        path.write_text(json.dumps(record | change))
+        assert rw.report_verdicts(drain_config, [dict(ROW, repo="org/repo")]) == ["unknown"]
+
+
+@pytest.mark.parametrize("detector", [None, lambda name: name.startswith("eph-")])
+def test_incompatible_detector(tmp_path, monkeypatch, detector):
+    from scripts.stopped_crew import report_verdicts
+
+    eph = SimpleNamespace(is_ephemeral_name=detector)
+    monkeypatch.setitem(sys.modules, "shantytown",
+                        SimpleNamespace(ephemeral=eph, ephemeral_archive=None, recruit=None))
+    with pytest.raises(ValueError, match="plain job name support"):
+        report_verdicts(tmp_path, [ROW])
+
+
+@pytest.mark.parametrize("filename", ["trike-123abc.json", "eph-damaged!.json"])
+def test_skipped_job_is_an_inventory_gap(tmp_path, monkeypatch, filename):
+    from scripts.stopped_crew import report_verdicts
+
+    eph = SimpleNamespace(
+        PREFIX="eph-",
+        is_ephemeral_name=lambda name: name in {"rex-abcdef", "trike-123abc"},
+        ledger_dir=lambda root: root,
+        ledger_entries=lambda root, on_error: [(0, filename)],
+        records=lambda root, **kwargs: [],
+    )
+    archive = SimpleNamespace(index_rows=lambda root: {})
+    monkeypatch.setitem(sys.modules, "shantytown",
+                        SimpleNamespace(ephemeral=eph, ephemeral_archive=archive, recruit=None))
+    with pytest.raises(ValueError, match="unattributed gap"):
+        report_verdicts(tmp_path, [ROW])
