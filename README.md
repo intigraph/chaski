@@ -131,8 +131,10 @@ restart. A successful batch can include conflicts. The prior verdict and outbox
 remain intact while other items proceed. A later change or reconciliation can
 supply a definitive verdict.
 
-Restrict the `chaski.changes.deadline` warning log to authorized operators.
-It includes a bounded item key and the first two timestamps. Unsafe keys and
+By default only the counter is available. To collect evidence, attach a handler
+for an authorized destination directly to the `chaski.changes.deadline` logger.
+Keep propagation disabled and retain its null handler to prevent stderr fallback.
+Each warning includes a bounded item key and the first two timestamps. Unsafe keys and
 malformed dates are suppressed. Metrics contain only the emitter label.
 
 ### Daily directive backlog

@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import time
 import urllib.parse
+from datetime import datetime
 
 from adapter_stderr import RequestCapRefused, adapter_failure, redact
 from adapter_process import run as run_process
@@ -33,8 +34,11 @@ except ModuleNotFoundError as exc:
 
 LOG = logging.getLogger("chaski.changes")
 DEADLINE_LOG = logging.getLogger("chaski.changes.deadline")
+DEADLINE_LOG.propagate = False
+# Absorb warnings locally so logging.lastResort cannot print evidence to stderr.
+DEADLINE_LOG.addHandler(logging.NullHandler())
 _DEADLINE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-                       r"(?:[.][0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+                       r"(?:[.][0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-5][0-9])")
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 BATCH = 2
 # A failed adapter tick (e.g. a Quipu read that timed out) retries after an
@@ -42,6 +46,16 @@ BATCH = 2
 # consecutive failure, capped. The change inbox keeps the work meanwhile.
 UNKNOWN_BACKOFF_BASE_S = 60
 UNKNOWN_BACKOFF_MAX_S = 3600
+
+
+def _valid_deadline(value):
+    if not _DEADLINE.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def unknown_backoff(failures: int, drain_interval_s: float = 0) -> float:
@@ -648,7 +662,7 @@ class ChangeRunner(Runner):
             self.deadline_conflicts += 1
             # Only two bounded timestamps and a safe key may reach the diagnostic log.
             dates = evidence[len(prefix):len(prefix) + 96].split(", ", 2)[:2]
-            if len(dates) != 2 or not all(_DEADLINE.fullmatch(value) for value in dates):
+            if len(dates) != 2 or not all(_valid_deadline(value) for value in dates):
                 dates = ["unavailable"]
             key = redact(item) if re.fullmatch(r"[a-zA-Z0-9_./:#~-]{1,256}", item) else "suppressed"
             DEADLINE_LOG.warning("incremental emitter %s deadline conflict item=%s deadlines=%s",

@@ -1,5 +1,7 @@
 """Delivery invariants for changed subsets, restart recovery and time deadlines."""
 import json
+import logging
+from io import StringIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -730,8 +732,20 @@ def test_poll_catch_up_is_bounded_to_ten_pages_of_100_and_reports_lag(setup):
     assert conn.execute("SELECT tx FROM change_cursor").fetchone()[0] == 20
 
 
+@pytest.fixture
+def restricted_log():
+    stream = StringIO()
+    handler = logging.StreamHandler(stream)
+    inc.DEADLINE_LOG.addHandler(handler)
+    try:
+        yield stream
+    finally:
+        inc.DEADLINE_LOG.removeHandler(handler)
+        handler.close()
+
+
 @pytest.mark.parametrize("good,bad", [("TRACED", "UNTRACED"), ("NOT_LAPSED", "LAPSED")])
-def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, good, bad):
+def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, restricted_log, good, bad):
     conn = connect(tmp_path / "state.db")
     emitter = Emitter("view", ["unused"], 1000, "owner", key="entity", from_verdict=good,
                       to_verdict=bad, resolve_recovery=True, change_driven=True, drain_interval_s=0)
@@ -779,9 +793,12 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, good, bad):
     assert not conn.execute("SELECT * FROM adapter_deadlines").fetchall()
     metrics = runner.metrics(str)
     assert 'chaski_emitter_deadline_conflicts_total{emitter="view"} 1' in metrics
+    diagnostic = restricted_log.getvalue()
+    stderr = capsys.readouterr().err
     for value in ("alpha", first, second):
-        assert value in caplog.text and value not in str(metrics)
-    assert "secret" not in caplog.text and "no grace fallback" not in caplog.text
+        assert value in diagnostic and value not in str(metrics)
+        assert value not in caplog.text and value not in stderr
+    assert "secret" not in diagnostic and "no grace fallback" not in diagnostic
     assert first not in str(list(conn.iterdump()))
 
     records["beta"] = {"entity": "beta", "verdict": good}
@@ -803,7 +820,7 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, good, bad):
     conn.close()
 
 
-def test_conflict_diagnostics_exclude_other_unknowns_and_bound_untrusted_fields(setup, caplog):
+def test_conflict_diagnostics_exclude_other_unknowns_and_bound_untrusted_fields(setup, restricted_log):
     _, _, runner, _ = setup
     item = "secret\n" + "x" * 500
     unknown = {"item": item, "verdict": "UNKNOWN", "quarantine": "deadline-unknown"}
@@ -814,4 +831,35 @@ def test_conflict_diagnostics_exclude_other_unknowns_and_bound_untrusted_fields(
         {**unknown, "evidence": prefix + "secret, " + "x" * 10000},
     ])
     assert runner.deadline_conflicts == 1
-    assert caplog.messages == ["incremental emitter e deadline conflict item=suppressed deadlines=unavailable"]
+    assert restricted_log.getvalue().splitlines() == [
+        "incremental emitter e deadline conflict item=suppressed deadlines=unavailable"
+    ]
+
+
+def deadline_conflict(second):
+    return {"item": "alpha", "verdict": "UNKNOWN", "quarantine": "deadline-unknown",
+            "evidence": "alpha: deadline UNKNOWN: conflicting traceability deadlines; "
+                        f"no grace fallback: 2032-02-29T00:00:00Z, {second}"}
+
+
+def test_conflict_without_restricted_handler_counts_silently(setup, caplog, capsys, monkeypatch):
+    _, _, runner, _ = setup
+    record = deadline_conflict("2032-03-01T00:00:00Z")
+    runner._report_deadline_conflicts([record])
+    assert not caplog.records
+    # Without root handlers, a bare warning would reach logging.lastResort.
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    runner._report_deadline_conflicts([record])
+    assert runner.deadline_conflicts == 2
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("invalid", [
+    "2030-99-99T25:61:61Z", "2030-02-29T00:00:00Z", "2030-01-01T24:00:00Z",
+    "2030-01-01T00:00:00+00:60", "2030-01-01T00:00:00+24:00",
+])
+def test_invalid_deadline_suppresses_both_dates(setup, restricted_log, invalid):
+    _, _, runner, _ = setup
+    runner._report_deadline_conflicts([deadline_conflict(invalid)])
+    assert runner.deadline_conflicts == 1
+    assert restricted_log.getvalue() == "incremental emitter e deadline conflict item=alpha deadlines=unavailable\n"
