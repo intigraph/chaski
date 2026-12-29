@@ -30,7 +30,7 @@ def frozen(tmp_path, monkeypatch):
     due(db, 'y')
     db.execute('INSERT INTO change_cursor VALUES (1,10)')
     db.execute('INSERT INTO change_inbox VALUES (?,?,?,?)', ('a', 10, 0, '{"entity":"z"}'))
-    db.execute("INSERT INTO verdicts VALUES ('a','x','blocked',1,NULL,1,NULL,0)")
+    db.execute("INSERT INTO verdicts(emitter,item,verdict,generation,updated) VALUES ('a','x','BLOCKED',1,0)")
     db.execute("INSERT INTO outbox(event_id,emitter,item,generation,payload,created) VALUES ('e','a','x',1,'{}',0)")
     db.execute("INSERT INTO adapter_call_cost VALUES ('a','route',5,5),('b','evaluate',41,NULL)")
     db.commit()
