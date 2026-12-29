@@ -1,6 +1,7 @@
 """Exercise the offline proposal against a real refused call and restart."""
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -53,6 +54,25 @@ def test_proposal_preserves_entire_snapshot(frozen):
     assert (result['current_minimum'], result['proposed_minimum']) == (41, 12)
     assert path.read_bytes() == before
     assert not list(path.parent.glob('snapshot.db-*'))
+
+
+@pytest.mark.parametrize('linked', [False, True])
+def test_reject_deadline_in_snapshot_wal(frozen, linked):
+    path, adapter, evidence = frozen
+    snapshot = path
+    if linked:
+        snapshot = path.with_name('review.db')
+        snapshot.symlink_to(path.name)
+
+    with closing(sqlite3.connect(path)) as writer:
+        due(writer, 'z')
+        wal = path.with_name(path.name + '-wal')
+        assert wal.stat().st_size > 0
+        assert fingerprint(snapshot) == json.loads(evidence.read_text())['snapshot_sha256']
+        before = path.read_bytes(), wal.read_bytes()
+        with pytest.raises(ValueError, match='standalone offline snapshot'):
+            propose(snapshot, adapter, evidence, 'a')
+        assert (path.read_bytes(), wal.read_bytes()) == before
 
 
 @pytest.mark.parametrize('change', [

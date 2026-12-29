@@ -22,6 +22,7 @@ def unique_fields(pairs):
 
 
 def propose(snapshot, adapter, evidence, emitter):
+    snapshot = snapshot.resolve(strict=True)
     if any(Path(str(snapshot) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
         raise ValueError('requires a standalone offline snapshot')
     review = json.loads(evidence.read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
@@ -32,7 +33,7 @@ def propose(snapshot, adapter, evidence, emitter):
             or type(review['cap']) is not int or any(review[k] != v for k, v in expected.items())):
         raise ValueError('missing evidence or snapshot, adapter, scope or cap mismatch')
 
-    uri = snapshot.resolve().as_uri() + '?mode=ro&immutable=1'
+    uri = snapshot.as_uri() + '?mode=ro&immutable=1'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         floors = db.execute("SELECT minimum, measured FROM adapter_call_cost "
                             "WHERE emitter=? AND kind='evaluate'", (emitter,)).fetchall()
