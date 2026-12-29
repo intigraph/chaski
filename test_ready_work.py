@@ -390,3 +390,55 @@ def test_exact_focus_never_selects_haul():
     cfg = rw.Config("server", "graph", (), hauls=True, focus_items=pairs)
     assert offline_records(cfg, [HAUL], NOW) == []
     assert offline_records(cfg, [HEAD], NOW)[0]["action"]["item"] == HEAD["id"]
+
+
+@pytest.mark.parametrize("current_revision", [3, 4], ids=["still-ready", "superseded"])
+def test_exact_revision_after_slot_release(tmp_path, current_revision):
+    """Chaski owns delivery. Model a consumer that leaves a full-slot line unread."""
+    from contextlib import closing
+
+    import emitter
+
+    cfg = rw.Config("server", "graph", (), focus_items=frozenset({(ROW["id"], 3)}))
+    source = emitter.Emitter("ready-work", [], 120, "example", event="ready_work",
+                             from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    path = tmp_path / "emitter.db"
+    sink = emitter.JsonlSink(tmp_path / "ready.jsonl", project="action")
+    event, = offline_records(cfg, [dict(ROW, revision=2), ROW, ROW], NOW)
+    eid = rw.event_id(ROW["id"], 3)
+    with closing(emitter.connect(path)) as db:
+        assert emitter.observe(db, source, [event], 1) == [eid]
+        assert db.execute("SELECT event_id, delivered_at FROM outbox").fetchall() == [(eid, None)]
+        assert emitter.deliver_pending(db, sink, 2, source.label) == (1, 0)
+
+    def drain(offset, free_slots, revision):
+        with sink.path.open() as stream:
+            stream.seek(offset)
+            if not free_slots or not (line := stream.readline()):
+                return offset, []
+            action = json.loads(line)
+            current = (action["item"], action["revision"]) == (ROW["id"], revision)
+            return stream.tell(), [action] if current else []
+
+    offset, admitted = drain(0, 0, 3)
+    assert (offset, admitted) == (0, [])
+    original = sink.path.read_bytes()
+    assert json.loads(original) == event["action"]
+
+    # Release one slot after restart, without another ready observation.
+    with closing(emitter.connect(path)) as db:
+        assert db.execute("SELECT item, verdict, last_event FROM verdicts").fetchall() == [
+            (event["item"], "READY", eid)]
+        assert db.execute("SELECT event_id, delivered_at FROM outbox").fetchall() == [(eid, 2)]
+        assert emitter.deliver_pending(db, sink, 3, source.label) == (0, 0)
+        offset, admitted = drain(offset, 1, current_revision)
+        assert admitted == ([event["action"]] if current_revision == 3 else [])
+        assert offset == len(original)
+
+        # Neither a repeat snapshot nor redelivery after a lost receipt adds a line.
+        rows = offline_records(cfg, [dict(ROW, revision=current_revision)], NOW + dt.timedelta(minutes=2))
+        assert emitter.observe(db, source, rows, 4) == []
+        payload, = db.execute("SELECT payload FROM outbox").fetchone()
+        sink.deliver(json.loads(payload))
+        assert sink.path.read_bytes() == original
+        assert drain(offset, 1, current_revision) == (offset, [])
