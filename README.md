@@ -132,8 +132,9 @@ remain intact while other items proceed. A later change or reconciliation can
 supply a definitive verdict.
 
 By default only the counter is available. To collect evidence, attach a handler
-for an authorized destination directly to the `chaski.changes.deadline` logger.
-Keep propagation disabled and retain its null handler to prevent stderr fallback.
+for an authorized destination with `incremental.DEADLINE_LOG.addHandler(handler)`.
+This logger is isolated from the application logging hierarchy. Retain its null
+handler to prevent stderr fallback.
 Each warning includes a bounded item key and the first two timestamps. Unsafe keys and
 malformed dates are suppressed. Metrics contain only the emitter label.
 

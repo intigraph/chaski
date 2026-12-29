@@ -33,7 +33,8 @@ except ModuleNotFoundError as exc:
     activity_copy = None
 
 LOG = logging.getLogger("chaski.changes")
-DEADLINE_LOG = logging.getLogger("chaski.changes.deadline")
+# Keep restricted evidence outside the application logging hierarchy.
+DEADLINE_LOG = logging.Logger("chaski.changes.deadline", logging.WARNING)
 DEADLINE_LOG.propagate = False
 # Absorb warnings locally so logging.lastResort cannot print evidence to stderr.
 DEADLINE_LOG.addHandler(logging.NullHandler())
