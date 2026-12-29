@@ -794,7 +794,24 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, good, bad):
     runner = inc.ChangeRunner(emitter, conn, JsonlSink(tmp_path / "events"))
     route(4, "alpha")
     runner.tick(140)
-    assert dict(conn.execute("SELECT prior_event,delivered_at FROM recovery_outbox")) == {"fire-beta": 130,
-                                                                                        "fire-alpha": 140}
+    recoveries = dict(conn.execute("SELECT prior_event,delivered_at FROM recovery_outbox"))
+    assert recoveries == {"fire-beta": 130, "fire-alpha": 140}
+    events = (tmp_path / "events").read_text()
+    assert len(events.splitlines()) == 4
+    assert first not in events and "secret" not in events
     assert dict(conn.execute("SELECT item,verdict FROM verdicts")) == dict.fromkeys(records, good)
     conn.close()
+
+
+def test_conflict_diagnostics_exclude_other_unknowns_and_bound_untrusted_fields(setup, caplog):
+    _, _, runner, _ = setup
+    item = "secret\n" + "x" * 500
+    unknown = {"item": item, "verdict": "UNKNOWN", "quarantine": "deadline-unknown"}
+    prefix = f"{item}: deadline UNKNOWN: conflicting traceability deadlines; no grace fallback: "
+    runner._report_deadline_conflicts([
+        {**unknown, "evidence": f"{item}: deadline UNKNOWN: invalid traceability deadline"},
+        {**unknown, "evidence": {"unexpected": "secret"}},
+        {**unknown, "evidence": prefix + "secret, " + "x" * 10000},
+    ])
+    assert runner.deadline_conflicts == 1
+    assert caplog.messages == ["incremental emitter e deadline conflict item=suppressed deadlines=unavailable"]

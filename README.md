@@ -122,6 +122,19 @@ See the repository tests and documentation checks before submitting a change.
 
 [License](https://github.com/intigraph/chaski/blob/main/LICENSE).
 
+### Directive deadline conflicts
+
+For incremental trace and lapse views, `chaski_emitter_deadline_conflicts_total{emitter="..."}`
+counts each committed UNKNOWN observation marked as conflicting traceability
+deadlines. Repeated observations count again. The counter resets on runner
+restart. A successful batch can include conflicts. The prior verdict and outbox
+remain intact while other items proceed. A later change or reconciliation can
+supply a definitive verdict.
+
+Restrict the `chaski.changes.deadline` warning log to authorized operators.
+It includes a bounded item key and the first two timestamps. Unsafe keys and
+malformed dates are suppressed. Metrics contain only the emitter label.
+
 ### Daily directive backlog
 
 For a verdict adapter that distinguishes `NOT_LAPSED` from `LAPSED`, set
