@@ -732,20 +732,16 @@ def test_poll_catch_up_is_bounded_to_ten_pages_of_100_and_reports_lag(setup):
     assert conn.execute("SELECT tx FROM change_cursor").fetchone()[0] == 20
 
 
-@pytest.fixture
-def restricted_log():
-    stream = StringIO()
-    handler = logging.StreamHandler(stream)
-    inc.DEADLINE_LOG.addHandler(handler)
-    try:
-        yield stream
-    finally:
-        inc.DEADLINE_LOG.removeHandler(handler)
-        handler.close()
+class FailingStream(StringIO):
+    def write(self, line):
+        raise OSError(f"disk full: {line}")
 
 
+@pytest.mark.parametrize("failing", [False, True])
 @pytest.mark.parametrize("good,bad", [("TRACED", "UNTRACED"), ("NOT_LAPSED", "LAPSED")])
-def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, restricted_log, good, bad):
+def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, failing, good, bad):
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+    restricted_log = FailingStream() if failing else StringIO()
     conn = connect(tmp_path / "state.db")
     emitter = Emitter("view", ["unused"], 1000, "owner", key="entity", from_verdict=good,
                       to_verdict=bad, resolve_recovery=True, change_driven=True, drain_interval_s=0)
@@ -776,7 +772,8 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, rest
                 for table in ("verdicts", "outbox", "recovery_outbox")]
 
     monkeypatch.setattr(inc, "call", adapter)
-    runner = inc.ChangeRunner(emitter, conn, JsonlSink(tmp_path / "events"))
+    runner = inc.ChangeRunner(emitter, conn, JsonlSink(tmp_path / "events"),
+                              deadline_stream=restricted_log)
     runner.tick(100)
     runner.tick(101)
     records["alpha"] = {"entity": "alpha", "verdict": bad, "event_id": "fire-alpha"}
@@ -793,10 +790,13 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, rest
     assert not conn.execute("SELECT * FROM adapter_deadlines").fetchall()
     metrics = runner.metrics(str)
     assert 'chaski_emitter_deadline_conflicts_total{emitter="view"} 1' in metrics
+    assert f'chaski_emitter_deadline_write_failures_total{{emitter="view"}} {int(failing)}' in metrics
+    assert logging.raiseExceptions is True
     diagnostic = restricted_log.getvalue()
     stderr = capsys.readouterr().err
     for value in ("alpha", first, second):
-        assert value in diagnostic and value not in str(metrics)
+        assert (value in diagnostic) == (not failing)
+        assert value not in str(metrics)
         assert value not in caplog.text and value not in stderr
     assert "secret" not in diagnostic and "no grace fallback" not in diagnostic
     assert first not in str(list(conn.iterdump()))
@@ -806,6 +806,7 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, rest
     runner.tick(130)
     assert state("alpha") == prior
     assert runner.deadline_conflicts == 2
+    assert runner.deadline_write_failures == 2 * int(failing)
     assert conn.execute("SELECT prior_event,delivered_at FROM recovery_outbox").fetchall() == [("fire-beta", 130)]
     records["alpha"] = {"entity": "alpha", "verdict": good}
     runner = inc.ChangeRunner(emitter, conn, JsonlSink(tmp_path / "events"))
@@ -815,13 +816,17 @@ def test_directive_deadline_conflict(tmp_path, monkeypatch, caplog, capsys, rest
     assert recoveries == {"fire-beta": 130, "fire-alpha": 140}
     events = (tmp_path / "events").read_text()
     assert len(events.splitlines()) == 4
+    stderr += capsys.readouterr().err
+    for value in ("alpha", first, second, "secret", "disk full"):
+        assert value not in caplog.text and value not in stderr
     assert first not in events and "secret" not in events
     assert dict(conn.execute("SELECT item,verdict FROM verdicts")) == dict.fromkeys(records, good)
     conn.close()
 
 
-def test_conflict_diagnostics_exclude_other_unknowns_and_bound_untrusted_fields(setup, restricted_log):
+def test_conflict_diagnostics_exclude_other_unknowns_and_bound_untrusted_fields(setup):
     _, _, runner, _ = setup
+    runner.deadline_stream = restricted_log = StringIO()
     item = "secret\n" + "x" * 500
     unknown = {"item": item, "verdict": "UNKNOWN", "quarantine": "deadline-unknown"}
     prefix = f"{item}: deadline UNKNOWN: conflicting traceability deadlines; no grace fallback: "
@@ -858,8 +863,9 @@ def test_conflict_without_restricted_handler_counts_silently(setup, caplog, caps
     "2030-99-99T25:61:61Z", "2030-02-29T00:00:00Z", "2030-01-01T24:00:00Z",
     "2030-01-01T00:00:00+00:60", "2030-01-01T00:00:00+24:00",
 ])
-def test_invalid_deadline_suppresses_both_dates(setup, restricted_log, invalid):
+def test_invalid_deadline_suppresses_both_dates(setup, invalid):
     _, _, runner, _ = setup
+    runner.deadline_stream = restricted_log = StringIO()
     runner._report_deadline_conflicts([deadline_conflict(invalid)])
     assert runner.deadline_conflicts == 1
     assert restricted_log.getvalue() == "incremental emitter e deadline conflict item=alpha deadlines=unavailable\n"

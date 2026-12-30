@@ -131,10 +131,12 @@ restart. A successful batch can include conflicts. The prior verdict and outbox
 remain intact while other items proceed. A later change or reconciliation can
 supply a definitive verdict.
 
-By default only the counter is available. To collect evidence, attach a handler
-for an authorized destination with `incremental.DEADLINE_LOG.addHandler(handler)`.
-This logger is isolated from the application logging hierarchy. Retain its null
-handler to prevent stderr fallback.
+To collect evidence, pass an authorized text stream to
+`ChangeRunner(..., deadline_stream=stream)`. The runner writes and flushes
+each diagnostic directly. The caller owns the stream and its access controls.
+Without a stream, the runner only counts conflicts. A write or flush exception
+increments `chaski_emitter_deadline_write_failures_total{emitter="..."}`.
+Neither the exception nor the evidence goes to application logs or stderr.
 Each warning includes a bounded item key and the first two timestamps. Unsafe keys and
 malformed dates are suppressed. Metrics contain only the emitter label.
 
