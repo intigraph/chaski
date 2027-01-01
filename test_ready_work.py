@@ -114,6 +114,124 @@ def test_cached_receipt_cannot_validate_incomplete_rows(config, capsys, changes)
     assert capsys.readouterr().out == ""
 
 
+SD = json.loads((Path(__file__).parent / "tests/fixtures/sd-ready.json").read_text())
+OLD, NEW = SD["0.47.0"], SD["0.54.0"]
+WARNING = NEW["unavailable"]["stderr"].encode()
+ORDINARY = "ready-work; directive_ordering=unavailable"
+
+
+def tick(config, capsys, stdout, stderr, *, hauls=False):
+    """Run one emitter tick on a captured tracker answer."""
+    path = Path(config[1])
+    path.write_text("quipu: server\ngraph: graph\nfocus_epics: [demo-167]\n" + "hauls: true\n" * hauls)
+    reply = subprocess.CompletedProcess([], 0, stdout, stderr)
+    with patch("ready_work.subprocess.run", return_value=reply), patch(
+            "ready_work.report_verdicts", side_effect=lambda cfg, rows: ["clear"] * len(rows)):
+        code = rw.main([*config, "--emitter"])
+    out, err = capsys.readouterr()
+    found = json.loads(out) if out else None
+    for record in found or []:
+        record["action"].pop("observed_at")
+    return code, found, err
+
+
+def captured(answer):
+    return answer["stdout"], answer["stderr"].encode()
+
+
+@pytest.mark.parametrize("kind", ["", "-hauls"])
+def test_ordinary_order_hands_out_the_same_work(config, capsys, kind):
+    hauls = bool(kind)
+    code, before, err = tick(config, capsys, *captured(OLD["unavailable" + kind]), hauls=hauls)
+    assert (code, err) == (0, "") and len(before) == (3 if hauls else 4)
+    assert {r["evidence"] for r in before} == {"ready-work"}
+    assert tick(config, capsys, *captured(OLD["ordered" + kind]), hauls=hauls) == (0, before, "")
+    assert tick(config, capsys, *captured(NEW["ordered" + kind]), hauls=hauls) == (0, before, "")
+    code, after, err = tick(config, capsys, *captured(NEW["unavailable" + kind]), hauls=hauls)
+    assert code == 0 and after == [dict(r, evidence=ORDINARY) for r in before]
+    assert err == "ready-work: directive_ordering=unavailable (read UNKNOWN), ordinary order used\n"
+
+
+def test_ordinary_order_on_an_empty_page(config, capsys):
+    code, found, err = tick(config, capsys, *captured(NEW["unavailable-empty"]))
+    assert (code, found) == (0, []) and "ordinary order used" in err
+
+
+def test_ordinary_order_is_stored_without_a_second_event(config, capsys):
+    import emitter
+
+    source = emitter.Emitter("ready", [], 60, "example", event="ready_work",
+                             from_verdict="WAIT", to_verdict="READY", baseline_emits=True)
+    db = emitter.connect(":memory:")
+    stored = []
+    for version in (OLD, NEW, OLD):
+        _, found, _ = tick(config, capsys, *captured(version["unavailable"]))
+        stored.append((len(emitter.observe(db, source, found, len(stored))),
+                       {e for e, in db.execute("SELECT evidence FROM verdicts")}))
+    db.close()
+    assert stored == [(4, {"ready-work"}), (0, {ORDINARY}), (0, {"ready-work"})]
+
+
+# Every fixed reason in directive_rank.rs, native/remote.rs and quipu_backend.rs of sd 0.54.0.
+@pytest.mark.parametrize("reason", [
+    "read UNKNOWN", "response UNKNOWN", "byte bound", "row bound", "malformed row", "link bound",
+    "link reads took too long",
+])
+def test_ordinary_order_reasons(config, capsys, reason):
+    warning = WARNING.replace(b"read UNKNOWN", reason.encode())
+    code, found, err = tick(config, capsys, NEW["unavailable"]["stdout"], PHASE + warning + FRESHNESS)
+    assert code == 0 and len(found) == 4 and f"({reason})" in err
+
+
+def marked(*values):
+    """The captured rows with these marks; None removes one."""
+    rows = json.loads(NEW["unavailable"]["stdout"])
+    for row, value in zip(rows, values, strict=False):
+        row.pop("directive_ordering")
+        if value is not None:
+            row["directive_ordering"] = value
+    return json.dumps(rows)
+
+
+MARKED, UNMARKED = NEW["unavailable"]["stdout"], NEW["ordered"]["stdout"]
+
+
+@pytest.mark.parametrize("stdout,stderr", [
+    captured(OLD["partial"]), captured(NEW["partial"]),
+    # One half without the other.
+    (MARKED, b""), (MARKED, PHASE + FRESHNESS), (UNMARKED, WARNING),
+    (marked(None), WARNING), (marked("unavailable", None), WARNING),
+    # Another mark.
+    *((marked(value), WARNING) for value in ("partial", "UNAVAILABLE", "unavailable ", "", True, ["unavailable"])),
+    (MARKED, NEW["partial"]["stderr"].encode()), (NEW["partial"]["stdout"], WARNING),
+    # Another warning.
+    (MARKED, WARNING + NEW["partial"]["stderr"].encode()), (MARKED, WARNING + WARNING),
+    (MARKED, WARNING + b"unknown warning\n"), (MARKED, WARNING.rstrip() + b" partial\n"),
+    (MARKED, b"x" + WARNING), (MARKED, WARNING[:-10]), (MARKED, WARNING.replace(b"ready:", b"list:")),
+    *((MARKED, WARNING.replace(b"directive rank read UNKNOWN", why)) for why in (
+        b"", b"directive rank", b"directive rank new bound", b"directive rank read UNKNOWN; rows missing",
+        b"quipu /query returned something that is not JSON: expected value at line 1 column 1")),
+    # Broken answers.
+    (MARKED[:-20], WARNING), ("{}", WARNING), ("null", WARNING), ("[null]", WARNING),
+    (json.dumps({"items": json.loads(MARKED)}), WARNING),
+    (json.dumps([dict(row, truncated=True) for row in json.loads(MARKED)]), WARNING),
+])
+def test_other_order_answers_stay_refused(config, capsys, stdout, stderr):
+    code, found, err = tick(config, capsys, stdout, stderr)
+    assert (code, found) == (1, None)
+    assert err.endswith("ready snapshot unavailable\n")
+
+
+def test_marked_member_or_offline_mark_stays_refused(config, capsys, tmp_path):
+    rows = json.loads(NEW["unavailable-hauls"]["stdout"])
+    group, = (row for row in rows if "bound_members" in row)
+    group["bound_members"][1]["directive_ordering"] = "unavailable"
+    assert tick(config, capsys, json.dumps(rows), WARNING, hauls=True)[:2] == (1, None)
+    saved = tmp_path / "rows.json"
+    saved.write_text(MARKED)
+    assert rw.main([*config, "--fixture", str(saved)]) == 1
+
+
 @pytest.mark.parametrize("result", [
     subprocess.TimeoutExpired("sd", 60), subprocess.CalledProcessError(1, "sd"),
     subprocess.CompletedProcess([], 0, json.dumps([ROW]), PHASE + b"partial\n" + FRESHNESS),

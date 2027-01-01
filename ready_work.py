@@ -29,6 +29,15 @@ READY_INFO = re.compile(
     rb"(?:0|[1-9][0-9]?|[12][0-9]{2}|300) s old"
     rb"|sd: push read source tx \d+, local tx \d+, freshness bound <= \d+ ms"
 )
+# Seeds 0.54 answers in the ordinary order when it cannot read the evidence for
+# the directive order. It says so in this warning and marks every row. The
+# reasons are the fixed ones in its source. Other reasons carry text from the
+# server or the store and stay refused.
+ORDINARY_ORDER = re.compile(
+    rb"sd: ready: directive ordering is UNAVAILABLE \(directive rank "
+    rb"(read UNKNOWN|response UNKNOWN|byte bound|row bound|malformed row|link bound|link reads took too long)\): "
+    rb"this page has the ordinary order, and work under an operator directive may stand lower than it should"
+)
 EXCLUDED = {"hold", "held", "blocked", "parked", "decision"}
 # The refusal codes of the tracker's push reader. Only these words are ever printed.
 REFUSAL_REASONS = frozenset({
@@ -146,17 +155,28 @@ def report_repeats(operation: str, tries: int):
         print(f"board-read: {operation} succeeded after {tries} tries, reason=proof_budget", file=sys.stderr)
 
 
-def read_ready(cfg: Config) -> list[dict]:
+def read_ready(cfg: Config) -> tuple[list[dict], bool]:
+    """Return the ready rows and whether they have only the ordinary order."""
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, "ready"]
     if cfg.hauls:
         cmd.append("--hauls")
     cmd.append("--json")
     result, tries = read_board(cfg, cmd)
-    if any(line and not READY_INFO.fullmatch(line) for line in result.stderr.splitlines()):
+    notes = [line for line in result.stderr.splitlines() if line and not READY_INFO.fullmatch(line)]
+    ordinary = [ORDINARY_ORDER.fullmatch(line) for line in notes]
+    if len(notes) > 1 or not all(ordinary):
         raise ValueError("ready returned diagnostics, completeness unknown")
     rows = json.loads(result.stdout)
+    if ordinary:
+        # The warning and the mark come together. Take the checked mark off, so
+        # that validate_row still refuses any other one.
+        if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and row.pop("directive_ordering", None) == "unavailable" for row in rows):
+            raise ValueError("ordinary order without its mark on every row")
+        print(f"ready-work: directive_ordering=unavailable ({ordinary[0][1].decode()}), ordinary order used",
+              file=sys.stderr)
     report_repeats("ready", tries)
-    return rows
+    return rows, bool(ordinary)
 
 
 def report_verdicts(cfg: Config, candidates: list[dict]) -> list[str]:
@@ -268,7 +288,8 @@ def haul_event_id(item: str, revision: int, members: list[dict]) -> str:
 
 
 def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
-            stopped_crew: frozenset[str] | None = None, offline: bool = False) -> list[dict]:
+            stopped_crew: frozenset[str] | None = None, offline: bool = False,
+            ordinary_order: bool = False) -> list[dict]:
     """Validate the entire snapshot before the caller writes any records."""
     if not isinstance(rows, list):
         raise ValueError("expected a ready list")
@@ -279,6 +300,8 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
                 part.get("assignee") for row, members in groups for part in (row, *members)):
             stopped_crew = read_stopped(cfg)
     observed = now.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The emitter drops the stderr of a successful run but stores the evidence.
+    evidence = "ready-work; directive_ordering=unavailable" if ordinary_order else "ready-work"
     candidates = []
     out = {}
     for row, members in groups:
@@ -301,7 +324,7 @@ def records(cfg: Config, rows: list[dict], now: dt.datetime, *,
             if len(json.dumps(action)) > 4096:
                 raise ValueError("haul exceeds emitter action limit")
         out[eid] = {"item": f"{item}@{revision}:task", "verdict": "READY", "event_id": eid,
-                    "work_kind": "task", "evidence": "ready-work", "action": action}
+                    "work_kind": "task", "evidence": evidence, "action": action}
     if offline or not candidates:
         return list(out.values())
     verdicts = report_verdicts(cfg, candidates)
@@ -324,8 +347,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         cfg = load_config(args.config)
-        rows = json.loads(args.fixture.read_text()) if args.fixture else read_ready(cfg)
-        out = records(cfg, rows, dt.datetime.now(dt.UTC), offline=bool(args.fixture))
+        rows, ordinary = (json.loads(args.fixture.read_text()), False) if args.fixture else read_ready(cfg)
+        out = records(cfg, rows, dt.datetime.now(dt.UTC), offline=bool(args.fixture), ordinary_order=ordinary)
     except BoardReadError as exc:
         print(f"ready-work: tracker read failed: {exc}", file=sys.stderr)
         return 1
