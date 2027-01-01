@@ -409,7 +409,8 @@ def test_a_live_run_publishes_the_number(tmp_path, monkeypatch, capsys):
     (tmp_path / "jobs.json").write_text(json.dumps({
         "complete": True, "observed_at": now.isoformat(), "jobs": [ended()], "recruits_last_hour": 0, "offered": []}))
     config = tmp_path / "config.yaml"
-    config.write_text(f"repos: [{REPO}]\ndraft_jobs: {tmp_path}/jobs.json\nheld_review_metrics: {tmp_path}/held.prom\n"
+    config.write_text(f"repos: [{REPO}]\nitem_prefixes: [demo]\ndraft_jobs: {tmp_path}/jobs.json\n"
+                      f"held_review_metrics: {tmp_path}/held.prom\n"
                       f"held_reviews: {{{REPO}: {SINCE.isoformat()}}}\n")
     monkeypatch.setattr(pl, "list_open", lambda cfg: [pr()])
     monkeypatch.setattr(pl, "add_details", lambda cfg, listed: listed)

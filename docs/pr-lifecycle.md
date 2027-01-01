@@ -211,6 +211,8 @@ hold, the consumer would refuse it, let it expire, and nothing would be left
 to send when the label came off. No label event is needed: the first run that
 reads the PR without the label emits the request, and the consumer lands it
 with its usual guards. An opt-in backstop finds the same PR as `unarmed`.
+Where review is waived, such a head gets no review request either, unless
+`held_reviews` is on (see "Reviews of held pull requests").
 
 Labels are read again just before a landing request is written, together with
 the head, draft flag and state. A hold that arrived since the first read, a
@@ -333,6 +335,87 @@ or FAILURE run does not linger). Required = contexts GitHub marks required
 for the PR. A repo with no required checks falls back to all reported
 checks. FAILURE, ERROR, TIMED_OUT, ACTION_REQUIRED and STARTUP_FAILURE are
 red. CANCELLED and STALE are neither red nor green.
+
+### Reviews of held pull requests
+
+A hold stops the merge. In a repository with review mode `none` it also
+stopped the review: the head counts as `review-satisfied`, the hold removes
+that landing request, and nothing else is sent. A red hold gate and a draft
+ended the same way. So a finished pull request could wait for a review that
+nobody had ordered.
+
+`held_reviews` closes that gap. It is off by default and is set for each
+repository. The value is the time of the switch-on:
+
+```yaml
+draft_jobs: /run/chaski/draft-jobs.json
+held_reviews:
+  example/project: "2026-01-01T00:00:00Z"
+held_review_metrics: /var/lib/node_exporter/textfile/chaski-held-reviews.prom
+```
+
+A held head, draft or not, gets one action with `job: review` and
+`reason: held-unreviewed` when all of these are true:
+
+- A finished job published this head. The `draft_jobs` snapshot has an
+  `author-ended` row for it. A later merge that only brought the base in does
+  not change that.
+- No live or queued job names the pull request. A job that names only its item
+  counts as well, because it can still push to the branch. This covers a
+  running review and a running repair.
+- The head has no verdict.
+- No required check is red, apart from the checks in `hold_gates`. Pending
+  checks do not delay the request, as for any other review.
+- There is no line `no review yet`. It must stand alone on a line of the
+  description or be the first line of a comment by a trusted login.
+- The branch is not a release branch and the author is trusted.
+- The pull request changed after the switch-on.
+
+The hold stays. Nothing is merged or armed, and the landing request of the head
+is not used up. The rule runs in the existing tick on the pull requests that it
+reads anyway. It adds no timer and no list read. Held drafts add their detail
+read.
+
+**Once for each head.** The action has the key and the event ID of an ordinary
+`review`, so the durable emitter state and the event file both stop a second
+one, also after a restart. While the setting is on, an ordinary review request
+for a held head waits when a job is running or the snapshot is unknown.
+Otherwise it would use up the only request.
+
+**Consumer first.** `held-unreviewed` is a new reason. A consumer that does not
+know it must refuse the line. It must start a review and must not read the
+review mode `none` as permission to arm: that is why the reason differs from
+`new-head-unreviewed`. Publish `draft_jobs` before each tick, no more than five
+minutes before it is read, and install both before the first entry.
+
+**Switching on.** Pull requests that were held before get no event. Name them
+once and order those reviews by hand:
+
+```bash
+chaski-pr-lifecycle --config /etc/chaski/pr-lifecycle.yaml --held-list
+```
+
+It reads once, sends nothing and writes nothing. `before` marks those that get
+no request, `request` those that do. `not-finished` means that no finished job
+is known for this head, for example after a push by hand. The other states name
+what the head waits for. Exit 1 means that the snapshot was not usable.
+
+**The number.** Each run prints, and with `held_review_metrics` publishes:
+
+| metric | meaning |
+|---|---|
+| `chaski_held_unreviewed` | held, finished, no verdict, no job in progress (`request` and `before`) |
+| `chaski_held_unreviewed_oldest_age_seconds` | age of the oldest head among them |
+| `chaski_held_unreviewed_known` | 0 when the run could not count, then the two above are absent |
+| `chaski_held_unreviewed_last_pass_timestamp_seconds` | time of the last run |
+
+The count is unknown when the snapshot is not usable, when details are missing
+or when a repository has at least `max_prs_per_repo` open pull requests. Raise
+that limit above the real number. On Forgejo only a run with `merge_inbox`, and
+so a tick budget, can prove that it saw every open pull request. A head with a
+red check is not counted. The list shows it as `checks-red`.
+
+To switch it off, remove the repository from `held_reviews`.
 
 ## Code-change transitions (optional)
 

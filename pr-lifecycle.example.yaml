@@ -30,6 +30,13 @@ hold_labels: [hold]
 max_prs_per_repo: 30
 stale_drafts: false
 # draft_jobs: /run/chaski/draft-jobs.json
+# Ask once for the review of a held PR whose job has finished. Off without an
+# entry. The value is the time of the switch-on. Needs draft_jobs.
+# held_reviews:
+#   example/project: "2026-01-01T00:00:00Z"
+# held_review_metrics: /var/lib/node_exporter/textfile/chaski-held-reviews.prom
+# Checks that are red because of the hold itself (defaults shown).
+# hold_gates: [hold-gate, hold-dequeue]
 # max_per_tick: 2
 # max_per_hour: 6
 # A verdict carries to a new head that only merged the base branch in
