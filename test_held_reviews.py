@@ -89,6 +89,7 @@ def test_the_request_keeps_the_event_contract_and_arms_nothing(config):
 
 @pytest.mark.parametrize("state,change,jobs", [
     ("excluded", {"head_ref": "release-please--branches--main"}, [ended()]),
+    ("excluded", {"head_ref": "release-plz-2026-11-27"}, [ended()]),  # not in the default skip list
     ("excluded", {"author_association": "NONE"}, [ended()]),
     ("excluded", {"author": "helper[bot]", "author_is_bot": True}, [ended()]),
     ("no-review-yet", {"body": "Intro\n\nNo review yet\n\nMore"}, [ended()]),
