@@ -274,7 +274,7 @@ def test_forgejo_held_draft_asks_with_its_own_identity(config):
         prs = forgejo(cfg, draft=draft, statuses=[gate])
         [row] = pl.records(cfg, prs, NOW)
         assert (row["work_kind"], row["evidence"]) == ASK[0]
-        assert row["action"]["forge"] == "forgejo"
+        assert cfg.provider.action_fields.items() <= row["action"].items()
         assert row["event_id"] == pl.event_id(f"forgejo:{REPO}", 7, H1, "review")
         assert prs[0]["last_commit_at"] == "2026-11-27T05:00:00Z"
     build = {"id": 2, "context": "CI / build (pull_request)", "status": "failure"}
