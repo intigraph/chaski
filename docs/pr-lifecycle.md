@@ -558,6 +558,15 @@ status and labels on every row. A timeout, command failure, stderr diagnostic
 or malformed snapshot fails the whole run without output. Use `--fixture FILE`
 to replay a JSON list offline.
 
+One warning is accepted. When sd 0.54 cannot read the evidence for the
+directive order, it returns the same rows in the ordinary order, warns on
+stderr and sets `"directive_ordering": "unavailable"` on every row. Ready work
+continues if the warning has one of the fixed reasons of sd and every row has
+the mark. It then logs `directive_ordering=unavailable` on stderr and adds it
+to the `evidence` of each `--emitter` record. The actions and event IDs do not
+change. A `partial` mark, any other reason or warning, and a mark or warning
+without the other still fail the run.
+
 Epic selection uses a dotted ID prefix or exact parent. Only open items qualify. Holds, blockers,
 parked work and decision labels suppress it. A single valid `repo:owner/name`
 or `project:owner/name` is required. Missing, invalid or ambiguous routes

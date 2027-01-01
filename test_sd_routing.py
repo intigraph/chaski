@@ -106,7 +106,7 @@ def test_sd_routing(endpoint, mode, operation):
         "search": lambda: pr_lifecycle.tracker(
             lifecycle, "search", "demo-ab", "--full", "--deferred", "--limit", "100"),
         "blocked": lambda: stale_blocker.snapshot(cfg),
-        "ready": lambda: ready_work.read_ready(cfg)[0]["id"],
+        "ready": lambda: ready_work.read_ready(cfg)[0][0]["id"],
     }
     if mode in ("missing", "refused"):
         with pytest.raises((github_work.Refused, RuntimeError, subprocess.CalledProcessError)):
