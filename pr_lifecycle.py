@@ -14,6 +14,9 @@ action the current head needs:
             head is green and review is satisfied; reason `ci-green`
             recruits the deterministic pr-risk merge lane, never an agent
 
+Off by default, `held_reviews` also asks once for the review of a held PR
+whose job has finished (reason `held-unreviewed`). The hold stays.
+
 Each record carries the fixed event-contract line as `action`; an emitter
 with `sink: {jsonl: {path: ..., project: action}}` writes exactly that line:
 
@@ -141,6 +144,9 @@ class Config:
     forgejo_token_env: str = "FORGEJO_TOKEN"
     stale_drafts: bool = False
     draft_jobs: str | None = None
+    held_reviews: dict[str, dt.datetime] = field(default_factory=dict)  # repo -> switched on at
+    held_review_metrics: str | None = None
+    hold_gates: frozenset[str] = frozenset({"hold-gate", "hold-dequeue"})
     max_per_tick: int = 2
     max_per_hour: int = 6
     repo_lanes: dict[str, str] = field(default_factory=dict)
@@ -173,6 +179,27 @@ class Config:
         prefixes = "|".join(re.escape(p) for p in self.item_prefixes)
         object.__setattr__(self, "item_re",
                            re.compile(rf"(?<![A-Za-z0-9_-])((?:{prefixes})-[a-z0-9]{{2,12}}(?:\.[0-9]+)*)(?![A-Za-z0-9_])"))
+
+
+def _held_reviews(doc: dict, repos: list[str], snapshot) -> dict[str, dt.datetime]:
+    """{repo: when it was switched on}. A repo without an entry is off."""
+    raw = doc.get("held_reviews")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or not set(raw) <= set(repos):
+        raise ConfigError("held_reviews must map configured repos to the time they were switched on")
+    if raw and (not isinstance(snapshot, str) or not snapshot.startswith("/")):
+        raise ConfigError("held_reviews requires an absolute draft_jobs path")
+    out = {}
+    for repo, value in raw.items():
+        try:
+            at = value if isinstance(value, dt.datetime) else timestamp(value)
+        except ValueError:
+            at = None
+        if at is None or at.tzinfo is None:
+            raise ConfigError(f"held_reviews: {repo} needs a time with a timezone")
+        out[repo] = at
+    return out
 
 
 def load_config(path: Path | str) -> Config:
@@ -223,6 +250,11 @@ def load_config(path: Path | str) -> Config:
     tick, hour = doc.get("max_per_tick", 2), doc.get("max_per_hour", 6)
     if drafts and (type(tick) is not int or type(hour) is not int or tick < 1 or hour < 1):
         raise ConfigError("draft recruitment caps must be positive integers")
+    held_reviews = _held_reviews(doc, repos, snapshot)
+    held_metrics = doc.get("held_review_metrics")
+    if held_metrics is not None and (not held_reviews or not isinstance(held_metrics, str)
+                                     or not Path(held_metrics).is_absolute() or not held_metrics.endswith(".prom")):
+        raise ConfigError("held_review_metrics requires held_reviews and an absolute .prom path")
 
     def command(key, default):
         v = doc.get(key, [default])
@@ -298,6 +330,8 @@ def load_config(path: Path | str) -> Config:
                   hold_labels=frozenset(strings("hold_labels", ("hold",))),
                   no_touch_labels=frozenset(strings("no_touch_labels")),
                   keep_open_labels=frozenset(strings("keep_open_labels")),
+                  held_reviews=held_reviews, held_review_metrics=held_metrics,
+                  hold_gates=frozenset(strings("hold_gates", sorted(Config.hold_gates))),
                   stale_drafts=drafts, draft_jobs=snapshot, max_per_tick=tick, max_per_hour=hour,
                   max_prs_per_repo=n, gh=gh, timeout_s=t,
                   carry_verdicts_over_base_merges=carry, quipu_url=quipu, git_cache=cache, git=git,
@@ -501,6 +535,9 @@ RELEASE_FILES = frozenset({
 })
 
 
+RELEASE_BRANCHES = ("release-please--", "release-plz-", "release-plz/")
+
+
 def release_candidate(cfg: Config, pr: dict) -> bool:
     """Permit a detail read only. The listed branch cannot prove the diff."""
     branch = pr.get("head_ref") or ""
@@ -508,7 +545,7 @@ def release_candidate(cfg: Config, pr: dict) -> bool:
             and pr.get("author") in {"github-actions", "github-actions[bot]", "app/github-actions"}
             and pr.get("cross_repository") is False
             and not pr.get("draft") and pr["author"] not in cfg.skip_authors
-            and branch.startswith(("release-please--", "release-plz-", "release-plz/"))
+            and branch.startswith(RELEASE_BRANCHES)
             and not any(branch.startswith(prefix) for prefix in cfg.skip_branch_prefixes
                         if prefix != "release-please--"))
 
@@ -533,6 +570,17 @@ def held(cfg: Config, pr: dict) -> bool:
     if pr.get("labels_complete") is False:
         return True
     return any(name in cfg.hold_labels for name in pr.get("labels") or ())
+
+
+def held_target(cfg: Config, pr: dict) -> bool:
+    """True for a PR that `held_reviews` covers. Labels that could not be read prove no hold."""
+    return (pr.get("repo") in cfg.held_reviews and pr.get("labels_complete") is not False
+            and any(name in cfg.hold_labels for name in pr.get("labels") or ()))
+
+
+def considered(cfg: Config, pr: dict, *, keep_drafts: bool = False) -> bool:
+    """Whether the details of this PR are needed. A held draft can wait for its review too."""
+    return not skipped(cfg, {**pr, "draft": False} if keep_drafts or held_target(cfg, pr) else pr)
 
 
 def base_merges(cfg: Config, pr: dict) -> list[tuple[str, list[str]]]:
@@ -793,6 +841,7 @@ class DraftJobs:
     offered: set[str]
     busy_prs: set = field(default_factory=set)
     busy_items: set = field(default_factory=set)
+    unplaced_items: set = field(default_factory=set)  # of jobs that name no PR on this forge
     ended: set = field(default_factory=set)
 
     @classmethod
@@ -826,6 +875,8 @@ class DraftJobs:
                     jobs.busy_prs.add((repo, number))
                 if item:
                     jobs.busy_items.add(item)
+                    if not repo:
+                        jobs.unplaced_items.add(item)
             else:
                 raise ValueError("unknown job state or target")
         return jobs
@@ -843,6 +894,85 @@ class DraftJobs:
         if item:
             self.busy_items.add(item)
         return True
+
+
+HELD_REVIEW = "held-unreviewed"
+# Held, finished and without a verdict. The second one was held before the switch-on.
+HELD_WAITING = frozenset({"request", "before"})
+# This rule has no opinion on these, so the ordinary judgement stands.
+_HELD_ORDINARY = frozenset({"excluded", "not-finished", "before"})
+_NO_REVIEW_YET = re.compile(r"[*_`]*no review yet[.!]?[*_`]*", re.I)
+
+
+def no_review_yet(cfg: Config, pr: dict) -> bool:
+    """A line of its own in the description, or the first line of a trusted comment."""
+    lines = (pr.get("body") or "").splitlines()
+    for c in pr.get("comments", []):
+        if trusted(cfg, c.get("author"), c.get("association")):
+            lines += (c.get("body") or "").splitlines()[:1]
+    return any(_NO_REVIEW_YET.fullmatch(line.strip()) for line in lines)
+
+
+def _checks_beside_gate(cfg: Config, pr: dict) -> str:
+    """'red' | 'unknown' | 'ok' for the required checks, without the hold's own gate."""
+    contexts = pr.get("checks")
+    if contexts is None:
+        return "ok"  # nothing reported on this head
+    unknown = not pr.get("checks_complete")
+    for c in [c for c in contexts if c.get("required")] or contexts:
+        name = cfg.provider.check_job(c.get("name") or "", cfg.hold_gates)
+        if name in cfg.hold_gates:
+            continue
+        if c.get("state") in FAIL:
+            if name is not None:
+                return "red"
+            unknown = True  # it may be the gate
+    return "unknown" if unknown else "ok"
+
+
+def held_state(cfg: Config, pr: dict, item: str | None, jobs: DraftJobs | None) -> str:
+    """`request` when this held head needs its one review request, else the reason why not."""
+    head, key = pr.get("head"), (pr["repo"], pr["number"])
+    if (skipped(cfg, {**pr, "draft": False})
+            or (pr.get("head_ref") or "").startswith(RELEASE_BRANCHES)):
+        return "excluded"
+    if (not isinstance(head, str) or not SHA_RE.fullmatch(head) or pr.get("head_ref_oid", head) != head
+            or queued(pr) or pr.get("merged", False) is not False
+            or pr.get("state", "OPEN") not in ("OPEN", "open")):
+        return "changed"
+    verdicts = head_verdicts(cfg, pr)
+    if verdicts is None:
+        return "unreadable"
+    if verdicts:
+        return "verdict"
+    if no_review_yet(cfg, pr):
+        return "no-review-yet"
+    if jobs is None:
+        return "jobs-unknown"
+    if key in jobs.busy_prs or item in jobs.unplaced_items:
+        return "busy"
+    # A merge that only brought the base in leaves the finished work as it was.
+    if not any((*key, oid) in jobs.ended for oid in verdict_commits(cfg, pr, proven=False)):
+        return "not-finished"
+    checks = _checks_beside_gate(cfg, pr)
+    if checks != "ok":
+        return f"checks-{checks}"
+    try:
+        # A push, a label or a comment after the switch-on counts as its event.
+        return "before" if timestamp(pr.get("updated_at")) < cfg.held_reviews[pr["repo"]] else "request"
+    except ValueError:
+        return "unreadable"
+
+
+def held_actions(state: str, actions: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Put the review request of a held head in its place.
+
+    An ordinary `review` uses the same event ID. Sent too early, it would spend
+    the only request of this head."""
+    others = [a for a in actions if a[0] != "review"]
+    if state == "request" and not others:
+        return [("review", HELD_REVIEW)]
+    return actions if state in _HELD_ORDINARY else others
 
 
 def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime, *, lookup=None) -> list[dict]:
@@ -867,10 +997,12 @@ def unbound_attention(cfg: Config, inventory: list[dict], now: dt.datetime, *, l
 
 
 def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
-            inventory: list[dict] | None = None, runs: dict | None = None) -> list[dict]:
+            inventory: list[dict] | None = None, runs: dict | None = None,
+            census: list | None = None) -> list[dict]:
     """Emitter records. `runs` (run name -> code_change_routes.Run) routes a
     PR by its signed code-change transition; None is the state-based
-    judgement alone (code_change off, or its status UNKNOWN)."""
+    judgement alone (code_change off, or its status UNKNOWN). `census` collects
+    (PR, held_state) for every held PR of `held_reviews`."""
     observed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out = []
     lookup = functools.cache(functools.partial(_publication, cfg))
@@ -878,10 +1010,12 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
     attention = list({row["item"]: row for row in attention}.values())
     due = {row["item"] for row in attention if row["work_kind"] == "triage"}
     emitted = set()
-    drafts = None
-    if cfg.stale_drafts and any(p.get("draft") for p in prs):
+    drafts = snapshot = None
+    finishing = cfg.stale_drafts and any(p.get("draft") for p in prs)
+    if finishing or any(held_target(cfg, p) for p in prs):
         try:
-            drafts = DraftJobs.read(cfg, now)
+            snapshot = DraftJobs.read(cfg, now)
+            drafts = snapshot if finishing else None
         except (OSError, TypeError, ValueError) as exc:
             print(f"pr-lifecycle: draft jobs unknown: {exc}", file=sys.stderr)
     planned = []
@@ -903,6 +1037,11 @@ def records(cfg: Config, prs: list[dict], now: dt.datetime, *,
             routed = ccr.route(sys.modules[__name__], cfg, pr, run, actions)
             if routed is not None:
                 actions = routed
+        if held_target(cfg, pr):
+            state = held_state(cfg, pr, item, snapshot)
+            actions = held_actions(state, actions)
+            if census is not None:
+                census.append((pr, state))
         planned.append((pr, item, actions))
     lane_rows = []
     if runs is not None:
@@ -1121,7 +1260,7 @@ def add_merge_proofs(cfg: Config, prs: list[dict], prove=None) -> list[dict]:
     of that line are proved, so a tick with no main sync runs no git at all.
     No git_cache means no proof, so an APPROVE does not carry."""
     for pr in prs:
-        if "clean_merges" in pr or skipped(cfg, pr) or not SHA_RE.fullmatch(pr.get("head") or ""):
+        if "clean_merges" in pr or not considered(cfg, pr) or not SHA_RE.fullmatch(pr.get("head") or ""):
             continue
         chain = base_merges(cfg, pr)
         targets = _verdict_targets(cfg, pr)
@@ -1392,8 +1531,7 @@ def release_head(cfg: Config, pr: dict, node: dict) -> str | None:
 
 def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False, observed=None) -> list[dict]:
     keep_drafts = keep_drafts or cfg.stale_drafts
-    todo = [p for p in prs if release_candidate(cfg, p)
-            or not skipped(cfg, {**p, "draft": False} if keep_drafts else p)]
+    todo = [p for p in prs if release_candidate(cfg, p) or considered(cfg, p, keep_drafts=keep_drafts)]
     out = []
     for start in range(0, len(todo), MAX_BATCH):
         batch = todo[start:start + MAX_BATCH]
@@ -1420,7 +1558,8 @@ def add_details(cfg: Config, prs: list[dict], *, keep_drafts: bool = False, obse
                 continue  # Activity between inventory and detail reads invalidates the idle interval.
             if cfg.stale_drafts and p.get("draft") and (node.get("isDraft") is not True or node.get("state") != "OPEN"):
                 continue
-            if p["repo"] in cfg.repo_lanes and (node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]):
+            if (p["repo"] in cfg.repo_lanes or held_target(cfg, p)) and (
+                    node.get("state") != "OPEN" or node.get("isDraft") != p["draft"]):
                 continue
             commits = node["commits"]["nodes"]
             commit = commits[0]["commit"] if commits else {}
@@ -1608,9 +1747,9 @@ def _forgejo_pr(cfg: Config, repo: str, number: int, get, keep_drafts: bool, *, 
                   "mergeable": p.get("mergeable")}
     if observed is not None:
         observed["normalized"] = normalized
-    if skipped(cfg, {**normalized, "draft": False} if keep_drafts else normalized):
+    if not considered(cfg, normalized, keep_drafts=keep_drafts):
         return None
-    if cfg.stale_drafts and normalized["draft"]:
+    if cfg.stale_drafts and normalized["draft"] or held_target(cfg, normalized):
         commit = get(cfg, f"{root}/git/commits/{head}")
         normalized["last_commit_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date")
     try:
@@ -2726,7 +2865,10 @@ def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now, protected):
     lines += ["# HELP chaski_merge_settled Merges left for manual closure.", "# TYPE chaski_merge_settled gauge"]
     for reason, total in counts.items():
         lines.append(f'chaski_merge_settled{labels[:-1]},reason="{reason}"}} {total}')
-    path = Path(cfg.merge_metrics)
+    _write_metrics(Path(cfg.merge_metrics), lines)
+
+
+def _write_metrics(path: Path, lines: list[str]):
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         temp.write_text("\n".join(lines) + "\n")
@@ -2734,6 +2876,66 @@ def _publish_merge_metrics(cfg: Config, oldest_age, count, new, now, protected):
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _held_age(pr: dict, now: dt.datetime) -> float:
+    for key in ("last_commit_at", "updated_at"):
+        try:
+            return max(0.0, (now - timestamp(pr.get(key))).total_seconds())
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _held_complete(cfg: Config, repo: str, inventory: list[dict] | None, census: list) -> bool:
+    """Whether this run saw every open PR of the repo and can tell what each held one waits for."""
+    states = {pr["number"]: state for pr, state in census if pr["repo"] == repo}
+    if {"jobs-unknown", "checks-unknown", "unreadable", "changed"} & set(states.values()):
+        return False
+    if inventory is None:
+        # Forgejo names what it read only in a run that can resume.
+        resume = cfg.resume or {"done": None, "unsettled": {}}
+        return (0 < len((resume["done"] or {}).get(repo, ())) < cfg.max_prs_per_repo
+                and not any(key[0] == repo for key in resume["unsettled"]))
+    rows = [p for p in inventory if p["repo"] == repo]
+    return (len(rows) < cfg.max_prs_per_repo and all(
+        p.get("labels_complete") is not False
+        and (p["number"] in states or not (held_target(cfg, p) and considered(cfg, p))) for p in rows))
+
+
+def report_held(cfg: Config, inventory: list[dict] | None, census: list, now: dt.datetime):
+    """The number to watch: held, finished, without a verdict and without a job. Unknown is never zero."""
+    def group(name, text):
+        return [f"# HELP {name} {text}", f"# TYPE {name} gauge"]
+
+    count = group("chaski_held_unreviewed",
+                  "Held pull requests with a finished job, no verdict and no job in progress.")
+    oldest = group("chaski_held_unreviewed_oldest_age_seconds", "Age of the oldest head among them.")
+    known = group("chaski_held_unreviewed_known", "1 when the last pass could count them, else 0 and no count.")
+    passed = group("chaski_held_unreviewed_last_pass_timestamp_seconds", "End of the last pass.")
+    passed.append(f'chaski_held_unreviewed_last_pass_timestamp_seconds{{forge="{cfg.forge}"}} {now.timestamp():.0f}')
+    for repo in cfg.held_reviews:
+        labels = f'{{forge="{cfg.forge}",repo="{repo}"}}'
+        ages = [_held_age(pr, now) for pr, state in census if pr["repo"] == repo and state in HELD_WAITING]
+        complete = _held_complete(cfg, repo, inventory, census)
+        known.append(f"chaski_held_unreviewed_known{labels} {complete:d}")
+        if complete:
+            count.append(f"chaski_held_unreviewed{labels} {len(ages)}")
+            oldest.append(f"chaski_held_unreviewed_oldest_age_seconds{labels} {max(ages, default=0):.0f}")
+        print(f"pr-lifecycle: {repo}: {'' if complete else 'at least '}{len(ages)} held pull requests wait for a "
+              f"review, oldest {max(ages, default=0):.0f}s", file=sys.stderr)
+    if cfg.held_review_metrics:
+        try:
+            _write_metrics(Path(cfg.held_review_metrics), count + oldest + known + passed)
+        except OSError as exc:
+            print(f"pr-lifecycle: held review metrics unavailable: {_failure(exc)}", file=sys.stderr)
+
+
+def print_held(census: list, now: dt.datetime):
+    """The one-time list for the switch-on. `before` rows get no request of their own."""
+    print("repo\tpr\thead\tstate\tage_hours")
+    for pr, state in sorted(census, key=lambda row: (row[0]["repo"], row[0]["number"])):
+        print(f"{pr['repo']}\t{pr['number']}\t{pr.get('head')}\t{state}\t{_held_age(pr, now) / 3600:.1f}")
 
 
 def _keep_search(path: Path, event: dict):
@@ -2842,12 +3044,16 @@ def main(argv: list[str] | None = None) -> int:
     add_version_argument(ap, "chaski-pr-lifecycle")
     ap.add_argument("--config", required=True)
     ap.add_argument("--fixture", help="JSON list of normalized PRs; no network")
+    ap.add_argument("--held-list", action="store_true",
+                    help="print the held PRs of held_reviews and their state once; send and write nothing")
     args = ap.parse_args(argv)
     begun = time.monotonic()
     cfg = Config(())
     try:
         cfg = load_config(args.config)
-        span = 0 if args.fixture else cfg.tick_budget_s or 0  # 0 is unlimited
+        if args.held_list and not cfg.held_reviews:
+            raise ConfigError("--held-list needs held_reviews")
+        span = 0 if args.fixture or args.held_list else cfg.tick_budget_s or 0  # 0 is unlimited
         if span:
             cfg = replace(cfg, tick_deadline=begun + span, resume=_load_resume(cfg))
 
@@ -2855,7 +3061,7 @@ def main(argv: list[str] | None = None) -> int:
             return replace(cfg, read_deadline=begun + seconds) if span else cfg
 
         inventory = None
-        if cfg.merge_inbox and not args.fixture:
+        if cfg.merge_inbox and not args.fixture and not args.held_list:
             # Merges get at most half of the run, and the forge scan at most half of that.
             merges = min(cfg.merge_budget_s, span / 2)
             fresh, behind = observe_merges(until(merges / 2), dt.datetime.now(dt.timezone.utc))
@@ -2880,8 +3086,14 @@ def main(argv: list[str] | None = None) -> int:
             except (ccr.StatusUnknown, ReadDeadline) as exc:
                 print(f"pr-lifecycle: code-change runs UNKNOWN ({exc}); state-based routes only",
                       file=sys.stderr)
-        out = records(cfg, prs, dt.datetime.now(dt.timezone.utc), inventory=inventory, runs=runs)
+        now, census = dt.datetime.now(dt.timezone.utc), []
+        out = records(cfg, prs, now, inventory=inventory, runs=runs, census=census)
+        if args.held_list:
+            print_held(census, now)
+            return 1 if any(state == "jobs-unknown" for _, state in census) else 0
         if not args.fixture:
+            if cfg.held_reviews:
+                report_held(cfg, inventory, census, now)
             out = confirm_landings(cfg, prs, out) + _unsettled_rows(cfg)
             warn_open(cfg, inventory if inventory is not None else prs)
     except (ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
