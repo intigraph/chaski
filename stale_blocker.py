@@ -17,6 +17,10 @@ SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-nee
 LIMIT = 512
 
 
+class UnverifiedRead(ValueError):
+    """A read that proves neither its rows nor their absence. The text is safe to log."""
+
+
 def _unverified(doc, graph: str, operation: str) -> list[str]:
     """The envelope fields that do not prove a complete read. Names only, never their values."""
     if not isinstance(doc, dict):
@@ -35,15 +39,21 @@ def _unverified(doc, graph: str, operation: str) -> list[str]:
 def read(cfg: Config, *args: str):
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, *args, "--result-json"]
     # Some sd versions omit the refusal reason with --result-json. The read then fails at once as "other".
-    result, tries = read_board(cfg, cmd)
+    try:
+        result, tries = read_board(cfg, cmd)
+    except subprocess.TimeoutExpired:
+        raise UnverifiedRead(f"unverified {args[0]} read: timed out") from None
     # A read of a second or more prints one timing line. It says nothing about completeness.
     if result.stderr.strip() and not successful_read_span(result.stderr, args[0]):
-        raise ValueError(f"unverified {args[0]} read: diagnostics: "
-                         f"{' '.join(stderr_diagnostic(result.stderr, tail=100, head=200).split())}")
-    doc = json.loads(result.stdout)
+        raise UnverifiedRead(f"unverified {args[0]} read: diagnostics: "
+                             f"{' '.join(stderr_diagnostic(result.stderr, tail=100, head=200).split())}")
+    try:
+        doc = json.loads(result.stdout)
+    except ValueError:
+        raise UnverifiedRead(f"unverified {args[0]} read: not JSON") from None
     wrong = _unverified(doc, cfg.graph, args[0])
     if wrong:
-        raise ValueError(f"unverified {args[0]} read: envelope: {', '.join(wrong)}")
+        raise UnverifiedRead(f"unverified {args[0]} read: envelope: {', '.join(wrong)}")
     report_repeats(args[0], tries)
     return doc["data"]
 
@@ -56,7 +66,10 @@ def item_id(value):
 
 def snapshot(cfg):
     page = read(cfg, "blocked", "--limit", str(LIMIT))
-    rows = complete_tracker_page(page, LIMIT)
+    try:
+        rows = complete_tracker_page(page, LIMIT)
+    except (ValueError, KeyError, TypeError):
+        raise UnverifiedRead("unverified blocked read: incomplete page") from None
     edges = {}
     for row in rows:
         subject, ids = item_id(row["id"]), row["blocked_by"]
@@ -72,7 +85,7 @@ def snapshot(cfg):
         batch = targets[start:start + 32]
         items = read(cfg, "show", "--comments-limit", "1", *batch)
         if not isinstance(items, list) or len(items) != len(batch) or {r["id"] for r in items} != set(batch):
-            raise ValueError("incomplete blocker details")
+            raise UnverifiedRead("unverified show read: incomplete blocker details")
         details.update((r["id"], r) for r in items)
     return edges, details
 
@@ -138,6 +151,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         out = records(*snapshot(load_config(args.config)), dt.datetime.now(dt.UTC))
+    except UnverifiedRead as exc:
+        print(f"stale-blocker: UNKNOWN: {exc}", file=sys.stderr)
+        if not args.emitter:
+            return 1  # Action lines cannot say UNKNOWN. An empty success would claim no work.
+        # An empty scope keeps every verdict and counts the run as unknown, not as a census.
+        print(json.dumps(dict(records=[], scope=[])))
+        return 0
     except BoardReadError as exc:
         print(f"stale-blocker: tracker read failed: {exc}", file=sys.stderr)
         return 1

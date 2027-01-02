@@ -1,7 +1,10 @@
 import datetime as dt
+import json
+import subprocess
 
 import pytest
 
+import emitter
 import stale_blocker as sb
 
 NOW = dt.datetime(2026, 1, 3, tzinfo=dt.UTC)
@@ -89,3 +92,109 @@ def test_icebox_blockers_leave_both_recruitment_slots_available():
     }
     records = sb.records({"parent": set(details)}, details, NOW)
     assert [record["action"]["item"] for record in records] == ["c", "d"]
+
+
+@pytest.fixture
+def tick(tmp_path, monkeypatch):
+    config = tmp_path / "config.yaml"
+    config.write_text("quipu: https://tracker.example\ngraph: https://tracker.example/project\nfocus_epics: []\n")
+    monkeypatch.setattr(sb, "load_config", lambda path: sb.Config("server", "graph", ()))
+    return lambda *args: sb.main(["--config", str(config), *args])
+
+
+def reply(stdout=b"{}", stderr=b"", error=None):
+    def run(cmd, **kwargs):
+        if error:
+            raise error
+        return subprocess.CompletedProcess(cmd, 0, stdout, stderr)
+    return run
+
+
+@pytest.mark.parametrize("answer", [
+    dict(stderr=b"partial"), dict(), dict(stdout=b""), dict(error=subprocess.TimeoutExpired("sd", 1)),
+])
+def test_unverified_read_is_unknown_not_a_failure_or_an_empty_queue(tick, monkeypatch, capsys, answer):
+    monkeypatch.setattr(sb.subprocess, "run", reply(**answer))
+    assert tick("--emitter") == 0
+    out, err = capsys.readouterr()
+    assert "stale-blocker: UNKNOWN" in err and "Traceback" not in err
+    records = emitter.decode_adapter_output(out)
+    assert records == [] and records.scope == frozenset()
+
+    # Action lines cannot say UNKNOWN, so an empty success would claim no work.
+    assert tick() == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_refused_tracker_read_still_fails(tick, monkeypatch, capsys):
+    monkeypatch.setattr(sb.subprocess, "run", reply(error=subprocess.CalledProcessError(1, "sd")))
+    assert tick("--emitter") == 1
+    assert capsys.readouterr().out == ""
+
+
+def board(**answers):
+    def run(cmd, **kwargs):
+        op = "blocked" if "blocked" in cmd else "show"
+        doc = dict(schema="tracker-result/v1", ok=True, operation=op, graph="graph", phase="READ", error=None,
+                   exit_code=0, mutation_outcome="NOT_APPLICABLE", data=answers[op])
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(doc).encode(), b"")
+    return run
+
+
+def blocked_page(**changes):
+    row = dict(id="a", status="open", blocked_by=["b"], blocked_by_count=1)
+    return dict(issues=[row], has_more=False, total=1, offset=0, limit=sb.LIMIT, **changes)
+
+
+@pytest.mark.parametrize("page, details, reason", [
+    (blocked_page(truncated=True), [blocker()], "incomplete page"),
+    (blocked_page() | dict(has_more=True), [blocker()], "incomplete page"),
+    (blocked_page() | dict(total=2), [blocker()], "incomplete page"),
+    (None, [blocker()], "incomplete page"),
+    (blocked_page(), [], "incomplete blocker details"),
+    (blocked_page(), [blocker(id="c")], "incomplete blocker details"),
+])
+def test_an_incomplete_inventory_is_unknown(tick, monkeypatch, capsys, page, details, reason):
+    monkeypatch.setattr(sb.subprocess, "run", board(blocked=page, show=details))
+    assert tick("--emitter") == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == dict(records=[], scope=[]) and reason in err
+    assert tick() == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_the_runner_counts_an_unread_tracker_as_unknown(tick, monkeypatch, capsys, tmp_path):
+    spec = emitter.Emitter(label="stale-blocker", command=["unused"], interval_s=1, owner="example",
+                           from_verdict="WAIT", to_verdict="READY")
+    conn = emitter.connect(tmp_path / "state.db")
+    runner = emitter.Runner(spec, conn, emitter.JsonlSink(tmp_path / "events.jsonl"))
+
+    codes = []
+
+    def adapter(_):
+        codes.append(tick("--emitter"))
+        return emitter.decode_adapter_output(capsys.readouterr().out)
+
+    monkeypatch.setattr(emitter, "run_adapter", adapter)
+
+    def verdicts():
+        return conn.execute("SELECT item, verdict, tracked FROM verdicts").fetchall()
+
+    empty = dict(issues=[], has_more=False, total=0, offset=0, limit=sb.LIMIT)
+    monkeypatch.setattr(sb.subprocess, "run", board(blocked=blocked_page(), show=[blocker()]))
+    runner.tick(10)
+    assert runner.runs == dict(ok=1, unknown=0) and runner.last_success == 10
+    before = verdicts()
+    assert before == [("b@2:task", "READY", 1)]
+
+    monkeypatch.setattr(sb.subprocess, "run", reply(error=subprocess.TimeoutExpired("sd", 1)))
+    runner.tick(20)
+    assert runner.runs == dict(ok=1, unknown=1) and runner.last_success == 10
+    assert verdicts() == before
+
+    # Only a complete answer without blocked items says that nothing is blocked.
+    monkeypatch.setattr(sb.subprocess, "run", board(blocked=empty))
+    runner.tick(30)
+    assert runner.runs == dict(ok=2, unknown=1) and runner.last_success == 30
+    assert verdicts() == [("b@2:task", "READY", 0)]
+    assert codes == [0, 0, 0]
