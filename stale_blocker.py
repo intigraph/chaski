@@ -18,7 +18,14 @@ LIMIT = 512
 
 
 class UnverifiedRead(ValueError):
-    """A read that proves neither its rows nor their absence. The text is safe to log."""
+    """A read that proves neither its rows nor their absence.
+
+    `reason` is safe to log. The full text can quote tracker output, which can name an item.
+    """
+
+    def __init__(self, reason: str, output: str = ""):
+        super().__init__(f"{reason}: {output}" if output else reason)
+        self.reason = reason
 
 
 def _unverified(doc, graph: str, operation: str) -> list[str]:
@@ -45,8 +52,8 @@ def read(cfg: Config, *args: str):
         raise UnverifiedRead(f"unverified {args[0]} read: timed out") from None
     # A read of a second or more prints one timing line. It says nothing about completeness.
     if result.stderr.strip() and not successful_read_span(result.stderr, args[0]):
-        raise UnverifiedRead(f"unverified {args[0]} read: diagnostics: "
-                             f"{' '.join(stderr_diagnostic(result.stderr, tail=100, head=200).split())}")
+        raise UnverifiedRead(f"unverified {args[0]} read: diagnostics",
+                             " ".join(stderr_diagnostic(result.stderr, tail=100, head=200).split()))
     try:
         doc = json.loads(result.stdout)
     except ValueError:
@@ -152,7 +159,7 @@ def main(argv=None):
     try:
         out = records(*snapshot(load_config(args.config)), dt.datetime.now(dt.UTC))
     except UnverifiedRead as exc:
-        print(f"stale-blocker: UNKNOWN: {exc}", file=sys.stderr)
+        print(f"stale-blocker: UNKNOWN: {exc.reason}", file=sys.stderr)
         if not args.emitter:
             return 1  # Action lines cannot say UNKNOWN. An empty success would claim no work.
         # An empty scope keeps every verdict and counts the run as unknown, not as a census.

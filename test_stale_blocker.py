@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import subprocess
+import sys
 
 import pytest
 
@@ -198,3 +199,75 @@ def test_the_runner_counts_an_unread_tracker_as_unknown(tick, monkeypatch, capsy
     assert runner.runs == dict(ok=2, unknown=1) and runner.last_success == 30
     assert verdicts() == [("b@2:task", "READY", 0)]
     assert codes == [0, 0, 0]
+
+
+TOKEN = "s3cretvalue.0123456789"
+TITLE = "private item title"
+# A tracker command as a real process. Its answers carry a token and item text that no log may repeat.
+FAKE_SD = f"""
+import json, sys, time
+mode = open(sys.argv[1]).read()
+op = "blocked" if "blocked" in sys.argv else "show"
+if mode == "empty object":
+    print("{{}}")
+    sys.exit()
+if mode == "timeout":
+    print("{TITLE}", file=sys.stderr, flush=True)
+    time.sleep(30)
+if mode == "refused":
+    sys.exit("sd: push read UNKNOWN [reason=read_refused]: Bearer {TOKEN} {TITLE}")
+if mode == "diagnostics":
+    print("sd: Bearer {TOKEN}", "{TITLE} " * 2000, file=sys.stderr)
+if mode == "slow":
+    print("sd read-stream: phase_span side=client category=" + op,
+          "connect_ms=0 connect_to_reply_ms=1521 observed_ms=1521 failed=false", file=sys.stderr)
+row = dict(id="a", title="{TITLE}", status="open", blocked_by=["b"], blocked_by_count=1)
+page = dict(issues=[row], has_more=mode == "truncated", total=1, offset=0, limit={sb.LIMIT})
+print(json.dumps(dict(schema="tracker-result/v1", ok=True, operation=op, graph="graph", phase="READ", error=None,
+                      exit_code=0, mutation_outcome="NOT_APPLICABLE",
+                      data=page if op == "blocked" else {[blocker(title=TITLE)]!r})))
+"""
+
+
+@pytest.fixture
+def real_run(tmp_path, caplog):
+    """Runner.tick with the real adapter process, which starts a real tracker command."""
+    (tmp_path / "sd.py").write_text(FAKE_SD)
+    mode, config = tmp_path / "mode", tmp_path / "config.yaml"
+    config.write_text(json.dumps(dict(quipu="server", graph="graph", focus_epics=[], timeout_s=1,
+                                      sd=[sys.executable, str(tmp_path / "sd.py"), str(mode)])))
+    spec = emitter.Emitter(label="stale-blocker", interval_s=1, owner="example", timeout_s=20,
+                           command=[sys.executable, sb.__file__, "--config", str(config), "--emitter"],
+                           from_verdict="WAIT", to_verdict="READY")
+    conn = emitter.connect(tmp_path / "state.db")
+    runner = emitter.Runner(spec, conn, emitter.JsonlSink(tmp_path / "events.jsonl"))
+
+    def tick(now, answer):
+        mode.write_text(answer)
+        caplog.clear()
+        runner.tick(now)
+        return ([r.getMessage() for r in caplog.records if r.name == "chaski.emitter"],
+                conn.execute("SELECT item, verdict, tracked FROM verdicts").fetchall())
+
+    return runner, tick
+
+
+@pytest.mark.parametrize("answer, reason", [
+    ("empty object", "unverified blocked read: envelope: schema"),
+    ("timeout", "unverified blocked read: timed out"),
+    ("refused", "tracker read failed: exit 1 reason=read_refused, 1 try"),
+    ("diagnostics", "unverified blocked read: diagnostics"),
+    ("truncated", "unverified blocked read: incomplete page"),
+])
+def test_the_runner_logs_why_the_tracker_is_unread(real_run, answer, reason):
+    runner, tick = real_run
+    for now, good in ((10, "complete"), (20, "slow")):
+        assert tick(now, good) == ([], [("b@2:task", "READY", 1)])
+    assert runner.runs == dict(ok=2, unknown=0)
+
+    logged, verdicts = tick(30, answer)
+    line, = logged
+    assert line.startswith("emitter stale-blocker UNKNOWN (") and line.count(reason) == 1
+    assert TOKEN not in line and TITLE not in line and len(line) < 300
+    assert verdicts == [("b@2:task", "READY", 1)]
+    assert runner.runs == dict(ok=2, unknown=1) and runner.last_success == 20

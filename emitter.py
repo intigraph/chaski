@@ -56,7 +56,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
-from adapter_stderr import adapter_failure
+from adapter_stderr import adapter_failure, stderr_diagnostic
 from adapter_process import run as run_process
 
 LOG = logging.getLogger("chaski.emitter")
@@ -320,7 +320,11 @@ def run_adapter(emitter: Emitter) -> list[dict]:
     proc = run_process(emitter.command, timeout=emitter.timeout_s)
     if proc.returncode != 0:
         raise adapter_failure(proc.returncode, proc.stderr)
-    return decode_adapter_output(proc.stdout)
+    records = decode_adapter_output(proc.stdout)
+    if isinstance(records, _ScopedRecords) and (reason := stderr_diagnostic(proc.stderr)):
+        # The run counts as UNKNOWN, and only stderr says why. A complete run stays silent.
+        LOG.warning("emitter %s UNKNOWN (partial inventory): %s", emitter.label, reason)
+    return records
 
 
 def _validate(emitter: Emitter, records: list[dict]) -> None:

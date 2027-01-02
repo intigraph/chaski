@@ -3,6 +3,7 @@ exception) survives into the error record and log, bounded and redacted.
 
 The adapters are REAL subprocesses so the path the runners use is exercised.
 """
+import json
 import logging
 import sys
 
@@ -85,6 +86,31 @@ def test_zero_exit_stores_nothing(tmp_path, caplog):
         runner.tick(1000.0)
     assert runner.runs == {"ok": 1, "unknown": 0}
     assert "chatter" not in caplog.text
+
+
+@pytest.mark.parametrize("records, scope", [
+    ([], []),
+    ([{"item": "a", "verdict": "UNBLOCKED", "event_id": "e"}], ["a", "b"]),
+])
+def test_zero_exit_with_a_partial_inventory_logs_its_reason_once(tmp_path, caplog, records, scope):
+    partial = f"print({json.dumps(dict(records=records, scope=scope))!r})\n"
+    source = FAILING.replace("raise ValueError(", "sys.stderr.write('ValueError: ' + ") + partial
+    runner = em.Runner(emitter_for(adapter(tmp_path, source)), em.connect(":memory:"),
+                       em.JsonlSink(tmp_path / "out.jsonl"))
+    with caplog.at_level(logging.DEBUG, logger="chaski.emitter"):
+        runner.tick(1000.0)
+    record, = caplog.records
+    head, detail = record.getMessage().split(": ", 1)
+    assert head == "emitter directive-untraced UNKNOWN (partial inventory)" and record.levelname == "WARNING"
+    assert_diagnostic("adapter exited 1: " + detail)  # the same bounds and redaction as for a failed run
+    assert runner.runs == {"ok": 0, "unknown": 1} and runner.last_success == 0
+
+
+def test_a_partial_inventory_without_stderr_logs_nothing(tmp_path, caplog):
+    source = adapter(tmp_path, "print('{\"records\": [], \"scope\": []}')\n")
+    runner = em.Runner(emitter_for(source), em.connect(":memory:"), em.JsonlSink(tmp_path / "out.jsonl"))
+    runner.tick(1000.0)
+    assert runner.runs == {"ok": 0, "unknown": 1} and caplog.records == []
 
 
 def test_short_stderr_is_unchanged_and_unmarked():

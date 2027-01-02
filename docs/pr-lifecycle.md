@@ -614,9 +614,10 @@ The adapter reads up to 512 blocked items, then reads up to 512 distinct
 blockers in batches of 32. A truncated list, incomplete batch, timeout or
 other unverified read logs `stale-blocker: UNKNOWN` with the reason. With
 `--emitter` it prints a partial inventory with an empty scope and exits 0, so
-the emitter keeps every verdict and counts the run as unknown. Action JSONL
-cannot express that, so it prints nothing and exits 1. A refused tracker
-command or invalid configuration exits 1 in both modes.
+the emitter keeps every verdict, counts the run as unknown and logs the
+reason once. The reason never quotes tracker output. Action JSONL cannot
+express that, so it prints nothing and exits 1. A refused tracker command or
+invalid configuration exits 1 in both modes.
 
 Gate descriptions and external references are skipped. Open work must have
 gone more than 24 hours since both the last update and the latest comment.
