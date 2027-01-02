@@ -459,6 +459,61 @@ query time.
 
 Enabling it is a deployment step, kept separate from this source.
 
+### Before an upgrade or a rollback: drain waiting events
+
+This applies only where `release-assets` is enabled, and only to a change
+between a version that judges on the first completed check, also a failed one,
+and a version that judges on a successful check.
+
+**Why.** The two versions give a check-triggered event different ids. The older
+version uses the request id. The newer one gives each successful check its own
+id. The receiver recomputes the id and refuses one that it does not know (exit
+2). The event then stays in the outbox and is retried without end.
+
+- *Upgrade.* The newer receiver still accepts an older waiting event. If its
+  check succeeded after publication, the event judges at once. Otherwise it
+  stands in for the backstop: exit 75 until published + `backstop_minutes`, then
+  one judgment. Retries are at most one hour apart, so the judgment can be up to
+  an hour late. Drain anyway, so that no release depends on this.
+- *Rollback.* The older receiver refuses every waiting check event of the newer
+  version. Nothing in the older version can repair that, and the judgment or
+  correction that the event carries is lost. Draining is required.
+
+**See what waits.** Ask the emitter's database (`--emitter-db`, by default
+`emitter.db` beside the `--state` file):
+
+```sh
+sqlite3 -readonly "$EMITTER_DB" "SELECT event_id, item, attempts, datetime(next_attempt,'unixepoch') AS next_try, last_error FROM outbox WHERE delivered_at IS NULL AND item LIKE '%:release-assets:%';"
+```
+
+No rows means that none waits. An error is not an empty result.
+
+**Drain.**
+
+1. Leave the old version running and the kind enabled. A receiver with the kind
+   disabled refuses the waiting events too.
+2. Remove the cause in `last_error`: a failed release read, a checker that is
+   missing or exits with an error, or a refused spawn. "Too early" ends by
+   itself at the time limit.
+3. Repeat the query until it returns no rows.
+4. Stop chaski and run the query once more, because a new event can arrive in
+   between. If it returns a row, start the old version again and go back to
+   step 2.
+5. Change the version and start chaski.
+
+**An event that is already stuck** has a `last_error` with `request id does not
+match its item key`.
+
+- *After an upgrade:* install a receiver that accepts older events, as described
+  above. The next retry delivers the event. Do nothing else.
+- *After a rollback:* return to the newer version, let it deliver the event,
+  then drain and roll back again. If that is not possible, read the release's
+  assets by hand and file the work yourself if one is missing. The row stays in
+  the outbox, and the newer version delivers it after the next upgrade.
+
+Never delete the row, mark it as delivered or change its id. The row is the only
+record that this release still needs a judgment.
+
 ### Default-branch failure tasks
 
 The graph change route recruits a task pinned to the failed commit. Configure

@@ -51,9 +51,10 @@ TERMINAL = {"dispatched", "routed", "spent", "complete", "unknown"}
 # A release-assets request runs its checker only while it is NOT yet judged.
 # Once a judgment of incomplete is recorded, a retry of filing or spawning
 # goes straight to the item/job steps: it never re-runs the checker, so one
-# judgment pages at most once. The only exception is a check success newer
-# than the recorded judgment (`judged_at`): it may correct a release that is
-# not complete, and it never files a second job.
+# judgment pages at most once. Two exceptions, and neither files a second job:
+# a check success newer than the recorded judgment (`judged_at`) may correct a
+# release that is not complete, and a judgment of an older version (it has no
+# `judged_at`) that started no job yet is read again.
 NOT_JUDGED = {None, "claimed", "check-retry", "too-early"}
 CLAIM_TTL_S = 1200  # above the command sink's 900 s timeout: a crashed delivery's claim lapses
 OUTCOMES = {"merged", "blocked", "failed", "closed", "stopped"}
@@ -97,6 +98,24 @@ class Refused(RuntimeError):
 
 # --------------------------------------------------------------------------- request
 
+def _older_check_event(event: dict, item: str, facts: dict) -> tuple[dict, float | None]:
+    """(facts, not before) of an event that an older version left in the outbox.
+
+    It queued the FIRST completed check, also a failed one, under the request
+    id. The backstop uses that same id, so the outbox drops the backstop's own
+    event and this one must stand in for it: not before the time limit, unless
+    its check succeeded after the publication. Other events pass unchanged."""
+    if (facts.get("trigger") != "check-run" or gr.parse_item(item)[0] != "release-assets"
+            or event.get("event_id") != gr.request_id(item)):
+        return facts, None
+    finished, published, backstop = (gr.epoch(facts.get(k)) for k in ("as_of", "published_at", "backstop_at"))
+    if finished is None or published is None or backstop is None:
+        raise RequestError("release-assets request of an older version without its instants")
+    if facts.get("conclusion") == "success" and finished >= published:
+        return facts, None
+    return {**facts, "trigger": "backstop", "as_of": facts["backstop_at"]}, backstop
+
+
 def parse_request(event: dict, cfg: gr.Config) -> dict:
     if not isinstance(event, dict) or not isinstance(event.get("evidence"), str):
         raise RequestError("event carries no request evidence")
@@ -117,7 +136,9 @@ def parse_request(event: dict, cfg: gr.Config) -> dict:
     facts = req.get("facts")
     if not isinstance(facts, dict):
         raise RequestError("request has no facts")
-    if (req.get("request_id") != rid or event.get("event_id") != gr.event_id(item, facts)
+    facts, req["not_before"] = _older_check_event(event, item, facts)
+    req["facts"] = facts
+    if (req.get("request_id") != rid or event.get("event_id") not in (rid, gr.event_id(item, facts))
             or event.get("item") != item):
         raise RequestError("request id does not match its item key")
     if (req.get("kind"), req.get("repo"), req.get("subject"), req.get("revision")) != (kind, repo, subject, revision):
@@ -203,12 +224,15 @@ def pr_number(req: dict) -> int | None:
 # --------------------------------------------------------------------------- ledger
 
 def _corrects(req: dict, row: dict) -> bool:
-    """A check success newer than the recorded judgment may correct a release
-    that is not complete. A replay, or a success older than the last read of
-    the assets, carries nothing new."""
-    if (req["kind"] != "release-assets" or req["facts"].get("trigger") != "check-run"
-            or row["state"] in NOT_JUDGED or row["state"] == "complete"):
+    """Judge an already judged release again? A check success newer than the
+    recorded judgment may correct a release that is not complete. A replay, or
+    a success older than the last read of the assets, carries nothing new."""
+    if req["kind"] != "release-assets" or row["state"] in NOT_JUDGED or row["state"] == "complete":
         return False
+    if req["facts"].get("trigger") != "check-run":
+        # No instant: an older version judged, maybe on a failed check. Read
+        # the assets again before a job starts from that judgment.
+        return row["judged_at"] is None and row["state"] not in TERMINAL
     return row["judged_at"] is None or gr.epoch(req["facts"]["as_of"]) > row["judged_at"]
 
 
@@ -786,6 +810,8 @@ def deliver(event: dict, cfg: gr.Config, ledger: Ledger, items, spawner, now: fl
         # A request still pending from an older adapter is received without
         # filing a lead item or spawning anything.
         return 0, f"merge-stalled {rid[:12]} retired: landing belongs to the PR lifecycle, not a lead"
+    if req["not_before"] is not None and now < req["not_before"]:
+        return EX_TEMPFAIL, f"release {req['facts']['tag']}: no successful check; waiting for the time limit"
     try:
         row = ledger.claim(req, now)
     except Claimed as exc:
@@ -837,7 +863,7 @@ def _judge_release(req, ledger, checker, now) -> tuple[int, str] | None:
 
 
 def _correct_release(req, row, ledger, checker, now) -> tuple[int, str] | None:
-    """Judge an already judged release again after a newer check success.
+    """Judge an already judged release again (see _corrects).
 
     The recorded state changes only when the checker answers: a failed read
     must not forget that a job exists. None = still incomplete and no job was

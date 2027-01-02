@@ -582,3 +582,152 @@ def test_chaski_sends_the_late_success_as_its_own_event_once(tmp_path):
     [sent] = run(late, ts(PUBLISHED) + 201 * 60)
     assert sent != gr.request_id(ITEM) and run(late, ts(PUBLISHED) + 202 * 60) == []
     conn.close()
+
+
+# ---------------------------------------------------------------- events that an older version left in the outbox
+
+def older_event(cfg, minutes=92, conclusion="failure", **facts):
+    """What the older version queued for the FIRST completed check, whatever its
+    result: the trigger is the check, but the event id is the request id."""
+    ev = fallback(cfg)
+    req = json.loads(ev["evidence"])
+    req["facts"].update({"trigger": "check-run", "as_of": at(minutes), "head_sha": TAG_SHA,
+                         "conclusion": conclusion, **facts})
+    assert ev["event_id"] == req["request_id"] == gr.request_id(ITEM)
+    return dict(ev, evidence=json.dumps(req))
+
+
+OLDER_OPEN = OLDER_WRITE.replace("'dispatched','job-1'", "?,?")
+
+
+@pytest.mark.parametrize("older_state,work_item", [(None, None), ("check-retry", None), ("too-early", None),
+                                                   ("refused", "job-1"), ("filed", "job-1"), ("incomplete", None)])
+@pytest.mark.parametrize("assets,end,filed", [(3, "dispatched", 1), (0, "complete", 0)])
+def test_an_older_waiting_event_is_judged_at_the_backstop_once(env, tmp_path, older_state, work_item, assets, end,
+                                                               filed):
+    """The older version left exit 75: the read failed or the spawn was refused."""
+    cfg, _, items, spawner, tmp = env
+    conn = older_ledger(tmp_path / "old.db")
+    if older_state:
+        conn.execute(OLDER_OPEN, (*older_row(), older_state, work_item))
+    conn.commit()
+    conn.close()
+    ledger, checker, ev = gw.Ledger(tmp_path / "old.db"), FakeChecker(assets), older_event(cfg)
+    try:
+        # the failed check still proves nothing: no read and no job before the time limit
+        assert gw.deliver(ev, cfg, ledger, items, spawner, BACKSTOP - 1, checker=checker)[0] == gw.EX_TEMPFAIL
+        assert checker.calls == [] and jobs(tmp) == (0, 0)
+        for _ in range(2):
+            assert gw.deliver(ev, cfg, ledger, items, spawner, BACKSTOP, checker=checker)[0] == 0
+        assert checker.calls == [("backstop", gr.iso(BACKSTOP))] and state(ledger) == end
+        assert jobs(tmp) == (0 if work_item else filed, filed)
+    finally:
+        ledger.close()
+
+
+def test_an_older_judgment_is_read_again_only_until_it_is_answered(env, tmp_path):
+    cfg, _, items, spawner, tmp = env
+
+    class Refusing:
+        def spawn(self, req, work_item):
+            return False, "cap"
+
+    conn = older_ledger(tmp_path / "old.db")
+    conn.execute(OLDER_OPEN, (*older_row(), "refused", "job-1"))
+    conn.commit()
+    conn.close()
+    ledger, checker, ev = gw.Ledger(tmp_path / "old.db"), FakeChecker(OSError("gh down"), 3), older_event(cfg)
+    try:
+        for port in (Refusing(), Refusing(), Refusing()):
+            assert gw.deliver(ev, cfg, ledger, items, port, BACKSTOP, checker=checker)[0] == gw.EX_TEMPFAIL
+            assert ledger.get(gr.request_id(ITEM))["work_item"] == "job-1"
+        assert gw.deliver(ev, cfg, ledger, items, spawner, BACKSTOP, checker=checker)[0] == 0
+        assert len(checker.calls) == 2 and jobs(tmp) == (0, 1)  # one failed read, one judgment, one job
+    finally:
+        ledger.close()
+
+
+def test_an_older_waiting_success_judges_at_once_and_its_new_event_adds_nothing(env):
+    cfg, ledger, items, spawner, tmp = env
+    checker = FakeChecker(3)
+    for ev in (older_event(cfg, 70, "success"), success(cfg, 70)):
+        assert gw.deliver(ev, cfg, ledger, items, spawner, ts(PUBLISHED) + 4300, checker=checker)[0] == 0
+    assert checker.calls == [("check-run", at(70))] and jobs(tmp) == (1, 1)
+
+
+def test_an_older_success_from_before_the_publication_waits_for_the_backstop(env):
+    cfg, ledger, items, spawner, tmp = env
+    ev, checker = older_event(cfg, -1, "success"), FakeChecker(3)
+    assert gw.deliver(ev, cfg, ledger, items, spawner, ts(PUBLISHED) + 60, checker=checker)[0] == gw.EX_TEMPFAIL
+    assert gw.deliver(ev, cfg, ledger, items, spawner, BACKSTOP, checker=checker)[0] == 0
+    assert checker.calls == [("backstop", gr.iso(BACKSTOP))] and jobs(tmp) == (1, 1)
+
+
+@pytest.mark.parametrize("success_first", [True, False])
+def test_an_older_waiting_event_and_a_new_success_start_one_job(env, success_first):
+    cfg, ledger, items, spawner, tmp = env
+    events = [success(cfg, 200), older_event(cfg)]
+    checker = FakeChecker(3)
+    for ev in (events if success_first else events[::-1]):
+        assert gw.deliver(ev, cfg, ledger, items, spawner, BACKSTOP + 1800, checker=checker)[0] == 0
+    assert jobs(tmp) == (1, 1) and state(ledger) == "dispatched"
+
+
+@pytest.mark.parametrize("broken", [{"backstop_at": None}, {"backstop_at": "soon"}, {"published_at": None},
+                                    {"as_of": "2026-10-20"}, {"tag": "v9.9.9"}])
+def test_a_malformed_older_event_is_refused(env, broken):
+    cfg, ledger, items, spawner, tmp = env
+    with pytest.raises(gw.RequestError):
+        gw.deliver(older_event(cfg, **broken), cfg, ledger, items, spawner, BACKSTOP, checker=FakeChecker(3))
+    assert jobs(tmp) == (0, 0)
+
+
+def test_only_the_request_id_makes_an_event_an_older_one(env):
+    cfg, ledger, items, spawner, _ = env
+    for eid in ("0" * 64, gr.request_id(ITEM.replace(TAG, "v9.9.9")), None):
+        with pytest.raises(gw.RequestError, match="does not match"):
+            gw.deliver(dict(older_event(cfg), event_id=eid), cfg, ledger, items, spawner, BACKSTOP,
+                       checker=FakeChecker(3))
+
+
+def test_an_upgrade_with_a_waiting_event_ends_with_one_job_and_an_empty_outbox(env):
+    """The real outbox: the older version queued the failed check and got exit
+    75. The backstop request has the same event id, so only that row is left."""
+    import emitter as em
+    cfg, ledger, items, spawner, tmp = env
+    conn = em.connect(tmp / "emitter.db")
+    e = em.Emitter(label="release", command=["true"], interval_s=60, owner="hammond", event="work",
+                   from_verdict=gr.WAIT, to_verdict=gr.READY, baseline_emits=True)
+    eps = [ep("release.published"), tag_push(), trigger_run(at=at(92), conclusion="failure")]
+    checker, clock = FakeChecker(3), [ts(PUBLISHED) + 93 * 60]
+
+    class OlderSink:
+        def deliver(self, ev):
+            raise ConnectionError("exited 75")
+
+    class Sink:
+        def deliver(self, ev):
+            code, msg = gw.deliver(ev, cfg, ledger, items, spawner, clock[0], checker=checker)
+            if code:
+                raise ConnectionError(msg)
+
+    def observe():
+        adapter = gr.Adapter(cfg, gr.FixtureFacts(eps, [], None))
+        return em.observe(conn, e, adapter.evaluate(adapter.discover(clock[0]), clock[0])["records"], clock[0])
+
+    def pending():
+        return conn.execute("SELECT count(*) FROM outbox WHERE delivered_at IS NULL").fetchone()[0]
+
+    try:
+        old = older_event(cfg)
+        em.observe(conn, e, [{"item": ITEM, "verdict": gr.READY, "event_id": old["event_id"],
+                              "evidence": old["evidence"]}], clock[0])
+        assert em.deliver_pending(conn, OlderSink(), clock[0], "release") == (0, 1)
+        clock[0] += 3600
+        assert observe() == [] and em.deliver_pending(conn, Sink(), clock[0], "release") == (0, 1)  # still too early
+        clock[0] = BACKSTOP + em.MAX_BACKOFF_S
+        assert observe() == []  # the backstop request is ignored: its id is already in the outbox
+        assert em.deliver_pending(conn, Sink(), clock[0], "release") == (1, 0)
+        assert pending() == 0 and jobs(tmp) == (1, 1) and len(checker.calls) == 1
+    finally:
+        conn.close()
