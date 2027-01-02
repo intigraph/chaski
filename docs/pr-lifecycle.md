@@ -1026,15 +1026,23 @@ The first tick records a local UTC starting point per origin, graph and
 repository in a hidden `*.cursor` file. It imports no historical merges.
 Subsequent ticks scan closed pulls by descending update time, including a
 two-minute overlap bounded by that starting point. The actual merge time
-must be after enrollment and no later than tick start. Each scan requests
-at most 11 pages of 50 and at most `max_prs_per_repo` detail reads per
-repository. Allow for these calls in the tick timeout and API budget.
-A scan that reaches the detail bound or the time limit of the run delivers the
-merges it verified, lists their numbers in the cursor file and logs `merge scan
-... continues in the next run`. The next tick reads only the others. The
-starting point moves once the whole gap is covered.
-The same happens when the list changed while it was read or exceeds the page
-bound. A gap beyond the page bound needs manual review.
+must be after enrollment and no later than tick start. Each tick requests
+at most 11 pages of 50 per repository and makes at most `max_prs_per_repo`
+detail reads for listed pulls. It may also retry up to three previously
+unresolved pulls per repository. Allow for all these calls in the tick
+timeout and API budget.
+When a page, detail or time limit interrupts a scan, the tick delivers the
+merges it verified and saves their numbers and the completed pages in the
+cursor. The next tick repeats any partial page, skipping known merges.
+The scanner refreshes the first page on the first resume. If it detects
+a shift during the forward scan, it keeps delivering verified merges from
+the remaining pages and refreshes the head again after forward progress.
+It then starts a new pass with the previous watermark. Before advancing
+the watermark, a clean pass rechecks every nonempty page in reverse order,
+including pages read in the current tick. A mismatch restarts the scan.
+All reads share the tick budget. A scan can span any number of ticks.
+The log reports `scan has not advanced for N runs` when consecutive pauses
+leave the page position and number of accounted merges unchanged.
 If the list itself cannot be read, the scan keeps its previous cursor, delivers
 nothing and logs `unresolved merge scan`. Existing deliveries and open PRs still
 run. Deleting a cursor would discard coverage of the gap.

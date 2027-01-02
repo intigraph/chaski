@@ -3696,3 +3696,252 @@ def test_skip_open_warning(merge_drain, monkeypatch, changes):
     pull.update(changes)
     pl.warn_open(cfg, [pull])
     assert not list((delivery.parent / "receipts").glob("*.warning"))
+
+
+def test_github_merge_deadline_resume(tmp_path, monkeypatch):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path), timeout_s=10)
+    pl.observe_merges(cfg, NOW)
+    cursor, = tmp_path.glob("*.cursor")
+    at = (NOW + dt.timedelta(seconds=1)).isoformat()
+    rows = [dict(merged_event()["pull_request"], number=n, merged_at=at, updated_at=at)
+            for n in range(1, 7)]
+    clock = 0
+    details = []
+    delivered = []
+
+    def github(cmd, *, timeout, **kwargs):
+        nonlocal clock
+        assert cmd[:-1] == ["gh", "api", "--hostname", "github.com"]
+        path = cmd[-1]
+        if timeout < 1:
+            assert path.endswith(interrupted)
+            clock += timeout
+            raise pl.subprocess.TimeoutExpired(cmd, timeout)
+        clock += 1
+        if "page=" in path:
+            page = int(path.rsplit("=", 1)[1])
+            result = rows[2 * page - 2:2 * page]
+        else:
+            number = int(path.rsplit("/", 1)[1])
+            details.append(number)
+            result = rows[number - 1]
+        return pl.subprocess.CompletedProcess(cmd, 0, json.dumps(result).encode())
+
+    monkeypatch.setattr(pl, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(pl.subprocess, "run", github)
+    # Finish two pages, interrupt the third mid-detail, then pause during reverse verification.
+    for tick, (seconds, interrupted, count) in enumerate([
+        (6.5, "page=3", 4),
+        (3.5, "/6", 5),
+        (4.5, "page=2", 6),
+        (5, None, 6),
+    ], 1):
+        now = NOW + dt.timedelta(minutes=5 * tick)
+        deadline = clock + seconds
+        fresh, behind = pl.observe_merges(replace(cfg, read_deadline=deadline), now)
+        for path in fresh:
+            delivered.append(json.loads(path.read_bytes())["pull_request"]["number"])
+            path.unlink()
+        state = json.loads(cursor.read_bytes())
+        expected = list(range(1, count + 1))
+        assert delivered == details == expected
+        if interrupted:
+            assert behind and state["through"] == NOW.isoformat()
+            assert state["delivered"] == expected and not state.get("unresolved")
+            assert clock == deadline
+            assert len(state["scan"]["pages"]) == 2
+            assert bool(state["scan"].get("verifying")) == (tick == 3)
+        else:
+            assert not behind and state["through"] == now.isoformat()
+            assert "scan" not in state and "delivered" not in state
+
+
+@pytest.mark.parametrize("deadline, expected_timeout, error", [
+    (None, 2, RuntimeError),
+    (10, 2, RuntimeError),
+    (2.01, 2, RuntimeError),
+    (2, 2, RuntimeError),
+    (1, 1, pl.ReadDeadline),
+    (0, None, pl.ReadDeadline),
+])
+def test_github_merge_timeout(monkeypatch, deadline, expected_timeout, error):
+    cfg = replace(CFG, timeout_s=2, read_deadline=deadline)
+    clock = 0
+
+    def github(cmd, *, timeout, **kwargs):
+        nonlocal clock
+        assert timeout == expected_timeout
+        clock += timeout + 0.02  # Process cleanup can cross the phase deadline.
+        raise pl.subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(pl, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(pl.subprocess, "run", github)
+    with pytest.raises(error) as caught:
+        pl._github_merge_get(cfg, "repos/example/project/pulls")
+    assert type(caught.value) is error  # ReadDeadline subclasses RuntimeError.
+    if error is RuntimeError:
+        assert str(caught.value) == "GitHub merge read timed out"
+
+
+def test_github_merge_command_failure(monkeypatch):
+    cfg = replace(CFG, timeout_s=2, read_deadline=1)
+
+    def github(cmd, *, timeout, **kwargs):
+        assert timeout == 1
+        return pl.subprocess.CompletedProcess(cmd, 1)
+
+    monkeypatch.setattr(pl, "time", SimpleNamespace(monotonic=lambda: 0))
+    monkeypatch.setattr(pl.subprocess, "run", github)
+    with pytest.raises(RuntimeError, match="GitHub merge read failed"):
+        pl._github_merge_get(cfg, "repos/example/project/pulls")
+
+
+@pytest.mark.parametrize("change", ["stable", "insert", "remove", "late_remove", "future", "long",
+                                    "sustained", "one_read", "reopen", "resume_reopen", "split_future", "split_pair"])
+def test_resume_merge_pages(tmp_path, monkeypatch, change):
+    cfg = pl.Config(("example/project",), item_prefixes=("demo",), trusted_logins={"dev"},
+                    merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+    cursor, = tmp_path.glob("*.cursor")
+    pr = merged_event()["pull_request"]
+    at = (NOW + dt.timedelta(seconds=1)).isoformat()
+    count = {"long": 26, "one_read": 8}.get(change, 16)
+    rows = [dict(pr, number=n, merged_at=at, updated_at=at) for n in range(1, count + 1)]
+    if change == "future":
+        later = (NOW + dt.timedelta(minutes=5, seconds=1)).isoformat()
+        rows[0].update(merged_at=later, updated_at=later)
+    if change.startswith("split_"):
+        # Two newer closures hide a merge just beyond the first tick on page two.
+        rows = rows[:4]
+        for i, row in enumerate(rows):
+            later = (NOW + dt.timedelta(minutes=5, seconds=(4 if change == "split_pair" else 3) - i)).isoformat()
+            row.update(updated_at=later, merged_at=None if i < 2 else later)
+    if change.endswith("reopen"):
+        rows = rows[:8]
+        rows[4]["merged_at"] = None
+    delivered = []
+    expected = {row["number"] for row in rows if row["merged_at"]}
+
+    def read(config, path):
+        nonlocal budget
+        if "page=" not in path:
+            return next(row for row in rows if path.endswith(f"/{row['number']}"))
+        if not budget:
+            raise pl.ReadDeadline("page budget exhausted")
+        budget -= 1
+        page = int(path.rsplit("=", 1)[1])
+        if change.endswith("reopen") and page == 4 and len(rows) == 8:
+            rows.pop(4)  # Reopening E moves G onto the page just read.
+        return rows[2 * page - 2:2 * page]
+
+    monkeypatch.setattr(pl, "_merge_get", read)
+    arrivals = {"sustained": 16, "one_read": 40}.get(change, 0)
+    for run in range(120 if change == "one_read" else 60):
+        now = NOW + dt.timedelta(minutes=5 * (run + 1))
+        if 1 <= run <= arrivals:
+            later = (now - dt.timedelta(seconds=1)).isoformat()
+            rows.insert(0, dict(pr, number=count + run, merged_at=later, updated_at=later))
+            expected.add(count + run)
+        if run == 2 and change == "late_remove":
+            rows.pop(2)  # page one still matches, page two has changed
+        if run == 1:
+            if change == "insert":
+                later = (now - dt.timedelta(seconds=1)).isoformat()
+                expected.add(17)
+                rows.insert(0, dict(pr, number=17, merged_at=later, updated_at=later))
+            elif change == "remove":
+                rows.pop(0)  # the first unread merge moves into a page already read
+        budget = 11 if change == "reopen" or (change == "resume_reopen" and run) else 2
+        if change == "one_read":
+            budget = 1
+        if change.startswith("split_") and not run:
+            budget = 4  # pages 1, 2, empty 3, verify 2, then restart five minutes later
+        fresh, behind = pl.observe_merges(cfg, now)
+        if change.startswith("split_") and not run:
+            scan = json.loads(cursor.read_bytes())["scan"]
+            assert scan["verifying"] and len(scan["pages"]) == 1
+            assert scan["earliest_future"] == (now + dt.timedelta(seconds=1)).isoformat()
+        for path in fresh:
+            delivered.append(json.loads(path.read_bytes())["pull_request"]["number"])
+            path.unlink()
+        if change == "one_read" and run <= arrivals:
+            assert behind
+            if run == arrivals:
+                assert set(range(1, count + 1)) <= set(delivered)
+        if change == "sustained" and run <= arrivals:
+            assert behind
+            if run == arrivals:
+                assert sorted(delivered) == sorted(expected)
+        if not behind:
+            break
+        assert json.loads(cursor.read_bytes())["through"] == NOW.isoformat()
+    assert not behind
+    assert json.loads(cursor.read_bytes())["through"] == now.isoformat()
+    assert sorted(delivered) == sorted(expected)
+    if change.startswith("split_"):
+        assert run <= 3
+    if change == "stable":
+        assert run < 10
+
+
+@pytest.mark.parametrize("width,budget,count,cycle,runs", [
+    (2, 1, 8, (1, 1, 2), 40),
+    (50, 1, 200, (33, 33, 34), 40),
+    (2, 1, 8, (2, 2, 2, 1), 160),
+    (2, 2, 16, (4, 4, 4, 3), 240),
+    (2, 3, 24, (6, 6, 6, 5), 280),
+])
+def test_merge_scan_gains_on_periodic_prepends(monkeypatch, width, budget, count, cycle, runs):
+    cfg = replace(CFG, max_prs_per_repo=100)
+    rows = []
+    delivered = set()
+    scan = {}
+    heads = []
+
+    def read(config, repo, page):
+        nonlocal remaining
+        if not remaining:
+            raise pl.ReadDeadline("page budget exhausted")
+        remaining -= 1
+        if page == 1:
+            heads.append(run)
+        return rows[width * (page - 1):width * page]
+
+    monkeypatch.setattr(pl, "_closed_page", read)
+    for run in range(5 * runs):
+        now = NOW + dt.timedelta(seconds=run + 1)
+        if run <= runs:
+            size = cycle[(run - 1) % len(cycle)] if run else count
+            rows[:0] = [dict(number=len(rows) + i + 1, merged_at=now.isoformat(), updated_at=now.isoformat())
+                        for i in range(size)]
+        remaining = budget
+        try:
+            for row in pl._merged_rows(cfg, "example/project", NOW, now, delivered.copy(), scan):
+                assert row["number"] not in delivered
+                delivered.add(row["number"])
+        except (pl.ReadDeadline, pl.ScanPaused):
+            scan = json.loads(json.dumps(scan))
+        else:
+            assert run > runs
+            assert scan["verifying"] and not scan["pages"]
+            break
+        if run == runs:
+            assert set(range(1, count + 1)) <= delivered
+            assert len(heads) >= 3 and heads[-1] > runs // 4
+    else:
+        pytest.fail("scan never verified after arrivals stopped")
+    assert delivered == set(range(1, len(rows) + 1))
+
+
+def test_stalled_merge_scan_counts_runs(tmp_path, monkeypatch, capsys):
+    cfg = replace(CFG, repos=("example/project",), merge_inbox=str(tmp_path))
+    pl.observe_merges(cfg, NOW)
+
+    def expired(*args):
+        raise pl.ReadDeadline("no time")
+
+    monkeypatch.setattr(pl, "_merge_get", expired)
+    for minute in (1, 2):
+        pl.observe_merges(cfg, NOW + dt.timedelta(minutes=minute))
+    assert "scan has not advanced for 2 runs" in capsys.readouterr().err

@@ -79,7 +79,7 @@ def test_delivery_tick(route, monkeypatch):
 
     scans = []
 
-    def scan(cfg, repo, since, until, known):
+    def scan(cfg, repo, since, until, known, scan):
         scans.append(repo)
         yield r.pr
 
