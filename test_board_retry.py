@@ -51,6 +51,8 @@ def reader(request, tmp_path):
 
 
 REFUSED = (6, 5, b"", BUDGET)
+# Ready work fails a run it cannot verify. A stale blocker run reports an empty partial scope.
+UNVERIFIED = {"ready-work": (1, ""), "stale-blocker": (0, '{"records": [], "scope": []}\n')}
 
 
 @pytest.mark.parametrize("refusals", [1, 2])
@@ -110,18 +112,18 @@ def test_no_repeat_without_time_left(monkeypatch, capsys, reader):
 
 def test_a_repeat_cannot_outlast_the_limit(monkeypatch, capsys, reader):
     runner = Runner(monkeypatch, (20, 5, b"", BUDGET), (60, 0, reader[2], b""))
-    assert reader[1]() == 1
+    code = reader[1]()
     out, err = capsys.readouterr()
-    assert out == "" and runner.timeouts == [30, 8] and runner.now == 30
+    assert (code, out) == UNVERIFIED[reader[0]] and runner.timeouts == [30, 8] and runner.now == 30
     assert "board-read: no answer in time on try 2, after reason=proof_budget\n" in err
     assert "private" not in err
 
 
 def test_an_unverified_repeat_is_not_reported_as_a_success(monkeypatch, capsys, reader):
     Runner(monkeypatch, REFUSED, (1, 0, reader[2], b"partial"))
-    assert reader[1]() == 1
+    code = reader[1]()
     out, err = capsys.readouterr()
-    assert out == "" and "succeeded" not in err
+    assert (code, out) == UNVERIFIED[reader[0]] and "succeeded" not in err
 
 
 CFG = pl.Config(repos=("org/repo",), verdict_logins=frozenset(), timeout_s=30)
