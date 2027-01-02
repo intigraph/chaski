@@ -1668,7 +1668,7 @@ def test_unbound_github_tick_rechecks_activity_and_reads_issue_comment(monkeypat
 def merged_event():
     repo = {"full_name": "example/project"}
     return {"action": "closed", "repository": repo, "pull_request": {
-        "state": "closed", "merged": True, "number": 12, "merge_commit_sha": H2,
+        "state": "closed", "merged": True, "number": 12, "merge_commit_sha": H2, "merged_at": NOW.isoformat(),
         "base": {"repo": repo}, "head": {"ref": "fix/demo-aa.2", "sha": H1, "repo": repo},
         "labels": [],
         "user": {"login": "dev"}, "title": "Finish demo-dd", "body": "demo-aa.2 and demo-aa.2"}}
@@ -1676,6 +1676,7 @@ def merged_event():
 
 def merge_row(item, **changes):
     row = dict(id=item, status="open", issue_type="task", revision=1, labels=[], defer_until=None,
+               updated_at="2020-01-01T00:00:00+00:00", title="Sample", design=None,
                description=None, notes=None, acceptance_criteria=None, dependencies=[], dependents=[],
                dependency_count=0, gates=dict(status="exact", gates=[]),
                external_blockers=dict(status="exact", blockers=[]), comments=[], comments_total=0)
@@ -2106,7 +2107,7 @@ def test_merge_dependency_types(monkeypatch, kind, down, up, status):
         row = merge_row("demo-aa", dependencies=deps, dependency_count=len(deps), dependents=dependents)
         monkeypatch.setattr(pl, "tracker", lambda cfg, cmd, *args: merge_reads(row)[cmd])
         why = why if status == "open" else None
-        assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12)) == (
+        assert pl.merge_action(CFG, row["id"], H2, ("example/project", 12), NOW.isoformat()) == (
             ("comments", "add", "demo-aa", f"{H2}. Left open because {why}.") if why
             else ("close", "demo-aa", "--reason", H2))
 
@@ -2307,7 +2308,7 @@ def test_merge_poll_and_drain_same_tick(tmp_path, monkeypatch, forge, sort, proo
 def test_close_telemetry_does_not_affect_delivery(tmp_path, monkeypatch, capsys):
     cfg = replace(CFG, merge_inbox=str(tmp_path))
     calls = []
-    monkeypatch.setattr(pl, "merge_action", lambda cfg, item, evidence, merged: ("close", item, "--reason", evidence))
+    monkeypatch.setattr(pl, "merge_action", lambda cfg, item, evidence, *merged: ("close", item, "--reason", evidence))
     monkeypatch.setattr(pl, "tracker", lambda cfg, *args: calls.append(args[1]))
     monkeypatch.setattr(pl, "_publish_json", lambda *args: (_ for _ in ()).throw(OSError()))
     targets = [("demo-aa", "first", "reason"), ("demo-bb", "second", "reason")]
@@ -2685,6 +2686,13 @@ class Tracker:
         self.failures = dict(failures)
         self.calls, self.writes = [], []
         self.records, self.searches = [], []
+        self.versions = {item: [dict(row)] for item, row in self.rows.items()}
+
+    def edit(self, item, at, **changes):
+        """A write other than a comment. Like sd, it adds one revision and moves updated_at."""
+        row = self.rows[item]
+        row.update(changes, revision=row["revision"] + 1, updated_at=at.isoformat())
+        self.versions[item].append(dict(row))
 
     def __call__(self, cfg, cmd, *args):
         if "--notes-contains" in args:
@@ -2707,6 +2715,8 @@ class Tracker:
             self.writes.append((cmd, item, args[2]))
             row["comments"] = row["comments"] + [dict(text=args[2])]
             row["comments_total"] += 1
+        elif cmd == "history":
+            return dict(id=item, versions=self.versions[item])
         else:
             return merge_reads(row)[cmd]
 
@@ -2718,7 +2728,7 @@ def merge_drain(tmp_path, monkeypatch, request):
                     merge_metrics=str(tmp_path / "merges.prom"))
     delivery = tmp_path / "merge.json"
 
-    def drain(tracker, body="", passes=1, number=12, path=delivery, merged_at=None):
+    def drain(tracker, body="", passes=1, number=12, path=delivery, merged_at=NOW.isoformat()):
         event = merged_event()
         event["pull_request"].update(body=body, number=number, merged_at=merged_at)
         event["pull_request"]["head"]["ref"] = "fix/demo-aa"
@@ -2736,6 +2746,140 @@ def metric(cfg, name):
             if line.startswith(f"chaski_merge_{name}{{")]
     assert f'forge="{cfg.forge}",graph="{cfg.graph}"' in row
     return float(row.split()[-1])
+
+
+def after(minutes):
+    return NOW + dt.timedelta(minutes=minutes)
+
+
+def reopen(tracker):
+    tracker.edit("demo-aa", after(2), status="closed")
+    tracker.edit("demo-aa", after(3), status="open")
+
+
+REOPENED = "it was reopened after the merge"
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda t: None, None),
+    (lambda t: t(CFG, "comments", "add", "demo-aa", "Waiting for merge"), None),
+    (lambda t: t.edit("demo-aa", after(2), status="in_review", assignee="dev", labels=["bug"]), None),
+    (lambda t: (t.edit("demo-aa", after(2), notes="typo"), t.edit("demo-aa", after(3), notes=None)), None),
+    (reopen, REOPENED),
+    (lambda t: (reopen(t), t.edit("demo-aa", after(4), status="in_progress")), REOPENED),
+    (lambda t: t.edit("demo-aa", NOW, title="Also do this"), "its title changed after the merge"),
+    *((lambda t, key=key: t.edit("demo-aa", after(2), **{key: "Also do this"}), f"its {name} changed after the merge")
+      for key, name in (("description", "description"), ("design", "design"), ("notes", "notes"),
+                        ("acceptance_criteria", "acceptance criteria"))),
+])
+@pytest.mark.parametrize("failed", ["show", "list", "search"])
+def test_late_pass_respects_changes_after_the_merge(merge_drain, change, why, failed):
+    """The board could not be read at the merge. A later pass must not undo what happened since."""
+    cfg, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa"), failures={("show", "demo-aa"): pl.TrackerReadError("unread")})
+    if failed != "show":
+        tracker.failures = {(failed, "demo-aa"): pl.TrackerReadError("unread")}
+    (_, _, evidence), = drain(tracker)
+    assert delivery.exists() and not tracker.writes
+    change(tracker)
+    tracker.writes.clear()
+    pl.drain_merges(cfg)
+    assert not delivery.exists() and metric(cfg, "unresolved") == 0
+    assert tracker.writes == [("comments", "demo-aa", f"{evidence}. Left open because {why}.") if why
+                              else ("close", "demo-aa")]
+
+
+def test_reopened_before_the_merge_closes(merge_drain):
+    _, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa"))
+    tracker.edit("demo-aa", after(-9), status="closed")
+    tracker.edit("demo-aa", after(-8), status="open", description="More work")
+    tracker.edit("demo-aa", after(1), assignee="dev")
+    drain(tracker)
+    assert tracker.writes == [("close", "demo-aa")] and not delivery.exists()
+
+
+def test_closed_before_and_reopened_after_the_merge_stays_open(merge_drain):
+    _, _, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa", status="closed"))
+    tracker.edit("demo-aa", after(3), status="open")
+    drain(tracker)
+    (cmd, _, text), = tracker.writes
+    assert cmd == "comments" and text.endswith(f"Left open because {REOPENED}.")
+
+
+def test_item_without_a_version_before_the_merge_stays_open(merge_drain):
+    _, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa", updated_at=after(1).isoformat()))
+    drain(tracker)
+    (cmd, _, text), = tracker.writes
+    assert cmd == "comments"
+    assert text.endswith("Left open because the tracker has no version of it from before the merge.")
+    assert not delivery.exists()
+
+
+def test_history_is_read_only_for_an_item_changed_since_the_merge(merge_drain):
+    _, _, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa"), merge_row("demo-bb"), merge_row("demo-cc", issue_type="epic"))
+    for item in ("demo-bb", "demo-cc"):
+        tracker.edit(item, after(1), assignee="dev")
+    drain(tracker, body="demo-bb demo-cc")
+    assert [call for call in tracker.calls if call[0] == "history"] == [("history", "demo-bb")]
+    assert [write[:2] for write in tracker.writes] == [
+        ("close", "demo-aa"), ("close", "demo-bb"), ("comments", "demo-cc")]
+
+
+@pytest.mark.parametrize("damage", [
+    lambda v: v.pop(), lambda v: v.pop(1), lambda v: v.clear(), lambda v: v[1].pop("status"),
+    lambda v: v[1].update(status="unheard-of"), lambda v: v[0].pop("notes"), lambda v: v[1].update(id="demo-zz"),
+    lambda v: v[1].update(updated_at=None), lambda v: v[1].update(revision="2"), pl.TrackerReadError("refused"),
+    pl.subprocess.TimeoutExpired("sd", 1),
+])
+def test_unproven_history_never_closes(merge_drain, capsys, damage):
+    cfg, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa"), merge_row("demo-bb"))
+    for minute in (1, 2):
+        tracker.edit("demo-aa", after(minute), assignee=f"dev{minute}")
+    intact = [dict(version) for version in tracker.versions["demo-aa"]]
+    if isinstance(damage, Exception):
+        tracker.failures["history", "demo-aa"] = damage
+    else:
+        damage(tracker.versions["demo-aa"])
+    drain(tracker, body="demo-bb")
+    assert tracker.writes == [("close", "demo-bb")]  # Only the item in doubt waits.
+    assert delivery.exists() and metric(cfg, "unresolved") == 1
+    assert "unresolved merge example/project#12 demo-aa: " in capsys.readouterr().err
+    tracker.versions["demo-aa"] = intact
+    pl.drain_merges(cfg)
+    assert tracker.writes[1:] == [("close", "demo-aa")] and not delivery.exists()
+
+
+def test_unknown_merge_time_never_closes(merge_drain):
+    _, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa"))
+    drain(tracker, merged_at=None)
+    assert not tracker.writes and delivery.exists()
+
+
+def test_tracker_history_envelope(monkeypatch):
+    doc = dict(schema="tracker-result/v1", ok=True, graph=CFG.graph, operation="history", tasks=[], exit_code=0,
+               error=None, phase="READ", mutation_outcome="NOT_APPLICABLE", data=dict(id="demo-aa", versions=[]))
+    code = 0
+
+    def run(cmd, **kwargs):
+        assert cmd[-3:] == ["history", "demo-aa", "--result-json"]
+        return pl.subprocess.CompletedProcess(cmd, code, json.dumps(doc).encode(), b"")
+
+    monkeypatch.setattr(pl.subprocess, "run", run)
+    assert pl.tracker(CFG, "history", "demo-aa") == doc["data"]
+    doc["truncated"] = True
+    with pytest.raises(RuntimeError, match="unverified tracker result"):
+        pl.tracker(CFG, "history", "demo-aa")
+    code = 3
+    with pytest.raises(pl.TrackerReadError, match="tracker history failed"):
+        pl.tracker(CFG, "history", "demo-aa")
+    with pytest.raises(pl.TrackerReadError, match="no read time left"):
+        pl.tracker(replace(CFG, read_deadline=0), "history", "demo-aa")
 
 
 @pytest.mark.parametrize("changes", [

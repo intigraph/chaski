@@ -7,6 +7,7 @@ token file. The writer token alone does not authenticate queries. Leave
 credential contents out of arguments and logs.
 
 * Lifecycle uses `quipu_url` and `graph` with its merge inbox.
+  The reader also needs `sd history` for items that changed after their merge.
 * Ready work and stale blockers use `quipu` and `graph`. Use the project
   graph as the base so sd can also select the ephemeral graph.
 * For intake, set `work_items.argv_prefix` to
