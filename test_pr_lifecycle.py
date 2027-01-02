@@ -2826,7 +2826,7 @@ def test_history_is_read_only_for_an_item_changed_since_the_merge(merge_drain):
     drain(tracker, body="demo-bb demo-cc")
     assert [call for call in tracker.calls if call[0] == "history"] == [("history", "demo-bb")]
     assert [write[:2] for write in tracker.writes] == [
-        ("close", "demo-aa"), ("close", "demo-bb"), ("comments", "demo-cc")]
+        ("close", "demo-aa"), ("comments", "demo-cc"), ("close", "demo-bb")]
 
 
 @pytest.mark.parametrize("damage", [
@@ -2852,6 +2852,117 @@ def test_unproven_history_never_closes(merge_drain, capsys, damage):
     tracker.versions["demo-aa"] = intact
     pl.drain_merges(cfg)
     assert tracker.writes[1:] == [("close", "demo-aa")] and not delivery.exists()
+
+
+class SlowHistory(Tracker):
+    """History reads that take `cost` seconds of a made-up clock and stop at the read deadline."""
+
+    def __init__(self, monkeypatch, *slow, plain=(), cost=10**6):
+        super().__init__(*map(merge_row, (*slow, *plain)))
+        self.clock, self.cost = 0, dict.fromkeys(slow, cost)
+        monkeypatch.setattr(pl.time, "monotonic", lambda: self.clock)
+        for item in slow:
+            self.edit(item, after(1), labels=["bug"])
+
+    def __call__(self, cfg, cmd, *args):
+        left = cfg.read_deadline - self.clock
+        if cmd in pl._TRACKER_READS and left <= 0:
+            raise pl.TrackerReadError("no read time left in this pass")
+        if cmd == "history":
+            self.clock += min(left, self.cost[args[0]])
+            if self.cost[args[0]] > left:
+                self.calls.append((cmd, args[0]))
+                raise pl.subprocess.TimeoutExpired("sd", left)
+        return super().__call__(cfg, cmd, *args)
+
+    def histories(self):
+        return [item for cmd, item in self.calls if cmd == "history"]
+
+
+@pytest.mark.parametrize("slow", [["demo-aa"], ["demo-aa", "demo-bb"]])
+def test_slow_histories_leave_untouched_items_their_time(merge_drain, monkeypatch, capsys, slow):
+    cfg, delivery, drain = merge_drain
+    tracker = SlowHistory(monkeypatch, *slow, plain=["demo-cc"])
+    drain(tracker, body=" ".join([*slow, "demo-cc"]))
+    assert tracker.writes == [("close", "demo-cc")]
+    for _ in range(9):
+        pl.drain_merges(cfg)
+    assert tracker.writes == [("close", "demo-cc")] and delivery.exists()
+    assert metric(cfg, "unresolved") == 1
+    assert tracker.histories() == (slow * 10)[:10]  # One per pass, in turn.
+    assert "demo-aa: TimeoutExpired: tracker did not answer in time" in capsys.readouterr().err
+
+
+def test_slow_history_leaves_other_merges_their_time(merge_drain, monkeypatch):
+    """The delivery with the slow item comes first, also in a pass with a new merge."""
+    cfg, delivery, drain = merge_drain
+    tracker = SlowHistory(monkeypatch, "demo-aa", plain=["demo-cc", "demo-dd"])
+    later = delivery.with_name("z.json")
+    drain(tracker, passes=0)
+    event = json.loads(delivery.read_text())
+    event["pull_request"]["number"] = 13
+    for item in ("demo-cc", "demo-dd"):
+        event["pull_request"]["head"]["ref"] = f"fix/{item}"
+        later.write_text(json.dumps(event))
+        digest = pl.hashlib.sha256(delivery.read_bytes()).digest()
+        pl.drain_merges(cfg, fresh={delivery: digest})
+        assert tracker.writes[-1] == ("close", item) and not later.exists()
+    assert delivery.exists() and len(tracker.writes) == 2
+
+
+@pytest.mark.parametrize("readable", ["demo-aa", "demo-bb"])
+def test_slow_history_that_becomes_readable_closes(merge_drain, monkeypatch, readable):
+    """It needs most of a pass, and the other one never answers."""
+    cfg, delivery, drain = merge_drain
+    tracker = SlowHistory(monkeypatch, "demo-aa", "demo-bb")
+    drain(tracker, body="demo-bb", passes=3)
+    assert not tracker.writes
+    tracker.cost[readable] = cfg.merge_budget_s - 1
+    for _ in range(2):
+        pl.drain_merges(cfg)
+    assert tracker.writes == [("close", readable)] and delivery.exists()
+    other, = {"demo-aa", "demo-bb"} - {readable}
+    tracker.cost[other] = 1
+    pl.drain_merges(cfg)
+    assert tracker.writes[1:] == [("close", other)] and not delivery.exists()
+    assert metric(cfg, "unresolved") == 0
+    assert not list((delivery.parent / "receipts").glob("*.history"))
+
+
+def test_partly_slow_history_cannot_keep_the_first_turn(merge_drain, monkeypatch):
+    """A read that ends before the pass does leaves the next one too little, but only every other pass."""
+    cfg, delivery, drain = merge_drain
+    tracker = SlowHistory(monkeypatch, "demo-aa", "demo-bb", cost=20)
+    tracker.versions["demo-aa"].clear()
+    drain(tracker, body="demo-bb", passes=2)
+    assert tracker.histories()[:3] == ["demo-aa", "demo-bb", "demo-bb"]
+    assert tracker.writes == [("close", "demo-bb")] and delivery.exists()
+
+
+def test_reopened_while_its_history_waited_stays_open(merge_drain, monkeypatch):
+    cfg, delivery, drain = merge_drain
+    tracker = SlowHistory(monkeypatch, "demo-aa")
+    drain(tracker)
+    reopen(tracker)
+    tracker.cost["demo-aa"] = 1
+    pl.drain_merges(cfg)
+    (cmd, _, text), = tracker.writes
+    assert cmd == "comments" and text.endswith(f"Left open because {REOPENED}.") and not delivery.exists()
+
+
+def test_same_merge_delivered_twice_reads_a_history_once_per_pass(merge_drain):
+    cfg, delivery, drain = merge_drain
+    tracker = Tracker(merge_row("demo-aa"))
+    tracker.edit("demo-aa", after(1), labels=["bug"])
+    tracker.failures["history", "demo-aa"] = pl.TrackerReadError("refused")
+    drain(tracker, passes=0)
+    twin = delivery.with_name("twin.json")
+    twin.write_bytes(delivery.read_bytes())
+    pl.drain_merges(cfg)
+    assert not tracker.writes and delivery.exists() and twin.exists()
+    pl.drain_merges(cfg)
+    assert tracker.writes == [("close", "demo-aa")] and not delivery.exists() and not twin.exists()
+    assert len([call for call in tracker.calls if call[0] == "history"]) == 2
 
 
 def test_unknown_merge_time_never_closes(merge_drain):

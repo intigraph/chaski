@@ -1186,10 +1186,16 @@ keeps the item open.
 
 A history that is refused, late, incomplete or does not fit the item proves
 nothing. The item then stays unresolved and open, and a later pass reads it
-again. The same holds for a delivery without a readable `merged_at`. `sd history`
-takes longer the more versions an item has. If an item with a long history stays
-unresolved with `tracker did not answer in time`, raise `merge_budget_s` and
-`timeout_s`, or finish the item by hand.
+again. The same holds for a delivery without a readable `merged_at`.
+
+`sd history` takes longer the more versions an item has. So a pass reads histories
+last, after all items of all merges that need none, and only with the time that is
+left. Each pass starts with the item that has waited longest, so a slow history
+cannot keep the turn from another one. The place in the line is the time of a
+`.history` file in the receipts directory. Losing it only costs the item its place.
+A pass whose other reads use up the budget leaves the histories to a later pass.
+If an item with a long history stays unresolved with `tracker did not answer in
+time`, raise `merge_budget_s` and `timeout_s`, or finish the item by hand.
 
 An open `blocks` dependency holds the item that waits, and an open
 `parent-child` dependency holds the parent. `related`, `discovered-from` and

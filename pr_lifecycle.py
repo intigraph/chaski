@@ -2453,14 +2453,8 @@ def _open_reason(cfg: Config, row):
 _ITEM_TEXT = "title", "description", "design", "acceptance_criteria", "notes"
 
 
-def _changed_since(cfg: Config, row, merged_at):
-    """Say how an open item got new work after the merge, or None.
-
-    Every write but a comment moves `updated_at`, also a new label or owner. Only the
-    history tells these from a reopening, which leaves no trace on the item itself."""
-    merged = timestamp(merged_at)
-    if timestamp(row["updated_at"]) < merged:
-        return None
+def _changed_since(cfg: Config, row, merged):
+    """Say how an open item got new work after the merge, or None."""
     item = row["id"]
     history = tracker(cfg, "history", item)
     versions = history["versions"]
@@ -2487,10 +2481,14 @@ def _changed_since(cfg: Config, row, merged_at):
 
 
 _NO_TOUCH = object()
+_NEEDS_HISTORY = object()
 
 
-def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int], merged_at=None):
-    """Return a tracker command, None for closed items, or _NO_TOUCH for protected items."""
+def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int], merged_at=None,
+                 history=True):
+    """Return a tracker command, None for closed items, or _NO_TOUCH for protected items.
+
+    Without `history`, return _NEEDS_HISTORY instead of reading one."""
     row = _single_issue(tracker(cfg, "show", item), item)
     if not _active(row):
         return None
@@ -2515,7 +2513,13 @@ def merge_action(cfg: Config, item: str, evidence: str, merged: tuple[str, int],
     proof = [row[key] for key in ("description", "notes", "acceptance_criteria")]
     if POST_MERGE.search("\n".join(v for v in proof if v is not None)):
         return ("comments", "add", item, f"{evidence}. Awaiting post-merge acceptance.")
-    why = _changed_since(cfg, row, merged_at)
+    # Every write but a comment moves `updated_at`, also a new label or owner. Only the
+    # history tells these from a reopening, which leaves no trace on the item itself.
+    merge_time = timestamp(merged_at)
+    touched = timestamp(row["updated_at"]) >= merge_time
+    if touched and not history:
+        return _NEEDS_HISTORY
+    why = _changed_since(cfg, row, merge_time) if touched else None
     if why:
         return ("comments", "add", item, f"{evidence}. Left open because {why}.")
     return ("close", item, "--reason", evidence)
@@ -2590,7 +2594,13 @@ def _failure(exc):
     return " ".join(f"{type(exc).__name__}: {text}".split())[:200]
 
 
-def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, merged_at, observed):
+def _queue_history(path: Path):
+    """Put an item at the end of the line for a history read. The file time is its place."""
+    path.touch(mode=0o600)
+    os.utime(path, ns=(time.time_ns(),) * 2)
+
+
+def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, merged_at, observed, history):
     item, key, evidence = target
     done = receipts / key
     if _matching_receipt(done, item, evidence):
@@ -2602,8 +2612,14 @@ def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, me
             raise RuntimeError("an earlier write is uncertain and not visible on the item, review it")
         pending.replace(done)
         return
+    waits = done.with_suffix(".history")
+    if not history and waits.exists():
+        return _NEEDS_HISTORY
     # Reads reserve nothing, so any failure up to here is simply retried.
-    action = merge_action(cfg, item, evidence, merged, merged_at)
+    action = merge_action(cfg, item, evidence, merged, merged_at, history)
+    if action is _NEEDS_HISTORY:
+        _queue_history(waits)
+        return _NEEDS_HISTORY
     if action is _NO_TOUCH:
         # No tracker write can be in flight, so record completion directly.
         _reserve_receipt(done, item, evidence)
@@ -2628,16 +2644,20 @@ def _apply_target(cfg: Config, receipts: Path, event: str, target, *, merged, me
 
 
 def apply_merge(cfg: Config, receipts: Path, event: str, targets, *, merged: tuple[str, int], merged_at=None,
-                observed=None):
-    """Handle each item for itself. Return completion and the number of newly protected targets."""
+                observed=None, later=None):
+    """Handle each item for itself. Return completion and the number of newly protected targets.
+
+    With a list `later`, add each target that needs its history read to it instead."""
     complete = True
     protected = 0
     for target in targets:
         name = f"{merged[0]}#{merged[1]} {target[0]}"
         try:
             result = _apply_target(cfg, receipts, event, target, merged=merged, merged_at=merged_at,
-                                   observed=observed)
-            if result is _NO_TOUCH:
+                                   observed=observed, history=later is None)
+            if result is _NEEDS_HISTORY:
+                later.append(target)
+            elif result is _NO_TOUCH:
                 protected += 1
                 print(f"pr-lifecycle: left protected merge target untouched: {name}", file=sys.stderr)
         except TrackerNotFound as exc:
@@ -2646,6 +2666,28 @@ def apply_merge(cfg: Config, receipts: Path, event: str, targets, *, merged: tup
             complete = False
             print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
     return complete, protected
+
+
+def _read_histories(cfg: Config, receipts: Path, histories):
+    """Apply the targets that need a history read, and return the keys of the unresolved ones.
+
+    Each pass starts with the one that waits longest and moves it to the end of the line, so
+    each gets a pass in which no other history has used up the time. Also return the protected count."""
+    def place(key):
+        return (receipts / key).with_suffix(".history")
+
+    unresolved, protected = set(), 0
+    for turn, key in enumerate(sorted(histories, key=lambda key: (place(key).stat().st_mtime_ns, key))):
+        if not turn and time.monotonic() < cfg.read_deadline:
+            _queue_history(place(key))
+        target, apply = histories[key]
+        complete, skipped = apply([target])
+        protected += skipped
+        if complete:
+            place(key).unlink(missing_ok=True)
+        else:
+            unresolved.add(key)
+    return unresolved, protected
 
 
 def _drain_order(deliveries, fresh, last):
@@ -2812,6 +2854,7 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
     if cfg.read_deadline is None:
         cfg = replace(cfg, read_deadline=time.monotonic() + cfg.merge_budget_s)
     waiting, postponed, protected = dict(behind or {}), 0, 0
+    histories, delayed = {}, []
     for path in _drain_order(deliveries, fresh, last):
         name, merged_at, first_seen = path.name, None, None
         try:
@@ -2847,10 +2890,18 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
                         if event.get("record_search") != searched:
                             _keep_search(path, event)
                     is_new = fresh.get(path) == hashlib.sha256(payload).digest()
-                    complete, skipped = apply_merge(
-                        cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
-                        targets, merged=(repo, number), merged_at=merged_at, observed=merged_at if is_new else None)
+                    apply = functools.partial(
+                        apply_merge, cfg, receipts, event_id(repo, number, pr["head"]["sha"], f"{cfg.forge}:merged"),
+                        merged=(repo, number), merged_at=merged_at, observed=merged_at if is_new else None)
+                    later = []
+                    complete, skipped = apply(targets, later=later)
                     protected += skipped
+                    if later:
+                        # A history can take all the time there is, so the other items of all merges go first.
+                        for target in later:
+                            histories.setdefault(target[1], (target, apply))
+                        delayed.append((path, name, merged_at, first_seen, complete, {key for _, key, _ in later}))
+                        continue
                 if not complete:
                     wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
                     continue
@@ -2858,6 +2909,13 @@ def drain_merges(cfg: Config, *, fresh=None, behind=None):
         except _MERGE_ERRORS as exc:
             wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
             print(f"pr-lifecycle: unresolved merge {name}: {_failure(exc)}", file=sys.stderr)
+    unresolved, skipped = _read_histories(cfg, receipts, histories)
+    protected += skipped
+    for path, name, merged_at, first_seen, complete, keys in delayed:
+        if complete and not keys & unresolved:
+            path.unlink(missing_ok=True)
+        else:
+            wait(name, _merged_time(path, merged_at), _merged_time(path, first_seen))
     now = time.time()
     oldest = max(0, now - min((merged for merged, _ in waiting.values()), default=now))
     if waiting:
