@@ -24,12 +24,14 @@ The rules, all declared in one YAML file (github-routing.example.yaml):
   install / announce
            A release was published (per-repo job list).
   release-assets
-           OFF unless listed in a repo's enabled_kinds. ONE judgment request
-           per published release: READY on the first completion of the
-           repo's `release_assets.trigger_check_run` on the release tag's
+           OFF unless listed in a repo's enabled_kinds. ONE request per
+           published release: READY when the repo's
+           `release_assets.trigger_check_run` SUCCEEDS on the release tag's
            commit (tag push fact refs/tags/<tag> -> after sha), else at
-           published + `backstop_minutes`, the only time arm. The check run
-           and the backstop share one item key, so they never both file.
+           published + `backstop_minutes`, the only time arm. A failed,
+           cancelled or unfinished check says nothing about the assets. The
+           check run and the backstop share one item key, so at most one job
+           is filed; a newer success can only correct an open judgment.
 
 Idempotency: the item key names (kind, repo, subject, revision) and the event
 id is a hash of the key, so one request exists per (repo, PR, head sha, kind)
@@ -415,6 +417,15 @@ def parse_item(item: str) -> tuple[str, str, str, str]:
 def request_id(item: str) -> str:
     """Deterministic from the key alone: replays and restarts reproduce it."""
     return hashlib.sha256(f"{SCHEMA}\n{item}".encode()).hexdigest()
+
+
+def event_id(item: str, facts: dict) -> str:
+    """The delivery id. It is the request id, except for a successful release
+    check: each success is its own event about the SAME request, because one
+    that lands after the backstop must still reach the receiver."""
+    if parse_item(item)[0] == "release-assets" and facts.get("trigger") == "check-run":
+        return hashlib.sha256(f"{SCHEMA}\n{item}\ncheck-run\n{facts.get('as_of')}".encode()).hexdigest()
+    return request_id(item)
 
 
 # --------------------------------------------------------------------------- facts
@@ -1153,10 +1164,11 @@ def release_asset_requests(repo_cfg: RepoConfig, rows: list[dict], now: float):
 
     The item key is (release-assets, repo, release/<tag>, release node), with
     no trigger in it, so the trigger check run, the backstop and any replay
-    are ONE request and at most one judgment is dispatched per release. The
-    first observed trigger wins and is recorded in the facts. Later judgments
-    (a re-run after a late upload) belong to the fix job, not to a second
-    request.
+    are ONE request and at most one job per release. Only a success that
+    completed after publication is a trigger: a failed, cancelled or
+    unfinished check is no evidence that an asset is missing. The latest
+    success wins, whatever order the facts arrive in, so a success after a
+    late upload still reaches the receiver.
     """
     releases: dict[str, dict] = {}
     for r in rows:
@@ -1177,12 +1189,13 @@ def release_asset_requests(repo_cfg: RepoConfig, rows: list[dict], now: float):
                 and r["sha"] and SHA.match(r["sha"])}
         runs = [r for r in rows if r["etype"] == "GitHubCheckRun" and (r["kind"] or "").startswith("check_run.")
                 and r["name"] == repo_cfg.asset_trigger and r["status"] == TERMINAL_RUN
-                and r["conclusion"] and r["sha"] in shas and r["ts"] is not None]
+                and r["conclusion"] == "success" and r["sha"] in shas
+                and r["ts"] is not None and r["ts"] >= rel["ts"]]
         deadline = rel["ts"] + repo_cfg.asset_backstop_s
         facts = {"repo": repo_cfg.name, "tag": tag, "release": local(e), "url": rel["url"],
                  "published_at": rel["at"], "check_run": repo_cfg.asset_trigger, "backstop_at": iso(deadline)}
         if runs:
-            run = min(runs, key=lambda r: (r["ts"], r["a"] or ""))
+            run = max(runs, key=lambda r: (r["ts"], r["a"] or ""))
             yield (f"release/{tag}", local(e), READY, None,
                    {**facts, "trigger": "check-run", "as_of": run["at"], "head_sha": run["sha"],
                     "conclusion": run["conclusion"]})
@@ -1269,7 +1282,7 @@ def record_for(cfg: Config, d: Decision) -> dict:
     rec = {"item": d.item, "verdict": d.verdict, "work_kind": kind, "assignee": assignee,
            "evidence": json.dumps(request, sort_keys=True, separators=(",", ":"))}
     if d.verdict == READY:
-        rec["event_id"] = rid
+        rec["event_id"] = event_id(d.item, d.facts)
     return rec
 
 
