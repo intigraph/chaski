@@ -11,12 +11,14 @@ import hashlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import subprocess
 import time
 import urllib.parse
+from datetime import datetime
 
-from adapter_stderr import RequestCapRefused, adapter_failure
+from adapter_stderr import RequestCapRefused, adapter_failure, redact
 from adapter_process import run as run_process
 from change_stream import StagedRecords
 from emitter import DELIVER_PER_TICK, ProtocolError, Runner, deliver_pending, observe, queue_recoveries
@@ -31,6 +33,8 @@ except ModuleNotFoundError as exc:
     activity_copy = None
 
 LOG = logging.getLogger("chaski.changes")
+_DEADLINE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                       r"(?:[.][0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-5][0-9])")
 TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 BATCH = 2
 # A failed adapter tick (e.g. a Quipu read that timed out) retries after an
@@ -38,6 +42,16 @@ BATCH = 2
 # consecutive failure, capped. The change inbox keeps the work meanwhile.
 UNKNOWN_BACKOFF_BASE_S = 60
 UNKNOWN_BACKOFF_MAX_S = 3600
+
+
+def _valid_deadline(value):
+    if not _DEADLINE.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 def unknown_backoff(failures: int, drain_interval_s: float = 0) -> float:
@@ -218,13 +232,16 @@ class ChangeRunner(Runner):
     _min_cost: dict = {}      # rebound, never mutated, so the class default stays empty
     _measured_cost: dict = {}  # rebound, never mutated, so the class default stays empty
     not_admitted: dict = {}   # rebound, never mutated, so the class default stays empty
+    deadline_conflicts = 0
+    deadline_write_failures = 0
     _started_at = 0.0
     # after this many consecutive live evaluations while reconcile
     # work is due, one reconcile batch runs (a bounded share, not strict priority).
     RECONCILE_EVERY = 4
 
     def __init__(self, emitter, conn, sink, budget=None, adapter_budget=None,
-                 request_budget=None, call_requests=40, max_batch=50, *, stage=False):
+                 request_budget=None, call_requests=40, max_batch=50, *, stage=False, deadline_stream=None):
+        self.deadline_stream = deadline_stream
         self.emitter = emitter
         self.adapter_budget = adapter_budget
         # with a global request budget every adapter call pre-reserves
@@ -615,6 +632,7 @@ class ChangeRunner(Runner):
         self.queued_total += len(queued)
         self.runs["ok"] += 1
         self.last_success = now
+        self._report_deadline_conflicts(records)
         if self.request_budget is not None:
             # Count committed batches only. Priority refusals must not spend a live turn.
             self._live_streak = self._live_streak + 1 if cls == LIVE and reconcile_due else 0
@@ -628,6 +646,37 @@ class ChangeRunner(Runner):
                     self._reconcile_retry_limit = None
             self._adapt_batch(len(items))
         return True
+
+    def _report_deadline_conflicts(self, records):
+        """Count committed observations only. Other deadline errors share the quarantine tag."""
+        for record in records:
+            if record["verdict"] != "UNKNOWN" or record.get("quarantine") != "deadline-unknown":
+                continue
+            item = record[self.emitter.key]
+            evidence = record.get("evidence")
+            prefix = f"{item}: deadline UNKNOWN: conflicting traceability deadlines; no grace fallback: "
+            if not isinstance(evidence, str) or not evidence.startswith(prefix):
+                continue
+            self.deadline_conflicts += 1
+            if self.deadline_stream is None:
+                continue
+            # Only two bounded timestamps and a safe key may reach the diagnostic log.
+            dates = evidence[len(prefix):len(prefix) + 96].split(", ", 2)[:2]
+            if len(dates) != 2 or not all(_valid_deadline(value) for value in dates):
+                dates = ["unavailable"]
+            key = redact(item) if re.fullmatch(r"[a-zA-Z0-9_./:#~-]{1,256}", item) else "suppressed"
+            self._write_deadline_conflict(key, ",".join(dates))
+
+    def _write_deadline_conflict(self, key, dates):
+        # Keep evidence out of LogRecords. StreamHandler.handleError can dump
+        # both the record arguments and the stream exception to stderr.
+        line = f"incremental emitter {self.emitter.label} deadline conflict item={key} deadlines={dates}\n"
+        try:
+            self.deadline_stream.write(line)
+            self.deadline_stream.flush()
+        except Exception:
+            # Even the exception message may contain the rejected line.
+            self.deadline_write_failures += 1
 
     def _adapt_batch(self, count):
         """Size the next batch so its expected cost fits ~80% of the hard cap."""
@@ -728,7 +777,9 @@ class ChangeRunner(Runner):
         pending = row[0] if row else 0
         count, due = self.conn.execute("SELECT COUNT(*), MIN(due) FROM adapter_deadlines WHERE emitter=?",
                                       (self.emitter.label,)).fetchone()
-        snap.update(change_pending=pending, deadlines=count, next_due=due or 0,
+        snap.update(deadline_conflicts=self.deadline_conflicts,
+                    deadline_write_failures=self.deadline_write_failures,
+                    change_pending=pending, deadlines=count, next_due=due or 0,
                     not_admitted=dict(self.not_admitted), started_at=self._started_at,
                     min_call_cost=dict(self._measured_cost), stranded=self.stranded)
         return snap
@@ -737,7 +788,9 @@ class ChangeRunner(Runner):
         lines = super().metrics(esc)
         with self._snap_lock:
             s = dict(self._snapshot)
-        for name, value in (("changes_pending", s["change_pending"]), ("deadlines", s["deadlines"]),
+        for name, value in (("deadline_conflicts_total", s["deadline_conflicts"]),
+                            ("deadline_write_failures_total", s["deadline_write_failures"]),
+                            ("changes_pending", s["change_pending"]), ("deadlines", s["deadlines"]),
                             ("next_due_timestamp_seconds", s["next_due"])):
             lines.append(f'chaski_emitter_{name}{{emitter="{esc(self.emitter.label)}"}} {value}')
         if self.request_budget is not None:
