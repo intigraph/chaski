@@ -1167,6 +1167,36 @@ proof. Each of these gets one comment per merge that says why, for example
 records the PR, head and merge commit. An item that is already closed gets
 no write.
 
+A pass can come long after the merge, for example when the tracker could not be
+read. An item that got new work in the meantime gets the comment and stays open:
+
+| Since the merge | Result |
+| --- | --- |
+| it was reopened | `Left open because it was reopened after the merge` |
+| its title, description, design, acceptance criteria or notes differ | `Left open because its description changed after the merge` |
+| the tracker has no older version of it | `Left open because the tracker has no version of it from before the merge` |
+| comments, labels, owner, rank, or a status change without a closure | closes as usual |
+
+Comments do not change `updated_at`. An item whose `updated_at` is before the
+merge closes without another read. For any other item the tick reads
+`sd history ITEM` and compares the last version before the merge with the
+current one. A change in the same second as the merge counts as after it. The
+history does not tell who made a change, so an edit of the text by a job also
+keeps the item open.
+
+A history that is refused, late, incomplete or does not fit the item proves
+nothing. The item then stays unresolved and open, and a later pass reads it
+again. The same holds for a delivery without a readable `merged_at`.
+
+`sd history` takes longer the more versions an item has. So a pass reads histories
+last, after all items of all merges that need none, and only with the time that is
+left. Each pass starts with the item that has waited longest, so a slow history
+cannot keep the turn from another one. The place in the line is the time of a
+`.history` file in the receipts directory. Losing it only costs the item its place.
+A pass whose other reads use up the budget leaves the histories to a later pass.
+If an item with a long history stays unresolved with `tracker did not answer in
+time`, raise `merge_budget_s` and `timeout_s`, or finish the item by hand.
+
 An open `blocks` dependency holds the item that waits, and an open
 `parent-child` dependency holds the parent. `related`, `discovered-from` and
 `in-haul`, the membership of a haul, hold nothing. An item with any other
