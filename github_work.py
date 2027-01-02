@@ -212,6 +212,11 @@ def _corrects(req: dict, row: dict) -> bool:
     return row["judged_at"] is None or gr.epoch(req["facts"]["as_of"]) > row["judged_at"]
 
 
+# Columns that an older ledger lacks. All are nullable and have no default, so
+# an older receiver can still read and write an upgraded ledger.
+ADDED_COLUMNS = {"claimed_until": "REAL", "recipient": "TEXT", "judged_at": "REAL"}
+
+
 class Ledger:
     def __init__(self, path: Path):
         path = Path(path).expanduser()
@@ -222,12 +227,22 @@ class Ledger:
             os.chmod(path, 0o600)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(LEDGER_SCHEMA)
-        if "claimed_until" not in {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}:
-            self.conn.execute("ALTER TABLE requests ADD COLUMN claimed_until REAL")
-        if "recipient" not in {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}:
-            self.conn.execute("ALTER TABLE requests ADD COLUMN recipient TEXT")
-        if "judged_at" not in {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}:
-            self.conn.execute("ALTER TABLE requests ADD COLUMN judged_at REAL")
+        if self._missing_columns():
+            # Re-read under the write lock: two deliveries may open an older
+            # ledger at once, and only one of them can add a column.
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                for column in self._missing_columns():
+                    self.conn.execute(f"ALTER TABLE requests ADD COLUMN {column} {ADDED_COLUMNS[column]}")
+                self.conn.execute("COMMIT")
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.execute("ROLLBACK")
+                raise
+
+    def _missing_columns(self) -> list[str]:
+        present = {r[1] for r in self.conn.execute("PRAGMA table_info(requests)")}
+        return [column for column in ADDED_COLUMNS if column not in present]
 
     def close(self):
         self.conn.close()

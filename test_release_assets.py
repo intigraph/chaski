@@ -1,8 +1,8 @@
-"""release-assets route (aegis-7zkl): one judgment per release, page only on incomplete.
+"""release-assets route: one judgment per release, page only on incomplete.
 
 Facts are camayoc's recorded release v0.1.3 plus derived variants: the tag
 push (refs/tags/v0.1.3) and the trigger check run on the tag's commit.
-Required by the 7zkl ruling: at most one fix job per release id; only a
+Required: at most one fix job per release id; only a
 SUCCESSFUL check run or the published+backstop arm judges; a replay never
 files; a newer success corrects an open judgment; the kind is off by default.
 """
@@ -87,7 +87,7 @@ def test_enabling_requires_a_trigger_name_and_the_receiver_checker():
 
 def test_a_backstop_at_or_past_the_release_window_is_refused():
     # Otherwise a release with no trigger ages out of the window before its
-    # backstop arms, and is never judged (ian, chaski #81 review).
+    # backstop arms, and is never judged.
     for minutes, hours in ((24 * 60, 24), (300, 4)):
         with pytest.raises(gr.ConfigError, match="shorter than release.window_hours"):
             gr.parse_config(doc(release_assets={"trigger_check_run": TRIGGER, "backstop_minutes": minutes},
@@ -494,14 +494,71 @@ def test_a_request_naming_a_failed_check_is_refused(env):
         gw.deliver(dict(ev, evidence=json.dumps(req)), cfg, ledger, items, spawner, 1.0, checker=FakeChecker(3))
 
 
-def test_a_ledger_from_before_the_judgment_time_is_upgraded(tmp_path):
-    path = tmp_path / "old.db"
+def older_ledger(path):
+    """The requests table as the receiver before the judgment time left it."""
     conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(gw.LEDGER_SCHEMA.replace(", judged_at REAL", ""))
+    conn.execute("ALTER TABLE requests ADD COLUMN recipient TEXT")
+    return conn
+
+
+OLDER_WRITE = ("INSERT INTO requests (request_id,item,kind,repo,subject,revision,state,work_item,attempts,created,"
+               "updated,detail) VALUES (?,?,'release-assets',?,?,?,'dispatched','job-1',0,1,1,NULL)")
+
+
+def older_row(item=ITEM):
+    _, repo, subject, revision = gr.parse_item(item)
+    return gr.request_id(item), item, repo, subject, revision
+
+
+def test_a_late_success_corrects_a_job_from_an_older_ledger(env, tmp_path):
+    cfg, _, items, spawner, tmp = env
+    conn = older_ledger(tmp_path / "old.db")
+    conn.execute(OLDER_WRITE, older_row())
+    conn.commit()
     conn.close()
+    ledger = gw.Ledger(tmp_path / "old.db")
+    try:
+        assert ledger.get(gr.request_id(ITEM))["judged_at"] is None and state(ledger) == "dispatched"
+        checker = FakeChecker(0)
+        assert "duplicate" in gw.deliver(fallback(cfg), cfg, ledger, items, spawner, 1.0, checker=checker)[1]
+        late = success(cfg, 200)
+        assert "job-1" in gw.deliver(late, cfg, ledger, items, spawner, 2.0, checker=checker)[1]
+        assert "duplicate" in gw.deliver(late, cfg, ledger, items, spawner, 3.0, checker=checker)[1]
+        assert len(checker.calls) == 1 and state(ledger) == "complete" and jobs(tmp) == (0, 0)
+    finally:
+        ledger.close()
+
+
+def test_an_older_receiver_can_use_an_upgraded_ledger(tmp_path):
+    older_ledger(tmp_path / "old.db").close()
+    gw.Ledger(tmp_path / "old.db").close()
+    conn = sqlite3.connect(tmp_path / "old.db")
+    try:
+        assert {r[1]: (r[3], r[4]) for r in conn.execute("PRAGMA table_info(requests)")}["judged_at"] == (0, None)
+        conn.execute(OLDER_WRITE, older_row())  # it does not know the column
+        assert conn.execute("SELECT state,work_item FROM requests").fetchall() == [("dispatched", "job-1")]
+    finally:
+        conn.close()
+
+
+def test_two_deliveries_can_upgrade_an_older_ledger_at_once(tmp_path, monkeypatch):
+    path, native, raced = tmp_path / "old.db", sqlite3.connect, []
+    older_ledger(path).close()
+
+    class Slow(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql.startswith(("BEGIN", "ALTER")) and not self.in_transaction and not raced:
+                raced.append(True)  # this one saw the column missing, but the other delivery writes first
+                gw.Ledger(path).close()
+            return super().execute(sql, *args)
+
+    monkeypatch.setattr(gw.sqlite3, "connect", lambda *a, **k: native(*a, **{**k, "factory": Slow}))
     ledger = gw.Ledger(path)
     try:
-        assert "judged_at" in {r[1] for r in ledger.conn.execute("PRAGMA table_info(requests)")}
+        columns = [r[1] for r in ledger.conn.execute("PRAGMA table_info(requests)")]
+        assert raced and columns.count("judged_at") == 1
     finally:
         ledger.close()
 
