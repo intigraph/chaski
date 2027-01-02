@@ -6,7 +6,7 @@ version: 1
 graph: https://camayoc.local/operational/github
 
 # Work requests are assigned to, and outside contributions routed to, this agent.
-administrator: hammond
+administrator: example-admin
 
 # GitHub logins whose PRs the merge lane may merge. Any other author is an
 # outside contribution: never merged by the lane, routed to the administrator.
@@ -47,6 +47,6 @@ work_items:
   priority: 1
 
 # How jobs start: the real `st agent spawn --ephemeral` call (the stub
-# spawner was removed, aegis-dja).
+# spawner was removed).
 spawner:
   kind: st

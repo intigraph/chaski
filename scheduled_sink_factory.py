@@ -56,7 +56,7 @@ def validate(config):
     if type(ledger) is not str or not Path(ledger).is_absolute():
         raise ValueError('absolute persistent ledger path required')
     ttl = config.get('delivery_ttl_s')
-    # aegis-se8: a firing queued longer ago than this is never selected again,
+    # a firing queued longer ago than this is never selected again,
     # so stale retries cannot hold the receiver. It stays retained and pending.
     if ttl is not None and (type(ttl) is not int or not MIN_TTL_S <= ttl <= MAX_TTL_S):
         raise ValueError(f'delivery_ttl_s must be an integer {MIN_TTL_S}..{MAX_TTL_S}')

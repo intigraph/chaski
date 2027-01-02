@@ -20,7 +20,8 @@ Publication checks the tag against both source versions, runs the locked
 suite and lint, builds the wheel and source archive, checks their metadata,
 and exercises the installed wheel outside the checkout. The GitHub release
 contains the two distributions and `checksums.txt`. Publication refuses missing
-or empty changelog sections. A draft is published only after these checks pass.
+or empty changelog sections, and distributions whose files carry internal host
+names, home paths or private tracker references. A draft is published only after these checks pass.
 
 To rehearse locally without publishing:
 
@@ -48,9 +49,12 @@ is disabled until the account owner registers the project and its trusted
 publishers, then explicitly sets the repository variable
 `PYPI_PUBLISH_ENABLED=true`.
 
-The publisher settings are owner `scbrown`, repository `chaski`, project
+The publisher settings are owner `intigraph`, repository `chaski`, project
 `chaski-reactor`, and environment `pypi`. Register `release-pr.yml` for the
-normal version-PR lane and `release.yml` for direct stable tags. Each top-level
+normal version-PR lane and `release.yml` for direct stable tags. A publisher
+that names only `release.yml` does not cover the normal lane: its `pypi` job
+runs in `release-pr.yml`, and PyPI refuses a workflow name it does not know.
+Each top-level
 workflow has its own isolated publisher job, with no source checkout or build
 tool installation. The reusable build job is not the trusted publisher:
 [PyPI does not support registering reusable workflows](https://docs.pypi.org/trusted-publishers/troubleshooting/#reusable-workflows-on-github).

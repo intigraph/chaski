@@ -11,7 +11,7 @@ import yaml
 from adapter_stderr import stderr_diagnostic
 from chaski_version import add_version_argument
 from pr_lifecycle import REPO_RE, complete_tracker_page, successful_read_span
-from ready_work import EXCLUDED, ITEM_RE, Config, load_config
+from ready_work import EXCLUDED, ITEM_RE, BoardReadError, Config, load_config, read_board, report_repeats
 
 SKIP = EXCLUDED | {"external", "needs-stiwi", "desk", "desk-card", "decision-needed", "gate", "human"}
 LIMIT = 512
@@ -34,7 +34,8 @@ def _unverified(doc, graph: str, operation: str) -> list[str]:
 
 def read(cfg: Config, *args: str):
     cmd = [*cfg.sd, "--quipu", cfg.quipu, "--graph", cfg.graph, *args, "--result-json"]
-    result = subprocess.run(cmd, capture_output=True, timeout=cfg.timeout_s, check=True)
+    # Some sd versions omit the refusal reason with --result-json. The read then fails at once as "other".
+    result, tries = read_board(cfg, cmd)
     # A read of a second or more prints one timing line. It says nothing about completeness.
     if result.stderr.strip() and not successful_read_span(result.stderr, args[0]):
         raise ValueError(f"unverified {args[0]} read: diagnostics: "
@@ -43,6 +44,7 @@ def read(cfg: Config, *args: str):
     wrong = _unverified(doc, cfg.graph, args[0])
     if wrong:
         raise ValueError(f"unverified {args[0]} read: envelope: {', '.join(wrong)}")
+    report_repeats(args[0], tries)
     return doc["data"]
 
 
@@ -136,8 +138,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         out = records(*snapshot(load_config(args.config)), dt.datetime.now(dt.UTC))
-    except subprocess.CalledProcessError:
-        print("stale-blocker: tracker read failed, check graph and reader credentials", file=sys.stderr)
+    except BoardReadError as exc:
+        print(f"stale-blocker: tracker read failed: {exc}", file=sys.stderr)
         return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError,
             subprocess.SubprocessError, yaml.YAMLError) as exc:

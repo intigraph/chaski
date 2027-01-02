@@ -1,6 +1,6 @@
 """Catch-up after downtime without replaying history, under one request budget.
 
-aegis-ssvr C1 (design note v2 on the item). After a long stop the shared change
+After a long stop the shared change
 cursor fell ~17.6k transactions behind and the inbox held 1.9M rows that
 coalesce to ~17k candidate evaluations. Replaying them one change at a time
 drove quipu to 5.7 req/s. Instead:
@@ -51,7 +51,7 @@ STARVATION_S = 600.0       # the reconcile class gets at least one grant per thi
 # strict priority. Same bucket, same rate: only the order changes.
 FLOOR_SHARE = 2 / 3
 JUMP_RETRY_S = 300.0       # a rolled-back cursor jump waits this long before retrying
-# aegis-exe6.1: a reservation the bucket never reaches is never admitted. The
+# a reservation the bucket never reaches is never admitted. The
 # attainable level is the highest token count observed over the last one to two
 # windows of this length (at least the time an empty bucket needs to refill to
 # the burst); before a full window has passed it is assumed to be the burst.
@@ -102,7 +102,7 @@ class RequestBudget:
         self.tokens = 0.0 if row is None else min(float(row[0]), burst)
         self.updated = None
         # A waiting class blocks lower classes while it keeps re-asking; it re-asks
-        # at least every refill time, so the TTL must exceed that (aegis-ssvr C1).
+        # at least every refill time, so the TTL must exceed that.
         self.draining = False
         self.turn_cap = burst
         self.demand_ttl = max(DEMAND_TTL_S, 1.5 * burst / self.rate)
@@ -136,7 +136,7 @@ class RequestBudget:
             self._observe(now)
 
     def _observe(self, now: float) -> None:
-        """Track the bucket's high-water mark in rolling windows (aegis-exe6.1)."""
+        """Track the bucket's high-water mark in rolling windows."""
         if self._peak_start is None:
             self._peak_start = now
         elif now - self._peak_start >= self.peak_window:
@@ -416,7 +416,7 @@ class Reconciler:
         self._drain_samples = collections.deque()
         self._daily_wait = None
         self.dirty = set()  # daily pages must wake runners parked until tomorrow
-        # Discovery progress (aegis-p1u4): the change cursor is static while a run
+        # Discovery progress: the change cursor is static while a run
         # discovers, so without these "slow" and "stuck" look identical from outside.
         self.discover_pages = {}         # emitter -> successful pages since start
         self.discover_items = {}         # emitter -> items those pages returned
@@ -464,25 +464,16 @@ class Reconciler:
             labels).fetchone()[0]
 
     # --- entry ------------------------------------------------------------------
-    def sample_head(self, now: float, every_s: float = 60.0) -> bool:
-        """While paused, read the head at most once per `every_s`, as one FEED
-        request from the shared budget, so the reported lag stays measurable
-        (a paused feed accepts no pages, so nothing else observes the head)."""
-        note = getattr(self.feed, "note_head", None)
-        if note is None or not self.paused:
+    def sample_head(self, now: float) -> bool | None:
+        """While paused, keep the reported lag measurable: a paused feed accepts
+        no pages, so nothing else observes the head. ChangeFeed.sample_head owns
+        the rate limit and the outcome; this adds only the pause and the counter."""
+        if not self.paused:
             return False
-        last = getattr(self.feed, "head_observed_at", None)
-        if last is not None and now - last < every_s:
-            return False
-        if not self.budget.try_reserve(FEED, 1, now):
-            return False
-        try:
-            note(self.head(), now)
-        except Exception as exc:  # noqa: BLE001
+        sampled = self.feed.sample_head(now, head=self._head, budget=self.budget)
+        if sampled is None:
             self.unknown += 1
-            LOG.warning("paused head sample UNKNOWN (lag kept UNKNOWN or stale): %s", exc)
-            return False
-        return True
+        return sampled
 
     def reconcile_due(self, now: float) -> str | None:
         """'new' for a changed subscription (no stored pass), 'daily' when the
@@ -522,6 +513,7 @@ class Reconciler:
     def enter(self, now: float) -> bool:
         if not self.budget.try_reserve(FEED, 1, now):
             return False
+        self.feed.head_attempted_at = now  # the pin is a head read; a sample need not repeat it
         try:
             target = self.head()
         except Exception as exc:  # noqa: BLE001

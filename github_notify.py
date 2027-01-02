@@ -56,7 +56,7 @@ SCHEMA = "chaski.github.notify/v1"
 PREFIX = "github-notify"
 EX_TEMPFAIL = 75
 CLAIM_TTL_S = 300
-# event kind -> (what Stiwi reads, thread type). Only these are notifiable.
+# event kind -> (what the operator reads, thread type). Only these are notifiable.
 DEFAULT_KINDS = {
     "issues.opened": "issue opened", "issues.reopened": "issue reopened", "issues.closed": "issue closed",
     "pull_request.opened": "PR opened", "pull_request.reopened": "PR reopened",
@@ -385,7 +385,7 @@ def parse_request(event: dict, cfg: Config) -> dict:
     if actor is not None and (not isinstance(actor, str) or not gr.LOGIN.fullmatch(actor)):
         raise RequestError("actor is not a GitHub login")
     # The route is recomputed from the receiver's own crew list, never trusted:
-    # a stale adapter config cannot page Stiwi about crew activity.
+    # a stale adapter config cannot page the operator about crew activity.
     req["route"] = cfg.route_for(actor)
     return req
 

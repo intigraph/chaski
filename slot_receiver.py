@@ -77,7 +77,7 @@ class SlotLedger:
         with closing(self._connect()) as conn, conn:
             conn.execute("CREATE TABLE IF NOT EXISTS slots ("
                          "slot TEXT PRIMARY KEY, binding TEXT NOT NULL, result TEXT)")
-            # aegis-se8: a retirement receipt records an operator-reviewed
+            # a retirement receipt records an operator-reviewed
             # end of an UNKNOWN claim. It is not a result and never a rerun.
             conn.executescript(RETIREMENT_SCHEMA)
 

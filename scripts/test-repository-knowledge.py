@@ -208,6 +208,7 @@ class Knowledge(unittest.TestCase):
 
     def test_source_bound_nonempty_content(self):
         text = self.render()
+        self.assertIn("https://github.com/intigraph/chaski/blob/" + "1" * 40 + "/", text)
         self.assertIn("2592000", text)
         self.assertIn("reviewAfter", text)
         self.assertIn('knowledgeKind> "idea"', text)

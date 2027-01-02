@@ -40,11 +40,14 @@ import json
 import re
 import subprocess
 import sys
-from dataclasses import dataclass, field
+import time
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
 
+import pr_holds
 import pr_lifecycle as pl
 from forge_providers import configured_repository_key, provider_for, repository_key
 from chaski_version import add_version_argument
@@ -79,6 +82,12 @@ class Settings:
     held_prs: dict = field(default_factory=dict)
     diff_bound_repos: frozenset[str] = frozenset()
 
+    hold_end: str = "off"
+    hold_start: dt.datetime | None = None
+    freeze: frozenset[str] = frozenset()
+    private_repos: frozenset[str] = frozenset()
+    hold_gates: frozenset[str] = frozenset({"hold-gate", "hold-dequeue"})
+
     def __post_init__(self):
         """Key every repository table the way PRs and jobs are compared."""
         def rekey(name, table, key):
@@ -93,6 +102,14 @@ class Settings:
                 out[canonical] = value
             return out
 
+        if self.hold_end not in ("off", "list"):
+            raise pl.ConfigError("hold_end must be off or list")
+        if self.hold_start is not None and (
+                not isinstance(self.hold_start, dt.datetime) or self.hold_start.tzinfo is None):
+            raise pl.ConfigError("hold_start needs a timezone")
+        for name in ("freeze", "private_repos"):
+            table = dict.fromkeys(getattr(self, name))
+            object.__setattr__(self, name, frozenset(rekey(name, table, configured_repository_key)))
         object.__setattr__(self, "stale_hours", rekey("stale_hours", self.stale_hours, configured_repository_key))
         object.__setattr__(self, "held_prs", rekey("holds.prs", self.held_prs, _held_pr_key))
         object.__setattr__(self, "diff_bound_repos", frozenset(rekey(
@@ -110,7 +127,8 @@ def load_settings(path: Path | str) -> Settings:
     doc = yaml.safe_load(Path(path).read_text()) or {}
     if not isinstance(doc, dict):
         raise pl.ConfigError("settings must be a mapping")
-    known = {"enabled", "per_tick", "per_hour", "stale_days", "stale_hours", "held_labels", "holds", "diff_bound_repos"}
+    known = {"enabled", "per_tick", "per_hour", "stale_days", "stale_hours", "held_labels", "holds",
+             "diff_bound_repos", "hold_end", "hold_start", "freeze", "private_repos", "hold_gates"}
     if set(doc) - known:
         raise pl.ConfigError(f"unknown settings: {sorted(set(doc) - known)}")
     enabled = doc.get("enabled", False)
@@ -148,7 +166,14 @@ def load_settings(path: Path | str) -> Settings:
     repos = names("diff_bound_repos")
     if not all(pl.REPO_RE.fullmatch(r) for r in repos):
         raise pl.ConfigError("diff_bound_repos must be owner/name")
-    return Settings(enabled=enabled, per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
+    start = doc.get("hold_start")
+    if isinstance(start, str):
+        start = pl.timestamp(start)
+    mode = doc.get("hold_end", "off")
+    return Settings(hold_end="off" if mode is False else mode, hold_start=start,
+                    freeze=names("freeze"), private_repos=names("private_repos"),
+                    hold_gates=names("hold_gates", Settings.hold_gates), enabled=enabled,
+                    per_tick=bounded("per_tick", 2, 50), per_hour=bounded("per_hour", 6, 500),
                     stale_hours=hours, label_owners=tables["labels"],
                     stale_days=bounded("stale_days", 3, 90),
                     held_labels=names("held_labels", ("hold", "needs-stiwi", "desk")),
@@ -211,14 +236,21 @@ def _conflicted(pr: dict) -> bool:
             or pr.get("merge_state") in ("BEHIND", "DIRTY"))
 
 
-def _approved(cfg: pl.Config, pr: dict, verdicts: list[str]) -> bool:
-    if verdicts and verdicts[-1] == "approve":
-        return True
-    return (not verdicts and pr.get("review_mode") == "none"
-            and (not cfg.provider.requires_workflow_proof or pr.get("workflow_change") is False))
+def _exclusion(cfg, pr):
+    # Keep the verified release exception and all eligibility decisions in the judge.
+    if not pl.skipped(cfg, {**pr, "draft": False}):
+        return None
+    author = pr.get("author") or ""
+    if pr.get("author_is_bot") or author.endswith("[bot]"):
+        return "bot"
+    if author in cfg.skip_authors:
+        return "skip-author"
+    if not pl.trusted(cfg, author, pr.get("author_association")):
+        return "untrusted"
+    return "skip-branch"
 
 
-def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> dict:
+def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime, *, listing=False) -> dict:
     """One census row: class, job, action, item and holder for this PR."""
     if provider_for(pr.get("forge", "github")) is not cfg.provider:
         raise ValueError("PR forge differs from configuration")
@@ -227,26 +259,30 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
            "head": pr.get("head"), "item": item, "held_by": None, "class": "unknown", "job": None,
            "action": "none"}
 
-    def done(cls):
+    def done(cls, reason="-"):
+        if listing:
+            row["reason"] = reason
         row["class"] = cls
         if cls in CLASSES:
             row["job"], row["action"] = CLASSES[cls]
         return row
 
-    if pl.skipped(cfg, {**pr, "draft": False}):
-        return done("not-judged")
+    if listing and (reason := pr.get("_list_reason")):
+        return done("not-judged" if reason in ("closed", "merged") else "unknown", reason)
+    if reason := _exclusion(cfg, pr):
+        return done("not-judged", reason)
     if not isinstance(row["head"], str) or not pl.SHA_RE.fullmatch(row["head"]):
-        return done("unknown")
+        return done("unknown", "missing-head")
     if pr.get("merged", False) is not False or pr.get("state", "open") not in ("open", "OPEN"):
-        return done("not-judged")
+        return done("not-judged", "merged" if pr.get("merged") else "not-open")
     if pr.get("head_ref_oid") and pr["head_ref_oid"] != row["head"]:
-        return done("unknown")
+        return done("unknown", "head-drift")
     if settings.stale_hours:
         hours = settings.stale_hours.get(repo_key(pr))
         if hours is None or pr.get("draft"):
-            return done("not-judged")
+            return done("not-judged", "unmapped-repo" if hours is None else "draft")
         if pr.get("labels_complete") is not True:
-            return done("unknown")
+            return done("unknown", "incomplete-labels")
 
         def recent(stamps):
             return (now - max(map(pl.timestamp, stamps))).total_seconds() <= hours * 3600
@@ -260,7 +296,7 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
             work = recent([pr.get("last_commit_at"), *entries("checks")])
             activity = recent([pr.get("updated_at"), *entries("reviews", "comments")])
         except ValueError:
-            return done("unknown")
+            return done("unknown", "missing-time")
         blocked = holder(cfg, settings, pr, item) or pl.check_state(pr) == "red" or _conflicted(pr)
         if work or (activity and not blocked):
             return done("recent")
@@ -271,12 +307,14 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
         return done("held")
     if pl.queued(pr):
         return done("queued")
-    if pl.churn_counts(cfg, pr):
+    verdicts = pl.head_verdicts(cfg, pr)
+    if pl.active_churn(cfg, pr, verdicts):
         return done("review-churn")
     checks = pl.check_state(pr)
-    verdicts = pl.head_verdicts(cfg, pr)
-    if not pr.get("checks_complete") or checks == "unknown" or verdicts is None:
-        return done("unknown")
+    if not pr.get("checks_complete") or checks == "unknown":
+        return done("unknown", "incomplete-checks")
+    if verdicts is None:
+        return done("unknown", "incomplete-verdicts")
     if verdicts and verdicts[-1] == "changes":
         return done("changes-requested")
     if pr.get("draft"):
@@ -286,7 +324,7 @@ def classify(cfg: pl.Config, settings: Settings, pr: dict, now: dt.datetime) -> 
     if _conflicted(pr):
         return done("conflict-or-behind")
     if checks == "green":
-        if _approved(cfg, pr, verdicts):
+        if pl.review_satisfied(cfg, pr, verdicts):
             return done("armed" if pr.get("auto_merge") else "unarmed")
         return done("unreviewed")
     if not settings.stale_hours and _stale(settings, pr, now):
@@ -462,10 +500,70 @@ _EXTRA = ("state isDraft updatedAt mergeable mergeStateStatus autoMergeRequest {
           "commits(last: 1) { nodes { commit { oid committedDate } } }")
 
 
-def github_prs(cfg: pl.Config) -> list[dict]:
-    listed = pl.list_open(cfg)
-    detailed = {(p["repo"], p["number"]): p for p in pl.add_details(cfg, listed, keep_drafts=True)}
-    judged = list(detailed.values())
+_READ_ERRORS = (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError)
+
+
+def _unjudged(pr, reason, incomplete):
+    if reason not in ("closed", "merged"):
+        incomplete.append(f"{identity(pr)}#{pr['number']}: {reason}")
+    return {**pr, "head": None, "_list_reason": reason}
+
+
+def _snapshot_reason(pr, state, head, draft):
+    if state in ("closed", "CLOSED"):
+        return "closed"
+    if state == "MERGED":
+        return "merged"
+    if state not in ("OPEN", "open") or not head or type(draft) is not bool:
+        return "missing-detail"
+    if head != pr.get("head_ref_oid"):
+        return "head-drift"
+    if draft != pr["draft"]:
+        return "draft-drift"
+    return None
+
+
+def github_prs(cfg: pl.Config, *, incomplete=None) -> list[dict]:
+    if incomplete is None:
+        listed = pl.list_open(cfg)
+        details = pl.add_details(cfg, listed, keep_drafts=True)
+    else:
+        unique = {}
+        try:
+            inventory = pl.list_open(cfg, incomplete=incomplete)
+        except _READ_ERRORS as exc:
+            incomplete.append(f"GitHub open inventory unreadable ({type(exc).__name__})")
+            return []
+        for p in inventory:
+            key = p["repo"], p["number"]
+            if key in unique and unique[key] != p:
+                p = _unjudged(p, "inventory-drift", incomplete)
+            unique[key] = p
+        listed = list(unique.values())
+        observed = {}
+        try:
+            details = pl.add_details(cfg, [p for p in listed if "_list_reason" not in p],
+                                     keep_drafts=True, observed=observed)
+        except _READ_ERRORS as exc:
+            incomplete.append(f"GitHub details: {type(exc).__name__}")
+            details = []
+    detailed = {(p["repo"], p["number"]): p for p in details}
+    if incomplete is not None:
+        for p in listed:
+            key = p["repo"], p["number"]
+            if key not in observed:
+                continue
+            node = observed[key] or {}
+            reason = _snapshot_reason(p, node.get("state"), node.get("headRefOid"), node.get("isDraft"))
+            if not reason and node.get("updatedAt") != p.get("updated_at"):
+                reason = "update-drift"
+            if not reason and (key not in detailed or not detailed[key].get("head")):
+                reason = "missing-detail"
+            if not reason and detailed[key]["head"] != p["head_ref_oid"]:
+                reason = "head-drift"
+            if reason:
+                detailed[key] = _unjudged(p, reason, incomplete)
+    judged = [p for p in detailed.values() if "_list_reason" not in p]
     for start in range(0, len(judged), pl.MAX_BATCH):
         batch = judged[start:start + pl.MAX_BATCH]
         parts = []
@@ -473,11 +571,26 @@ def github_prs(cfg: pl.Config) -> list[dict]:
             owner, name = pl._split(p["repo"])
             parts.append(f"p{i}: repository(owner: {owner}, name: {name}) "
                          f"{{ pullRequest(number: {int(p['number'])}) {{ {_EXTRA} }} }}")
-        data = pl._graphql(cfg, "query { " + " ".join(parts) + " }")
+        try:
+            data = pl._graphql(cfg, "query { " + " ".join(parts) + " }")
+        except _READ_ERRORS as exc:
+            if incomplete is None:
+                raise
+            incomplete.append(f"GitHub snapshot: {type(exc).__name__}")
+            for p in judged[start:]:
+                p.update(_unjudged(p, "missing-detail", incomplete))
+            break
         for i, p in enumerate(batch):
             node = (data.get(f"p{i}") or {}).get("pullRequest") or {}
             commits = (node.get("commits") or {}).get("nodes") or []
             commit = commits[0]["commit"] if commits else {}
+            if incomplete is not None:
+                reason = _snapshot_reason(p, node.get("state"), commit.get("oid"), node.get("isDraft"))
+                if not reason and node.get("updatedAt") != p.get("updated_at"):
+                    reason = "update-drift"
+                if reason:
+                    p.update(_unjudged(p, reason, incomplete))
+                    continue
             if commit.get("oid") != p.get("head"):
                 p["head"] = None  # moved between reads: unknown
                 continue
@@ -489,8 +602,14 @@ def github_prs(cfg: pl.Config) -> list[dict]:
                      last_commit_at=commit.get("committedDate"))
     out = []
     for p in listed:
-        if (p["repo"], p["number"]) in detailed:
-            out.append(detailed[(p["repo"], p["number"])])
+        key = p["repo"], p["number"]
+        if incomplete is not None and "_list_reason" in p:
+            out.append(p)
+            continue
+        if key in detailed:
+            out.append(detailed[key])
+        elif incomplete is not None and not _exclusion(cfg, p):
+            out.append(_unjudged(p, "missing-detail", incomplete))
         elif p["draft"] or pl.skipped(cfg, p):
             out.append({**p, "head": p.get("head_ref_oid")})
         else:
@@ -498,21 +617,121 @@ def github_prs(cfg: pl.Config) -> list[dict]:
     return out
 
 
-def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get) -> list[dict]:
-    prs = pl.forgejo_prs(cfg, get, keep_drafts=True)
-    for p in prs:
+def _forgejo_reason(listed, observed):
+    initial = observed["initial"]
+    for node in (initial, observed.get("final")):
+        if node is None:
+            continue
+        if node.get("merged") is True:
+            return "merged"
+        if node.get("state") == "closed":
+            return "closed"
+        if node.get("merged") is not False or node.get("state") != "open":
+            return "missing-detail"
+    pr = observed["normalized"]
+    for node in (listed, observed.get("final")):
+        if node is None:
+            continue
+        head = (node.get("head") or {}).get("sha", pr["head"])
+        draft = node.get("draft", pr["draft"] if node is listed else False)
+        reason = _snapshot_reason(pr, "open", head, draft)
+        if reason:
+            return reason
+    return None
+
+
+def _forgejo_list(cfg, get, incomplete):
+    """Use the same bounded detail window, retaining IDs outside it and on failed reads."""
+    out = []
+    failed = False
+    for repo in cfg.repos:
+        if failed:
+            break
+        seen = []
+        try:
+            pulls = pl._forgejo_pages(cfg, f"repos/{repo}/pulls?state=open&sort=oldest",
+                                      get, key="number", observed=seen)
+        except _READ_ERRORS as exc:
+            incomplete.append(f"{repo}: open inventory incomplete ({type(exc).__name__})")
+            failed = not isinstance(exc, pl.IncompleteInventory)
+            for number in dict.fromkeys(p["number"] for p in seen
+                                        if type(p.get("number")) is int and p["number"] > 0):
+                out.append(_unjudged(dict(forge=cfg.forge, repo=repo, number=number),
+                                     "incomplete-inventory", incomplete))
+            continue
+        if not pulls:
+            continue
+        first = {p["number"]: p for p in pulls}
+        conflicts = {p["number"] for p in seen if p != first[p["number"]]}
+        window = {p["number"] for p in pl._open_window(cfg, repo, pulls, None)}
+        for listed in pulls:
+            number = listed["number"]
+            stub = dict(forge=cfg.forge, repo=repo, number=number)
+            if number in conflicts:
+                out.append(_unjudged(stub, "inventory-drift", incomplete))
+                continue
+            if failed:
+                out.append(_unjudged(stub, "missing-detail", incomplete))
+                continue
+            if number not in window:
+                out.append(_unjudged(stub, "detail-limit", incomplete))
+                continue
+            observed = {}
+            try:
+                pr = pl._forgejo_pr(cfg, repo, number, get, True, observed=observed)
+                reason = _forgejo_reason(listed, observed)
+            except _READ_ERRORS as exc:
+                failed = True
+                incomplete.append(f"{repo}#{number}: {type(exc).__name__}")
+                reason = "missing-detail"
+            if reason:
+                out.append(_unjudged(stub, reason, incomplete))
+            elif pr is not None:
+                out.append(pr)
+            elif _exclusion(cfg, observed["normalized"]):
+                out.append(observed["normalized"])
+            else:
+                out.append(_unjudged(stub, "incomplete-evidence", incomplete))
+    if failed:
+        return [p if "_list_reason" in p or _exclusion(cfg, p) else _unjudged(p, "incomplete-evidence", incomplete)
+                for p in out]
+    return out
+
+
+def forgejo_prs(cfg: pl.Config, get=pl._forgejo_get, *, incomplete=None) -> list[dict]:
+    if incomplete is None:
+        prs = pl.forgejo_prs(cfg, get, keep_drafts=True)
+    else:
+        prs = _forgejo_list(cfg, get, incomplete)
+    for i, p in enumerate(prs):
+        if incomplete is not None and ("_list_reason" in p or _exclusion(cfg, p)):
+            continue
         if p["draft"]:
             continue
-        commit = get(cfg, f"repos/{p['repo']}/git/commits/{p['head']}")
+        try:
+            commit = get(cfg, f"repos/{p['repo']}/git/commits/{p['head']}")
+        except _READ_ERRORS:
+            if incomplete is None:
+                raise
+            for pending in prs[i:]:
+                if "_list_reason" not in pending and not _exclusion(cfg, pending) and not pending["draft"]:
+                    pending.update(_unjudged(pending, "missing-commit", incomplete))
+            break
         p["last_commit_at"] = ((commit.get("commit") or {}).get("committer") or {}).get("date") \
             if isinstance(commit, dict) else None
     return prs
 
 
-def read_all(configs: list[pl.Config]) -> list[dict]:
+def read_all(configs: list[pl.Config], *, incomplete=None) -> list[tuple[pl.Config, dict]]:
     prs = []
     for cfg in configs:
-        batch = cfg.provider.census(cfg, github_prs, forgejo_prs)
+        if incomplete is None:
+            batch = cfg.provider.census(cfg, github_prs, forgejo_prs)
+        else:
+            batch = cfg.provider.census(cfg, lambda c: github_prs(c, incomplete=incomplete),
+                                        lambda c: forgejo_prs(c, pl._forgejo_get, incomplete=incomplete))
+            prs.extend((cfg, p) for p in batch if "_list_reason" in p)
+            batch = [p for p in batch if "_list_reason" not in p]
         batch = pl.add_review_modes(cfg, batch)
         batch = cfg.provider.merge_proofs(cfg, batch, pl.add_merge_proofs)
         prs.extend((cfg, p) for p in batch)
@@ -562,6 +781,7 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
     just before an arm is written; only an offline fixture leaves it out."""
     out = out or sys.stdout
     clock = clock or (lambda: now)
+    listing = args.backlog and settings.hold_end == "list"
     rows = []
     observed = {}
     for cfg, pr in judged:
@@ -571,8 +791,10 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
                 raise Unreadable("conflicting observations for one pull request")
             continue
         observed[key] = cfg, pr
-        rows.append(classify(cfg, settings, pr, now))
+        rows.append(classify(cfg, settings, pr, now, listing=listing))
     mode = "backlog" if args.backlog else "tick"
+    if listing and args.execute:
+        raise Unreadable("hold_end list is read-only")
     dispatching = not args.backlog or args.execute
     if dispatching and not settings.enabled:
         print(f"pr-state-backstop: disabled; no {mode} dispatch", file=sys.stderr)
@@ -581,6 +803,8 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
         if args.emitter:
             print("[]", file=out)
         return 0
+    live = None
+    ledger = []
     verdicts: dict = {}
     if dispatching or (args.jobs and args.ledger):
         if not args.jobs or not args.ledger:
@@ -604,13 +828,24 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
             except OSError as exc:
                 raise Unreadable("ledger unreadable") from exc
             live = read_jobs(Path(args.jobs), clock())
-            verdicts = admit(settings, rows, (live.prs, live.items), read_ledger(io.StringIO(text)), now,
+            ledger = read_ledger(io.StringIO(text))
+            verdicts = admit(settings, rows, (live.prs, live.items), ledger, now,
                              one_shot=bool(args.backlog))
             if reread and dispatching:
                 confirm_arms(settings, rows, observed, verdicts, reread)
             live.require_current(clock())
     if args.backlog:
-        print("\t".join(CENSUS), file=out)
+        if listing:
+            if args.jobs and not live:
+                live = read_jobs(Path(args.jobs), clock())
+            if args.ledger and not args.jobs:
+                with Path(args.ledger).open() as stream:
+                    ledger = read_ledger(stream)
+            today = now.astimezone(dt.UTC).date()
+            repairs = Counter(repo_key(r) for r in ledger if r.get("action") in ("fix", "rebase")
+                              and pl.timestamp(r["observed_at"]).astimezone(dt.UTC).date() == today)
+            started = time.monotonic()
+        print("\t".join(CENSUS + (pr_holds.COLUMNS + ("reason",) if listing else ())), file=out)
         for row in sorted(rows, key=lambda r: (r["forge"], r["repo"], r["pr"])):
             if row["action"] == "none":
                 dispatch = "none"
@@ -619,8 +854,23 @@ def run(settings: Settings, judged: list[tuple[pl.Config, dict]], args, now: dt.
             else:
                 dispatch = {"admit": "queued"}.get(verdicts[event_id(row)], verdicts[event_id(row)])
             repo = identity(row)
+            extra = []
+            if listing:
+                cfg, pr = observed[repo_key(row), row["pr"]]
+                deadline = started + cfg.merge_budget_s
+                for bound in (cfg.read_deadline, cfg.tick_deadline):
+                    if bound is not None:
+                        deadline = min(deadline, bound)
+                cfg = replace(cfg, read_deadline=deadline, timeout_s=min(20, cfg.timeout_s))
+                if live and clock() >= live.expires_at:
+                    live = None
+                if "_list_reason" in pr or row["reason"] in ("bot", "skip-author", "untrusted", "skip-branch"):
+                    extra = ["-"] * len(pr_holds.COLUMNS)
+                else:
+                    extra = pr_holds.project(cfg, settings, pr, row, now, reread is not None, live, repairs, clock)
+                extra.append(row["reason"])
             print("\t".join([repo, str(row["pr"]), row["class"], row["action"], row["item"] or "-",
-                             row["held_by"] or "-", dispatch]), file=out)
+                             row["held_by"] or "-", dispatch, *extra]), file=out)
         counts: dict[str, int] = {}
         for row in rows:
             counts[row["class"]] = counts.get(row["class"], 0) + 1
@@ -665,15 +915,26 @@ def main(argv: list[str] | None = None) -> int:
         configured = {repository_key(repo, c.forge) for c in configs for repo in c.repos}
         if set(settings.stale_hours) - configured:
             raise pl.ConfigError("stale_hours names an unconfigured repository")
+        incomplete = [] if args.backlog and settings.hold_end == "list" else None
+        if incomplete is not None and args.execute:
+            raise Unreadable("hold_end list is read-only")
         if args.fixture:
             by_forge = {c.forge: c for c in configs}
             judged = []
             for pr in json.loads(Path(args.fixture).read_text()):
                 judged.append((by_forge[pr.get("forge", "github")], pr))
         else:
-            judged = read_all(configs)
-        return run(settings, judged, args, now, clock=lambda: dt.datetime.now(dt.UTC),
-                   reread=None if args.fixture else pl.reread)
+            if args.backlog and settings.hold_end == "list":
+                start = time.monotonic()
+                configs = [replace(c, tick_deadline=start + c.tick_budget_s) if c.tick_budget_s else c
+                           for c in configs]
+            judged = read_all(configs, incomplete=incomplete)
+        status = run(settings, judged, args, now, clock=lambda: dt.datetime.now(dt.UTC),
+                     reread=None if args.fixture else pl.reread)
+        if incomplete:
+            print("pr-state-backstop: incomplete census: " + "; ".join(incomplete)[:500], file=sys.stderr)
+            return 1
+        return status
     except (pl.ConfigError, RuntimeError, OSError, ValueError, KeyError, TypeError,
             subprocess.SubprocessError, yaml.YAMLError) as exc:
         print(f"pr-state-backstop: {type(exc).__name__}: {exc}"[:500], file=sys.stderr)

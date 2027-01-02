@@ -223,6 +223,22 @@ It is assigned to the administrator and labelled `chaski-github`,
 `job:<kind>` and `chaski-req:<id16>`. Its external ref is the PR or release
 URL.
 
+The receiver adds one `repo:<owner>/<name>` from the forge's `full_name`.
+It replaces any static `repo:` defaults so a transfer cannot add a second
+owner. It caches confirmed names for five minutes per forge and requested
+name. A failed lookup (five-second timeout) or invalid name leaves the
+item without a repository label. Replay leaves existing items unchanged.
+
+After deployment, use the configured receiver ledger to count distinct
+items filed or recovered without a repository label. This cumulative count
+starts with the upgraded receiver. Compare a new item's labels with the
+forge's current full name using the second command.
+
+```sh
+sqlite3 -readonly "$LEDGER" 'SELECT count(*) AS filed_without_repo FROM unlabeled_items;'
+sd show "$WORK_ITEM" --json
+```
+
 **Spawn.** The receiver runs exactly the flags shantytown #406 defines:
 
 ```sh

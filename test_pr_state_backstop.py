@@ -731,3 +731,178 @@ def test_every_stale_state_offers_at_most_one_action_once(tmp_path):
                 else "review" if not p["comments"] else None if p["auto_merge"] else "arm")
         assert by_pr.get(p["number"]) == want
     assert tick() == []
+
+
+def list_report(monkeypatch, capsys, cfg, expected_status=0):
+    monkeypatch.setattr(pl, "load_config", lambda path: cfg)
+    monkeypatch.setattr(bs, "load_settings", lambda path: bs.Settings(enabled=True, hold_end="list"))
+    monkeypatch.setattr(bs, "admit", lambda *a, **kw: pytest.fail("unexpected admission"))
+    monkeypatch.setattr(pl, "reread", lambda *a: pytest.fail("unexpected landing read"))
+    status = bs.main(["--backlog", "--config", "offline", "--settings", "offline"])
+    text, err = capsys.readouterr()
+    assert status == expected_status, err
+    assert ("incomplete census" in err) == bool(expected_status)
+    return parse_list(text)
+
+
+def parse_list(text):
+    lines = text.splitlines()
+    columns = (*bs.CENSUS, *bs.pr_holds.COLUMNS, "reason")
+    assert lines[0].split("\t") == list(columns)
+    return [dict(zip(columns, line.split("\t"), strict=True)) for line in lines[1:]]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("bot", "bot"), ("other", "untrusted"), ("skip", "skip-author"), ("branch", "skip-branch"),
+    ("repeat", "incomplete-evidence"), ("head", "head-drift"), ("draft", "draft-drift"),
+    ("closed", "closed"), ("merged", "merged"), ("timeout", "missing-detail"), ("stable", "-"),
+])
+def test_list_retains_forgejo_id(monkeypatch, capsys, change, reason):
+    get, calls = forgejo_get()
+    cfg = dataclasses.replace(FJ, skip_authors=("skip",), skip_branch_prefixes=("excluded/",))
+
+    def read(cfg, path):
+        value = get(cfg, path)
+        if "/statuses/" in path and change == "repeat" and path.endswith("page=2"):
+            return [{"id": 1, "context": "ci", "status": "success"}]
+        if path.endswith("/pulls/5"):
+            if change == "timeout":
+                raise TimeoutError()
+            if change == "bot":
+                value["user"] = {"login": "author", "type": "bot"}
+            if change in ("skip", "other"):
+                value["user"] = {"login": change}
+            if change == "branch":
+                value["head"] = dict(value["head"], ref="excluded/work")
+            if calls.count(path) == 2:
+                if change == "head":
+                    value["head"] = dict(value["head"], sha=H2)
+                if change == "draft":
+                    value["draft"] = True
+                if change in ("closed", "merged"):
+                    value.update(state="closed", merged=change == "merged")
+        return value
+
+    monkeypatch.setattr(pl, "_forgejo_get", read)
+    failed = change in ("repeat", "head", "draft", "timeout")
+    row, = list_report(monkeypatch, capsys, cfg, int(failed))
+    assert (row["pr"], row["reason"]) == ("5", reason)
+    if change != "stable":
+        assert row["class"] == ("unknown" if failed else "not-judged")
+        assert row["action"] == row["dispatch"] == "none"
+        assert not any("/git/commits/" in path for path in calls)
+    else:
+        assert row["dispatch"] == "dry-run"
+
+
+@pytest.mark.parametrize("truncated", [True, False])
+def test_list_forgejo_duplicate_pages_and_detail_limit(monkeypatch, capsys, truncated):
+    get, calls = forgejo_get()
+    pages = []
+
+    def read(cfg, path):
+        if "/pulls?" in path:
+            pages.append(path)
+            return [{"number": 5}, {"number": 6}] if truncated or len(pages) <= 2 else []
+        return get(cfg, path)
+
+    monkeypatch.setattr(pl, "_forgejo_get", read)
+    rows = list_report(monkeypatch, capsys, dataclasses.replace(FJ, max_prs_per_repo=1), 1)
+    assert [r["pr"] for r in rows] == ["5", "6"]
+    if truncated:
+        assert len(pages) == 11 and not calls
+        assert {r["reason"] for r in rows} == {"incomplete-inventory"}
+    else:
+        assert len(pages) == 3
+        assert {r["reason"] for r in rows} == {"-", "detail-limit"}
+        assert sum("/git/commits/" in path for path in calls) == 1
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("missing", "missing-detail"), ("closed", "closed"), ("draft", "draft-drift"),
+    ("head", "head-drift"), ("truncated", "-"), ("stable", "-"),
+])
+def test_list_github_snapshot_and_cap(monkeypatch, capsys, change, reason):
+    item = {"number": 5, "isDraft": False, "headRefOid": H1, "headRefName": "work", "isInMergeQueue": False,
+            "author": {"login": "scbrown"}, "updatedAt": OLD,
+            "labels": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
+    bot = dict(item, number=6, author={"login": "other", "__typename": "Bot"})
+    thread = {"nodes": [], "pageInfo": {"hasPreviousPage": False}}
+    node = dict(item, state="OPEN", reviews=thread, comments=thread,
+                commits={"nodes": [{"commit": {"oid": H1}}]})
+    calls = []
+
+    def graphql(cfg, query):
+        calls.append(query)
+        assert query.startswith("query ") and "p1:" not in query
+        if "pullRequests(" in query:
+            return {"r0": {"pullRequests": {"nodes": [item, bot, bot],
+                                            "pageInfo": {"hasNextPage": change == "truncated"}}}}
+        if change == "missing":
+            return {"p0": None}
+        if change == "draft" and len(calls) == 2:
+            return {"p0": {"pullRequest": dict(node, isDraft=True)}}
+        if len(calls) == 3:
+            if change == "closed":
+                return {"p0": {"pullRequest": dict(node, state="CLOSED")}}
+            if change == "head":
+                return {"p0": {"pullRequest": dict(node, commits={"nodes": [{"commit": {"oid": H2}}]})}}
+        return {"p0": {"pullRequest": node}}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    failed = change not in ("stable", "closed")
+    row, excluded = list_report(monkeypatch, capsys, CFG, int(failed))
+    assert (excluded["pr"], excluded["reason"], excluded["dispatch"]) == ("6", "bot", "none")
+    assert row["pr"] == "5" and row["dispatch"] == "none"
+    assert row["reason"] == ("incomplete-checks" if reason == "-" else reason)
+    assert len(calls) == (2 if change in ("missing", "draft") else 3)
+
+
+def test_list_reasons_preserve_release_exception_and_veto_execution(tmp_path):
+    release = pr(author="github-actions", author_is_bot=True, cross_repository=False,
+                 head_ref="release-please--main", release_head=H1, comments=approve(), updated_at=OLD)
+    parked = pr(number=8, labels=["hold"], checks=RED, updated_at=OLD)
+    pulls = [release, parked, pr(number=9, draft=True), pr(number=10, state="closed"),
+             pr(number=11, merged=True), pr(number=12, repo="example/other")]
+    ledger = tmp_path / "ledger"
+    ledger.write_text("")
+    options = bs.Settings(hold_end="list", enabled=True, stale_hours={CFG.repos[0]: 1})
+    args = argparse.Namespace(backlog=True, execute=False, jobs=None, ledger=ledger)
+    judged = [(CFG, p) for p in pulls]
+    out = io.StringIO()
+    assert bs.run(options, judged, args, NOW, out) == 0
+    rows = parse_list(out.getvalue())
+    assert [r["reason"] for r in rows] == ["unmapped-repo", "-", "-", "draft", "not-open", "merged"]
+    assert rows[1]["class"] == "unarmed" and rows[1]["dispatch"] == "dry-run"
+    assert rows[2]["class"] == "held" and rows[2]["action"] != "fix"
+    args.execute = True
+    with pytest.raises(bs.Unreadable, match="read-only"):
+        bs.run(options, judged, args, NOW)
+    assert ledger.read_text() == ""
+
+
+def test_list_partial_github_inventory_keeps_number_without_details(monkeypatch, capsys):
+    def graphql(cfg, query):
+        assert "pullRequests(" in query
+        return {"r0": {"pullRequests": {"nodes": [None, {"number": 42}]}}, "r1": None}
+
+    monkeypatch.setattr(pl, "_graphql", graphql)
+    cfg = dataclasses.replace(CFG, repos=(*CFG.repos, "example/unreadable"))
+    row, = list_report(monkeypatch, capsys, cfg, 1)
+    assert (row["pr"], row["reason"], row["dispatch"]) == ("42", "incomplete-inventory", "none")
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ([{"number": 5, "draft": True}], "inventory-drift"),
+    ([None, {"number": 5}], "incomplete-inventory"),
+])
+def test_list_ambiguous_forgejo_inventory_never_reads_detail(monkeypatch, capsys, bad, reason):
+    pages = iter([[{"number": 5, "draft": False}], bad, []])
+
+    def read(cfg, path):
+        assert "/pulls?" in path
+        return next(pages)
+
+    monkeypatch.setattr(pl, "_forgejo_get", read)
+    row, = list_report(monkeypatch, capsys, FJ, 1)
+    assert (row["pr"], row["reason"], row["dispatch"]) == ("5", reason, "none")

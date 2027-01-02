@@ -61,7 +61,7 @@ _UNSAFE_HEADER = re.compile(r"[^\x21-\x7e ]")
 
 
 def provenance_headers(env=None) -> dict:
-    """Structured write provenance (aegis-7zp4rc): chaski is a service, so it
+    """Structured write provenance: chaski is a service, so it
     names itself (agent=chaski, harness=service, host); QUIPU_AGENT /
     QUIPU_HARNESS / QUIPU_HOST override. No session or model: a service has
     neither, and quipu's coverage metric does not expect them. Values are

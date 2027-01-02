@@ -1,4 +1,4 @@
-"""Reviewed expiry of stale attempted/bound scheduled firings (aegis-se8).
+"""Reviewed expiry of stale attempted/bound scheduled firings.
 
 ``chaski-outbox-disposition`` expires only firings that were never attempted
 and never bound to a receiver. A scheduled emitter binds its receiver before
@@ -299,7 +299,7 @@ def main(argv=None):
     import argparse
     from consumer_lease import ConsumerLease
     from chaski_version import add_version_argument
-    ap = argparse.ArgumentParser(description="Reviewed expiry of stale scheduled firings (aegis-se8)")
+    ap = argparse.ArgumentParser(description="Reviewed expiry of stale scheduled firings")
     add_version_argument(ap, "chaski-scheduled-expiry")
     ap.add_argument("action", choices=("plan", "apply", "verify"))
     ap.add_argument("--db", type=Path, required=True, help="emitter inbox (emitter.sqlite)")

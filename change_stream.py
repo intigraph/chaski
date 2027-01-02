@@ -38,7 +38,7 @@ class ChangeStream:
 
     def __init__(self, quipu, cursor, budgeted=False):
         self.quipu, self.cursor = quipu, cursor
-        # aegis-ssvr C1: under the global request budget each (re)connect is one
+        # under the global request budget each (re)connect is one
         # request, reserved by the reactor thread (SQLite stays on that thread):
         # the reader asks with want_connect and waits for permit.
         self.budgeted = budgeted

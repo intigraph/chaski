@@ -1,4 +1,4 @@
-"""Bounded, redacted stderr diagnostics for failed adapter runs (aegis-ztja.1).
+"""Bounded, redacted stderr diagnostics for failed adapter runs.
 
 A Python traceback names its exception on its LAST line, so keeping only the
 head of a failing adapter's stderr hides the cause. The diagnostic keeps a short
